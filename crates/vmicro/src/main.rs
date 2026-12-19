@@ -211,9 +211,23 @@ fn validate_state_root(path: &std::path::Path, create: bool) -> Result<(), Strin
     }
     Ok(())
 }
+
+/// D4: the refusal for hosts with no protected state root. The message
+/// names the missing protected state root so the platform boundary is
+/// visible: every VM-affecting command validates the state root before any
+/// effect and refuses here, while `capabilities`/`--version`/`--help` and
+/// other read-only surface still work.
+#[cfg_attr(unix, allow(dead_code))]
+fn state_root_unavailable(path: &std::path::Path) -> String {
+    format!(
+        "no protected state root implementation on this platform: {} cannot be validated \
+         as an owner-private state root; VM-affecting commands are refused",
+        path.display()
+    )
+}
 #[cfg(not(unix))]
-fn validate_state_root(_path: &std::path::Path, _create: bool) -> Result<(), String> {
-    Ok(())
+fn validate_state_root(path: &std::path::Path, _create: bool) -> Result<(), String> {
+    Err(state_root_unavailable(path))
 }
 
 /// vmicro — local microVM runner (macOS Virtualization.framework /
@@ -4574,8 +4588,7 @@ mod tests {
     /// records fail closed except when the socket path is exactly the VZ
     /// helper default.
     #[test]
-    fn guest_transport_reads_the_recorded_field_and_defaults_only_for_the_helper_socket() {
-        use super::{Transport, guest_transport};
+    fn guest_transport_reads_the_recorded_field_and_defaults_only_for_the_helper_socket() {        use super::{Transport, guest_transport};
         use std::path::PathBuf;
         let root = std::env::temp_dir().join(format!("vmicro-transport-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -4637,6 +4650,16 @@ mod tests {
             "{refused}"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D4: the non-Unix refusal names the missing protected state root and
+    /// the state root it would have guarded.
+    #[test]
+    fn state_root_refusal_names_the_missing_protected_state_root() {
+        let message = super::state_root_unavailable(std::path::Path::new("/tmp/vmicro"));
+        assert!(message.contains("protected state root"), "{message}");
+        assert!(message.contains("/tmp/vmicro"), "{message}");
+        assert!(message.contains("VM-affecting commands are refused"), "{message}");
     }
 
     /// D3 regression: a VZ finish without positive terminal evidence must

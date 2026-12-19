@@ -151,7 +151,13 @@ warning. Every path resolution prints its selected config and state directory
 to stderr; spawn also prints the resolved runtime and its source.
 
 `VMICRO_STATE_DIR` overrides config `state_dir`; otherwise the default is
-`/tmp/vmicro`. vmicro exports the resolved directory as `VMICRO_STATE_DIR` to
+`/tmp/vmicro`. The state root is a protected root: it must be a real,
+owner-private directory. Hosts without a protected state root
+implementation (non-Unix platforms) refuse every VM-affecting command
+before any effect with an error naming the missing protected state root;
+the read-only surface (`capabilities`, `--version`/`--help`, read-only
+`status`/`stats`, and `image resolve`) still works. vmicro exports the
+resolved directory as `VMICRO_STATE_DIR` to
 the platform runtime. The helper receives the resolved `kernel`, `rootfs`, and
 other helper `SpawnSpec` fields as JSON on stdin. Because dispatch uses exec,
 the helper keeps vmicro's PID and inherited stdin/stdout/stderr; the helper
