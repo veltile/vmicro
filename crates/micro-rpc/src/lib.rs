@@ -51,7 +51,7 @@ pub use dial::{ByteStream, ByteStreamDialer, DialerKind};
 pub use framing::{
     ExecOutcome, MAX_FRAME_BYTES, MAX_TRANSFER_BLOB_BYTES, OP_CANCEL, OP_COPY_IN, OP_ERROR,
     OP_EXEC, OP_EXEC2, OP_EXPORT_DIFF, OP_FEATURE_CANCEL, OP_FEATURE_EXEC2, OP_FEATURE_STREAM,
-    OP_FEATURE_V2, OP_PING, OP_STREAM, TransferEntry,
+    OP_FEATURE_V2, OP_PING, OP_STREAM, PROTOCOL_VERSION, TransferEntry,
 };
 pub use framing::{OP_FEATURE_FLUSH_ROOT, OP_FLUSH_ROOT};
 #[cfg(unix)]
@@ -160,7 +160,7 @@ pub fn flush_root_on_stream<S: ByteStream>(
     stream: &mut S,
     deadline: Instant,
 ) -> std::result::Result<(), FlushRootError> {
-    let features = framing::write_frame(stream, &[OP_PING, 2], deadline)
+    let features = framing::write_frame(stream, &[OP_PING, PROTOCOL_VERSION], deadline)
         .and_then(|()| framing::read_frame_bounded(stream, deadline, 2))
         .map_err(|e| {
             if Instant::now() >= deadline {
@@ -240,13 +240,14 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
             .dialer
             .dial(deadline)
             .map_err(|e| NegotiationError::Dial(e.into()))?;
-        let response = exchange(&mut stream, &[OP_PING, 2], deadline).map_err(|e| {
-            if Instant::now() >= deadline {
-                NegotiationError::Deadline(e)
-            } else {
-                NegotiationError::Dial(e)
-            }
-        })?;
+        let response =
+            exchange(&mut stream, &[OP_PING, PROTOCOL_VERSION], deadline).map_err(|e| {
+                if Instant::now() >= deadline {
+                    NegotiationError::Deadline(e)
+                } else {
+                    NegotiationError::Dial(e)
+                }
+            })?;
         if response == [OP_PING] {
             return Ok(NegotiationOutcome::V1Peer);
         }
@@ -291,7 +292,7 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
     pub fn probe_features(&self, budget: Duration) -> Result<u8> {
         let deadline = deadline_after(budget, "serial RPC probe budget is out of range")?;
         let mut stream = self.dialer.dial(deadline)?;
-        let response = exchange(&mut stream, &[OP_PING, 2], deadline)?;
+        let response = exchange(&mut stream, &[OP_PING, PROTOCOL_VERSION], deadline)?;
         if response.len() != 2 || response[0] != OP_PING || response[1] & OP_FEATURE_V2 == 0 {
             bail!("malformed versioned serial RPC PING reply");
         }
@@ -303,7 +304,7 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
     pub fn guest_stats(&self, budget: Duration) -> Result<Option<stats::GuestStats>> {
         let deadline = deadline_after(budget, "guest stats timeout is out of range")?;
         let mut stream = self.dialer.dial(deadline)?;
-        framing::write_frame(&mut stream, &[OP_PING, 2], deadline)?;
+        framing::write_frame(&mut stream, &[OP_PING, PROTOCOL_VERSION], deadline)?;
         let response = framing::read_frame_bounded(&mut stream, deadline, 2)?;
         if response == [OP_PING] {
             return Ok(None);

@@ -113,6 +113,20 @@ Malformed or truncated v2 payloads fail closed; parsers reject trailing
 bytes where the opcode has a fixed shape. `EXEC` remains available and
 byte-identical for peers that do not advertise `EXEC2`.
 
+The versioned PING request is `0x50` followed by the protocol revision
+byte; both Rust peers take it from the shared `micro_rpc::PROTOCOL_VERSION`
+constant (currently 2) instead of a magic literal, so a future revision
+changes one constant per peer and never the wire shape by accident. The
+request byte and the reply bytes are unchanged by this refactor.
+
+STREAM decision (explicit): `0x53` (`S`) and feature bit `0x02` remain
+defined but fail-closed. No peer advertises `0x02`, both the reference
+relay and vmagent answer a STREAM request with one ERROR frame ("stream op
+not supported"), and hosts must never send STREAM — a stream request can
+never silently half-open. The opcode and the feature bit are reserved on
+the wire and must not be reused for another meaning; unknown feature bits
+stay ignored as above.
+
 For relay v2.0, `PING` request `0x50 0x02` asks for the v2 feature byte
 (`0x0D`: base v2, CANCEL, EXEC2; STREAM is not advertised);
 plain one-byte v1 PING keeps its one-byte reply. `CANCEL` replies with a

@@ -95,7 +95,8 @@ pub mod vsock;
 
 use micro_rpc::framing::{
     self, MAX_FRAME_BYTES, OP_CANCEL, OP_COPY_IN, OP_ERROR, OP_EXEC, OP_EXEC2, OP_EXPORT_DIFF,
-    OP_FEATURE_CANCEL, OP_FEATURE_EXEC2, OP_FEATURE_V2, OP_PING, OP_STREAM, parse_cancel_request,
+    OP_FEATURE_CANCEL, OP_FEATURE_EXEC2, OP_FEATURE_V2, OP_PING, OP_STREAM, PROTOCOL_VERSION,
+    parse_cancel_request,
 };
 use std::any::Any;
 use std::io::{self, ErrorKind, Read, Write};
@@ -176,7 +177,7 @@ impl Agent {
         };
         match opcode {
             OP_PING => {
-                if payload.len() == 2 && payload[1] == 2 {
+                if payload.len() == 2 && payload[1] == PROTOCOL_VERSION {
                     Ok(vec![OP_PING, OP_FEATURES])
                 } else if payload.len() == 1 {
                     Ok(vec![OP_PING])

@@ -15,11 +15,24 @@ use std::time::Instant;
 
 /// Wire opcodes (see the crate doc comment for the full v1 framing).
 pub const OP_PING: u8 = b'P';
+/// The protocol revision byte carried by a versioned PING request
+/// (`[OP_PING, PROTOCOL_VERSION]`) and expected in the body check of the
+/// versioned PING handler. Both peers use this constant; the wire bytes
+/// are unchanged (2 = v2).
+pub const PROTOCOL_VERSION: u8 = 2;
 /// Execute a guest command using the v1 request and reply body.
 pub const OP_EXEC: u8 = b'E';
 /// Report a rejected or malformed request with a UTF-8 error message.
 pub const OP_ERROR: u8 = b'!';
 /// Persistent duplex stream request: u32 stream id, u32 purpose tag, bytes.
+///
+/// EXPLICIT PROTOCOL DECISION (D8): STREAM stays defined and fail-closed.
+/// No peer advertises [`OP_FEATURE_STREAM`] and both the reference relay
+/// and vmagent answer a STREAM request with one ERROR frame ("stream op
+/// not supported"), so a stream request can never silently half-open. The
+/// opcode and feature bit are reserved on the wire — they must not be
+/// reused for another meaning — and hosts must never send STREAM. The
+/// encode/decode helpers stay for conformance tests only.
 pub const OP_STREAM: u8 = b'S';
 /// Cancel a stream or exec generation, addressed by a u32 identifier.
 pub const OP_CANCEL: u8 = b'X';
@@ -34,6 +47,11 @@ pub const MAX_TRANSFER_BLOB_BYTES: usize = 6 * 1024 * 1024;
 /// Advertises support for the v2 feature bitmask.
 pub const OP_FEATURE_V2: u8 = 0x01;
 /// Advertises support for persistent STREAM connections.
+///
+/// EXPLICIT PROTOCOL DECISION (D8): this bit is never advertised by any
+/// peer; receivers that do implement STREAM only for the broker bridge
+/// must still treat an unadvertised STREAM as a protocol error. Unknown
+/// feature bits stay reserved and ignored.
 pub const OP_FEATURE_STREAM: u8 = 0x02;
 /// Advertises support for cancelling an active operation.
 pub const OP_FEATURE_CANCEL: u8 = 0x04;
