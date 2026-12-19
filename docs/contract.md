@@ -479,10 +479,16 @@ timing measurement is stop at 109 ms.
 
 On macOS, `project_flush` is true only after a bounded helper capabilities
 handshake confirms schema version 1 and owner-generation support. The helper
-also advertises `process_identity`, `disk_id`, and `intent`. Linux reports
-false for the VZ project contract. A stop without `--flush-guest` skips only
+also advertises `process_identity`, `disk_id`, and `intent`. Linux advertises
+`project_flush` when the Firecracker provider is configured (`fc_bin` or
+`VMICRO_FC_BIN`): its flush dials the record's sealed transport (vsock with
+the CONNECT handshake) through the same admission gate as macOS — the
+per-name lifecycle lock, record and live-process identity, and the caller's
+generation/attempt/owner binding — then requires the guest to advertise v2
+and FLUSH_ROOT before sending the flush. Other platforms report false. A
+stop without `--flush-guest` skips only
 the flush; it still enforces identity and generation checks.
-accepts `stop --name NAME --generation HEX --flush-guest`. It validates the
+It validates the
 record generation, requires the guest to advertise `FLUSH_ROOT` (feature
 bit `0x20`), and sends the one-byte request `F`. A Linux agent replies with
 `F` only after `syncfs` on the root filesystem succeeds. This exchange has

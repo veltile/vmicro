@@ -660,7 +660,7 @@ fn run(command: Command) -> u8 {
                 "{}",
                 serde_json::json!({
                     "schema_version": 1, "delegated_spawn": supports_delegated_spawn(&paths),
-                    "project_flush": cfg!(target_os = "macos") && supports_project_flush(&paths),
+                    "project_flush": supports_project_flush(&paths),
                     "helpers": helpers
                 })
             );
@@ -2142,7 +2142,14 @@ fn supports_project_flush(paths: &ResolvedPaths) -> bool {
         }
     }
 }
-#[cfg(not(target_os = "macos"))]
+/// Linux advertises guest root flush when the Firecracker provider is
+/// configured: the flush dials the sealed transport and the Linux agent
+/// negotiates the FLUSH_ROOT feature bit (D5).
+#[cfg(target_os = "linux")]
+fn supports_project_flush(paths: &ResolvedPaths) -> bool {
+    std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some()
+}
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn supports_project_flush(_paths: &ResolvedPaths) -> bool {
     false
 }
@@ -2676,6 +2683,38 @@ fn client_for_instance(
     };
     Ok(SerialRpcClient::new(dialer))
 }
+/// Shared flush admission, identical for every provider: the per-name
+/// lifecycle lock, record identity, live process identity, and the caller's
+/// generation/attempt/owner binding. Returns the validated record so each
+/// provider dials its own transport.
+#[cfg(unix)]
+fn admit_flush(
+    name: &str,
+    generation: Option<&str>,
+    attempt: Option<&str>,
+    owner: Option<&str>,
+    paths: &ResolvedPaths,
+) -> Result<Instance, String> {
+    let _lifecycle = lock_instance_lifecycle(&paths.state_dir, name)
+        .map_err(|error| format!("cannot lock the instance for flush: {error}"))?;
+    let (_, record) = read_instance(name, paths)?;
+    validate_committed_vz_record(name, &record, paths)?;
+    if !verify_process_identity(name, record.pid as i32, &record)? {
+        return Err("guest process is no longer running".into());
+    }
+    if generation.is_some_and(|g| record.generation.as_deref() != Some(g))
+        || attempt.is_some_and(|a| record.attempt_id.as_deref() != Some(a))
+        || owner.is_some_and(|o| record.owner_run_id.as_deref() != Some(o))
+        || generation.is_none() && attempt.is_none()
+        || record.spawn_claim_id.is_some()
+            && record.owner_run_id.is_some()
+            && (generation.is_none() || attempt.is_none() || owner.is_none())
+    {
+        return Err("runtime ownership does not match".into());
+    }
+    Ok(record)
+}
+
 fn flush_bound_guest(
     name: &str,
     generation: Option<&str>,
@@ -2685,23 +2724,7 @@ fn flush_bound_guest(
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let _lifecycle = lock_instance_lifecycle(&paths.state_dir, name)
-            .map_err(|error| format!("cannot lock the instance for flush: {error}"))?;
-        let (_, record) = read_instance(name, paths)?;
-        validate_committed_vz_record(name, &record, paths)?;
-        if !verify_process_identity(name, record.pid as i32, &record)? {
-            return Err("guest process is no longer running".into());
-        }
-        if generation.is_some_and(|g| record.generation.as_deref() != Some(g))
-            || attempt.is_some_and(|a| record.attempt_id.as_deref() != Some(a))
-            || owner.is_some_and(|o| record.owner_run_id.as_deref() != Some(o))
-            || generation.is_none() && attempt.is_none()
-            || record.spawn_claim_id.is_some()
-                && record.owner_run_id.is_some()
-                && (generation.is_none() || attempt.is_none() || owner.is_none())
-        {
-            return Err("runtime ownership does not match".into());
-        }
+        let record = admit_flush(name, generation, attempt, owner, paths)?;
         let client = SerialRpcClient::new(
             UnixSocketDialer::new(record.socket_path).map_err(|error| error.to_string())?,
         );
@@ -2709,10 +2732,21 @@ fn flush_bound_guest(
             .flush_root(Duration::from_secs(4))
             .map_err(|error| error.to_string())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let record = admit_flush(name, generation, attempt, owner, paths)?;
+        // D5: dial through the sealed transport, negotiate, and require the
+        // FLUSH_ROOT feature bit — flush_root refuses unless the versioned
+        // PING advertises v2 together with FLUSH_ROOT.
+        let client = client_for_instance(name, &record, paths)?;
+        client
+            .flush_root(Duration::from_secs(4))
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (name, generation, attempt, owner, paths);
-        Err("guest flush is only supported on the macOS VZ path".into())
+        Err("guest flush is not supported on this host".into())
     }
 }
 
@@ -4668,6 +4702,86 @@ mod tests {
             message.contains("VM-affecting commands are refused"),
             "{message}"
         );
+    }
+
+    /// D5: flush admission is identical for both providers — lock, record
+    /// identity, live process identity, and the caller binding. The dialer
+    /// selection beyond this gate is transport-specific.
+    #[cfg(all(test, unix))]
+    #[test]
+    fn flush_admission_validates_identity_and_binding() {
+        use super::{Transport, admit_flush, process_start_token};
+        use std::process::{Command, Stdio};
+        let state = std::env::temp_dir().join(format!("vmicro-d5-admit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(state.join("demo")).unwrap();
+        let paths = ResolvedPaths {
+            config_path: state.join("config.toml"),
+            config: Config::default(),
+            state_dir: state.clone(),
+        };
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("spawn a long-lived fixture process");
+        let pid = child.id();
+        let token = process_start_token(pid).expect("live child exposes its start token");
+        let record = |claim: Option<&str>| Instance {
+            pid,
+            socket_path: state.join("demo").join("relay.sock"),
+            image: "image".into(),
+            created_unix: 1,
+            generation: Some("aaaa1111bbbb".into()),
+            attempt_id: Some("0123456789abcdef0123456789abcdef".into()),
+            disk_id: None,
+            spawn_claim_id: claim.map(str::to_owned),
+            service_id: None,
+            hyperv_vmid: None,
+            owner_run_id: Some("run-1".into()),
+            proc_start: Some(token),
+            transport: Some(Transport::Unix),
+            forwards: Vec::new(),
+        };
+        std::fs::write(
+            state.join("demo").join("instance.json"),
+            serde_json::to_vec(&record(None)).unwrap(),
+        )
+        .unwrap();
+        admit_flush(
+            "demo",
+            Some("aaaa1111bbbb"),
+            Some("0123456789abcdef0123456789abcdef"),
+            Some("run-1"),
+            &paths,
+        )
+        .expect("the exact binding is admitted");
+        let mismatched = admit_flush("demo", Some("cccc2222dddd"), None, None, &paths).unwrap_err();
+        assert!(
+            mismatched.contains("ownership does not match"),
+            "{mismatched}"
+        );
+        // A claim-bound record requires generation, attempt, and owner.
+        std::fs::write(
+            state.join("demo").join("instance.json"),
+            serde_json::to_vec(&record(Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))).unwrap(),
+        )
+        .unwrap();
+        let unbound = admit_flush("demo", Some("aaaa1111bbbb"), None, None, &paths).unwrap_err();
+        assert!(unbound.contains("ownership does not match"), "{unbound}");
+        // A gone process refuses before any guest dial.
+        child.kill().expect("kill the fixture process");
+        let _ = child.wait();
+        let dead = admit_flush(
+            "demo",
+            Some("aaaa1111bbbb"),
+            Some("0123456789abcdef0123456789abcdef"),
+            Some("run-1"),
+            &paths,
+        )
+        .unwrap_err();
+        assert!(dead.contains("no longer running"), "{dead}");
+        let _ = std::fs::remove_dir_all(state);
     }
 
     /// D3 regression: a VZ finish without positive terminal evidence must
