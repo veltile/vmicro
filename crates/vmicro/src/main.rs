@@ -1749,15 +1749,15 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         paths.config.fc_gid.unwrap_or(1000),
     );
     match result {
-        Ok((pid, socket_path)) => {
+        Ok(spawned) => {
             let dir = paths.state_dir.join(&spec.name);
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 eprintln!("spawn: state directory: {e}");
                 return 2;
             }
             let instance = Instance {
-                pid,
-                socket_path,
+                pid: spawned.pid,
+                socket_path: spawned.vsock_socket.clone(),
                 image: kernel.parent().unwrap_or(&kernel).display().to_string(),
                 created_unix: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1770,22 +1770,43 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
                 service_id: None,
                 hyperv_vmid: None,
                 owner_run_id: spec.owner_run_id.clone(),
-                proc_start: process_start_token(std::process::id()),
+                proc_start: Some(spawned.proc_start),
                 forwards: spec.forwards.clone(),
             };
-            match serde_json::to_vec(&instance) {
-                Ok(b) => match std::fs::write(dir.join("instance.json"), b) {
-                    Ok(()) => 0,
-                    Err(e) => {
-                        eprintln!("spawn: write instance registry: {e}");
-                        2
-                    }
-                },
+            let bytes = match serde_json::to_vec(&instance) {
+                Ok(b) => b,
                 Err(e) => {
                     eprintln!("spawn: write instance registry: {e}");
-                    2
+                    return 2;
                 }
+            };
+            if let Err(e) = std::fs::write(dir.join("instance.json"), &bytes) {
+                eprintln!("spawn: write instance registry: {e}");
+                return 2;
             }
+            // The recorded identity must re-derive immediately after the
+            // record exists: the same start token must still answer for the
+            // recorded pid, or this spawn fails and the started VMM is
+            // cleaned up instead of leaking an unmanaged provider.
+            let verified = instance.proc_start.is_some()
+                && process_start_token(spawned.pid) == instance.proc_start
+                && non_running_process_state(spawned.pid).is_none();
+            if !verified {
+                let terminated = firecracker::terminate_vmm(spawned.pid);
+                let _ = std::fs::remove_file(dir.join("instance.json"));
+                let _ = std::fs::remove_file(&spawned.vsock_socket);
+                eprintln!(
+                    "spawn: recorded provider identity failed verification; the started VMM \
+                     was {} and no instance record was kept",
+                    if terminated {
+                        "stopped"
+                    } else {
+                        "not provably stopped"
+                    }
+                );
+                return 2;
+            }
+            0
         }
         Err(e) => {
             eprintln!("spawn: {e}");
@@ -2356,6 +2377,11 @@ fn status(name: &str, paths: &ResolvedPaths) -> u8 {
                 eprintln!("{error}");
                 "record_error"
             } else if let Some(state) = non_running_process_state(i.pid) {
+                // A Firecracker record from before the process-identity
+                // binding cannot re-derive its identity: a gone pid alone is
+                // process_unknown, never a confirmed stop.
+                #[cfg(target_os = "linux")]
+                let state = stopped_state_for_record(state, i.proc_start);
                 state
             } else if i.proc_start.is_some() && process_start_token(i.pid) != i.proc_start {
                 "process_unknown"
@@ -2549,6 +2575,17 @@ fn non_running_process_state(_pid: u32) -> Option<&'static str> {
     // No process liveness probe on this host yet: the state stays honest
     // instead of guessing "stopped" from an unreadable signal.
     Some("process_unknown")
+}
+
+/// A gone pid is a confirmed stop only when the record's identity can be
+/// re-derived: a record without a start token (the pre-D1 Firecracker
+/// format recorded the jailer launcher) is process_unknown, never stopped.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn stopped_state_for_record(observed: &'static str, proc_start: Option<u64>) -> &'static str {
+    match (observed, proc_start) {
+        ("stopped", None) => "process_unknown",
+        (other, _) => other,
+    }
 }
 #[cfg(target_os = "linux")]
 fn client_for_instance(name: &str, i: &Instance) -> Option<SerialRpcClient<HostDialer>> {
@@ -3443,6 +3480,9 @@ fn write_stop_receipt(
     Ok(())
 }
 
+/// The VZ helper's terminal checkpoint payload. Only the macOS VZ finish
+/// path consumes it; Linux Firecracker records carry no helper terminal.
+#[cfg(not(target_os = "linux"))]
 #[derive(serde::Deserialize)]
 struct VzTerminalEvent {
     schema: u8,
@@ -3455,6 +3495,10 @@ struct VzTerminalEvent {
     flush_outcome: String,
 }
 
+/// Decode and identity-check the helper terminal event for this instance.
+/// `Ok(false)` means the evidence is absent — never treat it as proof of a
+/// stop (D3 keeps this honest: absence refuses the finish).
+#[cfg(not(target_os = "linux"))]
 fn validate_vz_terminal_event(
     name: &str,
     instance: &Instance,
@@ -3598,7 +3642,14 @@ fn stop_unix(
                     return 1;
                 }
                 match verify_process_identity(name, pid, &current) {
-                    Ok(true) => {}
+                    Ok(true) =>
+                    {
+                        #[cfg(target_os = "linux")]
+                        if let Err(reason) = plan_provider_stop(instance, expected) {
+                            eprintln!("stop refused for instance {name}: {reason}");
+                            return 1;
+                        }
+                    }
                     Ok(false) => {
                         return finish_confirmed_dead(
                             name,
@@ -3704,54 +3755,32 @@ fn stop_unix(
     match read_instance(name, paths) {
         Ok((_, current)) if matches_instance(&current) => {
             match verify_process_identity(name, pid, &current) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return finish_confirmed_dead(
-                        name,
-                        dir,
-                        &current,
-                        flush,
-                        retain_reservation,
-                        paths,
+                Ok(true) => {
+                    // Death was confirmed before this re-check: a live match
+                    // now means the outcome is uncertain (a reused pid or a
+                    // race) — refuse and keep every file.
+                    eprintln!(
+                        "instance {name}: provider process is live again after teardown; \
+                         outcome unknown, nothing was cleaned up"
                     );
+                    1
+                }
+                Ok(false) => {
+                    finish_confirmed_dead(name, dir, &current, flush, retain_reservation, paths)
                 }
                 Err(msg) => {
                     eprintln!("{msg}");
-                    return 1;
+                    1
                 }
             }
         }
         Err(error) if error.starts_with("unknown instance:") => {
             // The helper may have completed cleanup. The process identity was
             // checked before signaling and death is now confirmed.
-            return finish_confirmed_dead(name, dir, instance, flush, retain_reservation, paths);
+            finish_confirmed_dead(name, dir, instance, flush, retain_reservation, paths)
         }
         _ => {
             eprintln!("instance identity changed for {name}; cleanup refused");
-            return 1;
-        }
-    }
-    if let Err(error) = write_stop_receipt(name, instance, flush, paths) {
-        eprintln!("instance {name}: stop checkpoint not committed: {error}; no runner cleanup");
-        return 1;
-    }
-    if let Err(error) = std::fs::remove_file(&instance.socket_path)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("instance {name}: failed to remove socket: {error}");
-        return 1;
-    }
-    // A Firecracker instance record does not own a host network namespace.
-    // Leave any namespaces from older builds untouched.
-    match std::fs::remove_file(dir.join("instance.json")) {
-        Ok(()) => {
-            if !retain_reservation {
-                release_reservation(name, instance.generation.as_deref(), paths);
-            }
-            0
-        }
-        Err(error) => {
-            eprintln!("instance {name}: failed to remove marker: {error}");
             1
         }
     }
@@ -3776,6 +3805,48 @@ fn verify_process_identity(name: &str, pid: i32, instance: &Instance) -> Result<
         Some(_) => Ok(true),
     }
 }
+/// The Firecracker provider stop decision goes through the provider
+/// planning path (`firecracker::stop_provider`, wrapping
+/// `lifecycle::plan_stop`): a live, verified VMM becomes exactly one
+/// RequestShutdown decision, and any other verdict refuses before a
+/// signal is sent.
+#[cfg(target_os = "linux")]
+fn plan_provider_stop(instance: &Instance, generation: Option<&str>) -> Result<(), String> {
+    let binding = StopBinding {
+        owner: instance.owner_run_id.as_deref(),
+        generation,
+        disk_id: instance.disk_id.as_deref(),
+        attempt_id: instance.attempt_id.as_deref().unwrap_or_default(),
+    };
+    match firecracker::stop_provider(binding, StopRuntime::Live, ReceiptState::Missing) {
+        firecracker::ProviderResult::Confirmed(StopAction::RequestShutdown) => Ok(()),
+        firecracker::ProviderResult::Confirmed(_) => Err("unexpected stop plan".into()),
+        firecracker::ProviderResult::Refused(reason)
+        | firecracker::ProviderResult::Unknown(reason) => Err(reason.to_string()),
+    }
+}
+/// Positive Firecracker terminal evidence: the recorded provider process
+/// (pid + recorded start token) is provably gone AND the per-attempt API
+/// socket provably no longer answers. A record without a start token
+/// cannot re-derive its identity and is never reported as a confirmed
+/// stop.
+#[cfg(target_os = "linux")]
+fn firecracker_terminal_evidence(
+    instance: &Instance,
+    paths: &ResolvedPaths,
+) -> Result<(), &'static str> {
+    if instance.proc_start.is_none() {
+        return Err("record has no process start token; identity cannot be re-derived");
+    }
+    let attempt = instance
+        .attempt_id
+        .as_deref()
+        .ok_or("record has no attempt binding")?;
+    let socket = firecracker::api_socket_path(&paths.state_dir, attempt)
+        .map_err(|_| "attempt binding is invalid")?;
+    let pid_gone = process_confirmed_dead(instance.pid as i32);
+    firecracker::terminal_stop_evidence(pid_gone, firecracker::probe_api_socket(&socket))
+}
 #[cfg(unix)]
 fn finish_confirmed_dead(
     name: &str,
@@ -3785,6 +3856,19 @@ fn finish_confirmed_dead(
     retain_reservation: bool,
     paths: &ResolvedPaths,
 ) -> u8 {
+    // Positive terminal evidence is provider-specific and must be positive:
+    // a Firecracker record requires the recorded VMM (pid + start token)
+    // provably gone AND the per-attempt API socket provably silent; a VZ
+    // record requires the helper checkpoint corroborating the same spawn.
+    #[cfg(target_os = "linux")]
+    if let Err(reason) = firecracker_terminal_evidence(instance, paths) {
+        eprintln!(
+            "instance {name}: terminal evidence unavailable ({reason}); outcome unknown, \
+             preserving record and reservation"
+        );
+        return 1;
+    }
+    #[cfg(not(target_os = "linux"))]
     // The helper checkpoint corroborates the same published spawn.
     // A distinct runner receipt below, not a manufactured copy of the
     // expected binding, is the only source of confirmed guest flush.
@@ -4388,9 +4472,26 @@ mod tests {
     use super::signal_after_recheck;
     use super::{
         Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput, forwarded_cmdline,
-        helper_capability_fields, resolve_spawn_spec, sha256_hex, validate_forwards, version_line,
-        write_stop_receipt,
+        helper_capability_fields, resolve_spawn_spec, sha256_hex, stopped_state_for_record,
+        validate_forwards, version_line, write_stop_receipt,
     };
+
+    /// A gone pid is a confirmed stop only for records whose identity can
+    /// be re-derived: pre-D1 Firecracker records (jailer launcher pid, no
+    /// start token) are process_unknown, never stopped.
+    #[test]
+    fn gone_pid_without_start_token_is_process_unknown() {
+        assert_eq!(stopped_state_for_record("stopped", None), "process_unknown");
+        assert_eq!(stopped_state_for_record("stopped", Some(777)), "stopped");
+        assert_eq!(
+            stopped_state_for_record("process_unknown", None),
+            "process_unknown"
+        );
+        assert_eq!(
+            stopped_state_for_record("process_unknown", Some(1)),
+            "process_unknown"
+        );
+    }
 
     #[test]
     fn firecracker_spawn_input_refuses_unsupported_forwards() {

@@ -439,6 +439,87 @@ fn guest_relay_accepts_a_second_connection_after_first_closes() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// D1: terminal-evidence composition. A confirmed Firecracker teardown
+/// needs the recorded process provably gone AND the per-attempt API socket
+/// provably silent; an undecided probe is a refusal, never a stop.
+#[test]
+fn terminal_evidence_table_refuses_undecided_and_living_providers() {
+    assert_eq!(
+        firecracker::terminal_stop_evidence(true, firecracker::ApiProbe::Silent),
+        Ok(())
+    );
+    assert_eq!(
+        firecracker::terminal_stop_evidence(false, firecracker::ApiProbe::Silent),
+        Err("vmm_process_still_alive")
+    );
+    assert_eq!(
+        firecracker::terminal_stop_evidence(true, firecracker::ApiProbe::Answering),
+        Err("api_socket_still_answers")
+    );
+    assert_eq!(
+        firecracker::terminal_stop_evidence(true, firecracker::ApiProbe::Unknown("io")),
+        Err("api_socket_evidence_unknown")
+    );
+}
+
+/// D1: /proc parsing fixtures. The comm field may contain parentheses and
+/// spaces; the columns after it must not shift.
+#[test]
+fn proc_stat_and_socket_table_parsing_survive_hostile_comms() {
+    let stat = "4242 (fir)ecracker --sock) S 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 77777 1 1";
+    assert_eq!(
+        firecracker::start_ticks_from_stat(stat),
+        Some(77777),
+        "the last ')' closes the comm field"
+    );
+    assert_eq!(firecracker::process_state_from_stat(stat), Some('S'));
+    let table = "0000000000000000: 00000002 00000000 00010000 0001 01 424242 /jail/a/root/run/firecracker.socket\n";
+    assert_eq!(
+        firecracker::api_socket_inode(table, "/jail/a/root/run/firecracker.socket"),
+        Ok(424242)
+    );
+    let links = [
+        (9u32, "socket:[424242]".to_string()),
+        (8u32, "anon_inode:[eventfd]".to_string()),
+    ];
+    assert_eq!(
+        firecracker::owner_pid_of_socket(&links, 424242),
+        Some(9),
+        "only the process owning the API socket descriptor is the VMM"
+    );
+}
+
+/// D1: the per-attempt API socket probe against a live listener, a listener
+/// that vanished, and a path that was never a socket.
+#[cfg(unix)]
+#[test]
+fn api_socket_probe_reflects_listener_presence() {
+    use std::os::unix::net::UnixListener;
+    let root = std::env::temp_dir().join(format!("vmicro-fc-probe-fixture-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let socket = root.join("firecracker.socket");
+    let listener = UnixListener::bind(&socket).unwrap();
+    assert_eq!(
+        firecracker::probe_api_socket(&socket),
+        firecracker::ApiProbe::Answering,
+        "a live API listener means the VMM is still serving"
+    );
+    drop(listener);
+    std::fs::remove_file(&socket).unwrap();
+    assert_eq!(
+        firecracker::probe_api_socket(&socket),
+        firecracker::ApiProbe::Silent
+    );
+    let plain = root.join("plain");
+    std::fs::write(&plain, b"file").unwrap();
+    assert!(matches!(
+        firecracker::probe_api_socket(&plain),
+        firecracker::ApiProbe::Unknown(_)
+    ));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[cfg(unix)]
 #[test]
 fn api_peer_observes_all_configuration_calls_before_instance_start() {

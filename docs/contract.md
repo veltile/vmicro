@@ -200,6 +200,24 @@ only; it is not live-verified on a Firecracker host. Stop does not manage
 host network namespaces. Any namespace left by an older build is neither
 adopted nor removed.
 
+The Firecracker instance record carries the identity of the long-lived VMM
+process: `pid` is the provider that binds the per-attempt API socket (never
+the short-lived `--daemonize` jailer launcher), and `proc_start` is that
+pid's `/proc/<pid>/stat` start-time token, verified immediately after the
+record is written (a failed verification terminates the started VMM and
+leaves no record). The stop decision goes through the provider planning
+path and then signals exactly that held pid and waits for its confirmed
+exit within a bounded deadline before escalating. Cleanup happens only
+after positive terminal evidence: the recorded pid and start token are
+provably gone AND the per-attempt API socket no longer answers. An
+identity mismatch, a process still alive at the deadline, or an
+undecidable outcome refuses with a nonzero exit and keeps every file,
+reporting an unknown/uncertain state. An instance record whose
+`proc_start` cannot be re-derived (the pre-identity record format) is
+reported `process_unknown` and its stop is refused for manual
+reconciliation — a gone pid alone is never terminal proof for such
+records.
+
 ### Windows Hyper-V provider
 
 On Windows, `spawn` uses PowerShell cmdlets from the Hyper-V module. The

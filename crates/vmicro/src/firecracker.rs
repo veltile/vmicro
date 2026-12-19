@@ -349,6 +349,235 @@ pub fn stop_provider(
     }
 }
 
+/// The VMM process identity recorded for one spawn attempt: the pid of the
+/// long-lived Firecracker process itself plus its `/proc/<pid>/stat` start
+/// time, the same token `crate::process_start_token` re-derives later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmmIdentity {
+    pub pid: u32,
+    pub proc_start: u64,
+}
+
+/// Observation of the per-attempt Firecracker API socket during teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiProbe {
+    /// Nothing answers: the socket file is gone or nothing listens behind it.
+    Silent,
+    /// The API socket still accepts connections — the VMM is still serving.
+    Answering,
+    /// The probe could not decide (unexpected I/O error) — evidence absent.
+    Unknown(&'static str),
+}
+
+/// Positive terminal evidence for a confirmed teardown of this provider:
+/// the recorded process is provably gone AND the per-attempt API socket
+/// provably no longer answers. Anything less is a refusal, never a stop.
+pub fn terminal_stop_evidence(pid_gone: bool, api: ApiProbe) -> Result<(), &'static str> {
+    if !pid_gone {
+        return Err("vmm_process_still_alive");
+    }
+    match api {
+        ApiProbe::Silent => Ok(()),
+        ApiProbe::Answering => Err("api_socket_still_answers"),
+        ApiProbe::Unknown(_) => Err("api_socket_evidence_unknown"),
+    }
+}
+
+/// One `/proc/net/unix` data row: `(inode, bound path)`. Rows with fewer
+/// columns, or without a bound path (unbound sockets), parse to `None` or
+/// an empty path and never match a real socket path.
+pub fn parse_socket_row(line: &str) -> Option<(u64, &str)> {
+    let mut columns = line.splitn(8, ' ');
+    let inode = columns.nth(6)?.parse().ok()?;
+    Some((inode, columns.next().unwrap_or("")))
+}
+
+/// The inode of the unix socket bound to exactly `path`, parsed from
+/// `/proc/net/unix` text. Multiple distinct bindings for one path are
+/// refused — a single listener is the only unambiguous VMM identity.
+pub fn api_socket_inode(table: &str, path: &str) -> Result<u64, &'static str> {
+    let mut found: Option<u64> = None;
+    for line in table.lines() {
+        let Some((inode, bound_path)) = parse_socket_row(line) else {
+            continue;
+        };
+        if bound_path != path {
+            continue;
+        }
+        match found {
+            Some(existing) if existing != inode => return Err("ambiguous_socket_bindings"),
+            _ => found = Some(inode),
+        }
+    }
+    found.ok_or("socket_binding_not_found")
+}
+
+/// Parse a `/proc/<pid>/fd/<n>` readlink payload of the shape `socket:[ino]`.
+pub fn socket_inode_from_link(link: &str) -> Option<u64> {
+    let inner = link.strip_prefix("socket:[")?.strip_suffix(']')?;
+    inner.parse().ok()
+}
+
+/// The pid whose open descriptor refers to `inode`. Inputs are
+/// `(pid, readlink payload)` rows gathered from `/proc/<pid>/fd`.
+pub fn owner_pid_of_socket<'a>(
+    links: impl IntoIterator<Item = &'a (u32, String)>,
+    inode: u64,
+) -> Option<u32> {
+    let mut owner: Option<u32> = None;
+    for (pid, link) in links {
+        if socket_inode_from_link(link) == Some(inode) {
+            match owner {
+                Some(existing) if existing != *pid => return None,
+                _ => owner = Some(*pid),
+            }
+        }
+    }
+    owner
+}
+
+/// Field 22 of `/proc/<pid>/stat` (process start time in clock ticks),
+/// parsed after the comm field so a `)` inside the process name cannot
+/// shift the columns. Identical to `crate::process_start_token` on Linux.
+pub fn start_ticks_from_stat(stat: &str) -> Option<u64> {
+    let end = stat.rfind(')')?;
+    stat[end + 2..].split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The single-character process state (field 3 of `/proc/<pid>/stat`),
+/// parsed after the comm field for the same reason.
+pub fn process_state_from_stat(stat: &str) -> Option<char> {
+    let end = stat.rfind(')')?;
+    stat[end + 2..].chars().next()
+}
+
+/// The per-attempt Firecracker API socket path used for terminal evidence.
+/// The full layout validation still runs; the port only shapes the guest
+/// listener name and does not affect this path.
+pub fn api_socket_path(base: &Path, attempt: &str) -> Result<PathBuf, &'static str> {
+    firecracker_layout(base, "firecracker", attempt, 1024).map(|layout| layout.api_socket)
+}
+
+/// The VMM pid is derived from who owns the API socket, never from the
+/// short-lived `--daemonize` jailer launcher: only the long-lived VMM binds
+/// that socket, so socket ownership is the provider identity. The /proc
+/// readers below are Linux-only; the socket probe is host-testable.
+#[cfg(any(target_os = "linux", test))]
+mod proc_identity {
+    use super::ApiProbe;
+    use std::path::Path;
+
+    /// Observe the per-attempt API socket for teardown evidence: a vanished
+    /// socket file, or a socket file with no listener behind it, means
+    /// nothing answers; an unexpected probe error is evidence absent.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn probe_api_socket(path: &Path) -> ApiProbe {
+        use std::os::unix::net::UnixStream;
+        match UnixStream::connect(path) {
+            Ok(_) => ApiProbe::Answering,
+            Err(error) => match error.raw_os_error() {
+                Some(libc::ENOENT) | Some(libc::ECONNREFUSED) => ApiProbe::Silent,
+                Some(libc::ENOTSOCK) => ApiProbe::Unknown("api socket is not a socket"),
+                _ => ApiProbe::Unknown("api socket probe failed"),
+            },
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_socket_inode(api_socket: &Path) -> Result<u64, &'static str> {
+        let table =
+            std::fs::read_to_string("/proc/net/unix").map_err(|_| "proc_net_unix_unreadable")?;
+        super::api_socket_inode(&table, &api_socket.display().to_string())
+    }
+
+    /// Scan `/proc/<pid>/fd` for the open descriptor referring to `inode`.
+    #[cfg(target_os = "linux")]
+    fn socket_owner(inode: u64) -> Result<Option<u32>, &'static str> {
+        let mut links = Vec::new();
+        let entries = std::fs::read_dir("/proc").map_err(|_| "proc_unreadable")?;
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+                continue; // descriptors of foreign processes stay unreadable
+            };
+            for fd in fds.flatten() {
+                if let Ok(link) = std::fs::read_link(fd.path()) {
+                    links.push((pid, link.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        Ok(super::owner_pid_of_socket(&links, inode))
+    }
+
+    /// Resolve the VMM identity behind `api_socket`, polling until
+    /// `deadline` because the listener may still be starting. A deadline
+    /// exhaustion, an ambiguous owner, or an unreadable stat line is an
+    /// error — spawn then fails closed instead of recording a guess.
+    #[cfg(target_os = "linux")]
+    pub fn resolve_vmm_identity(
+        api_socket: &Path,
+        deadline: std::time::Instant,
+    ) -> Result<super::VmmIdentity, String> {
+        let mut last = "identity unresolved".to_string();
+        while std::time::Instant::now() < deadline {
+            match read_socket_inode(api_socket)
+                .and_then(|inode| socket_owner(inode).map(|owner| (inode, owner)))
+            {
+                Err(reason) => last = reason.to_string(),
+                Ok((_inode, Some(pid))) => {
+                    return match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                        Ok(stat) => match super::start_ticks_from_stat(&stat) {
+                            Some(proc_start) => Ok(super::VmmIdentity { pid, proc_start }),
+                            None => Err(format!("cannot parse /proc/{pid}/stat start time")),
+                        },
+                        Err(error) => Err(format!("cannot read /proc/{pid}/stat: {error}")),
+                    };
+                }
+                Ok((_inode, None)) => last = "no process owns the API socket".to_string(),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Err(format!("firecracker-vmm-identity-unknown: {last}"))
+    }
+
+    /// Best-effort cleanup after a failed spawn: SIGKILL the identified VMM
+    /// and poll for its death. Signal delivery is not death; the poll is.
+    /// The death check mirrors `crate::process_confirmed_dead` (ESRCH or a
+    /// zombie state) locally so this module also compiles inside the
+    /// fixture-test crate, which has no binary-crate items.
+    #[cfg(target_os = "linux")]
+    pub fn terminate_vmm(pid: u32) -> bool {
+        fn confirmed_dead(pid: i32) -> bool {
+            // SAFETY: kill takes a pid and a signal number.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            }
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| super::process_state_from_stat(&stat))
+                .is_some_and(|state| state == 'Z')
+        }
+        // SAFETY: kill takes a pid and a signal number.
+        if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if confirmed_dead(pid as i32) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        confirmed_dead(pid as i32)
+    }
+}
+#[cfg(any(target_os = "linux", test))]
+pub use proc_identity::probe_api_socket;
+#[cfg(target_os = "linux")]
+pub use proc_identity::{resolve_vmm_identity, terminate_vmm};
+
 pub fn config_json(
     kernel: &Path,
     rootfs: &Path,
@@ -541,6 +770,15 @@ fn resolve_launch_tools(
     })
 }
 
+/// The outcome of one successful Firecracker spawn: the long-lived VMM
+/// process identity plus the guest control socket for this attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnedVmm {
+    pub pid: u32,
+    pub proc_start: u64,
+    pub vsock_socket: PathBuf,
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
@@ -551,7 +789,7 @@ pub fn spawn(
     mkfs: &Path,
     uid: u32,
     gid: u32,
-) -> Result<(u32, PathBuf), String> {
+) -> Result<SpawnedVmm, String> {
     use std::process::Command;
     // This profile has no NIC, and the jailer is not joined to a custom
     // network namespace. Its provider and disk tools are the only dependencies.
@@ -631,11 +869,10 @@ pub fn spawn(
     std::fs::create_dir_all(layout.jail_root.join("run"))
         .map_err(|e| format!("cannot create jail run directory: {e}"))?;
     let args = jailer_argv(&spec.attempt_id, &fc, state, uid, gid);
-    let child = Command::new(&jailer)
+    Command::new(&jailer)
         .args(args)
         .spawn()
         .map_err(|e| format!("cannot start jailer: {e}"))?;
-    let pid = child.id();
     let fc_socket = layout.api_socket.clone();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !fc_socket.exists() {
@@ -656,7 +893,13 @@ pub fn spawn(
         .ok_or("firecracker-preflight: /version omitted version")?;
     let expected_version = std::env::var("VMICRO_FC_VERSION").ok();
     compare_provider_versions(vmm_version, &jailer_version, expected_version.as_deref())?;
+    // Identify the long-lived VMM behind the API socket BEFORE the VM is
+    // configured: the jailer launcher exits on --daemonize, and only the
+    // VMM itself binds the socket, so socket ownership is the provider
+    // identity recorded in the instance registry.
     let vsock = layout.guest_control_listener.clone();
+    let identity_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let identity = resolve_vmm_identity(&fc_socket, identity_deadline)?;
     let cid = cid_for(&spec.name);
     configure_and_start(
         &fc_socket,
@@ -664,8 +907,17 @@ pub fn spawn(
         &workspace,
         cid,
         &layout.guest_channel_base,
-    )?;
-    Ok((pid, vsock))
+    )
+    .inspect_err(|_| {
+        // The VMM is identified and the VM start failed: do not leave an
+        // orphan provider running with no instance record.
+        terminate_vmm(identity.pid);
+    })?;
+    Ok(SpawnedVmm {
+        pid: identity.pid,
+        proc_start: identity.proc_start,
+        vsock_socket: vsock,
+    })
 }
 
 // firecracker vsock protocol (published): each packet has an 8-byte LE
@@ -1021,6 +1273,123 @@ mod tests {
         );
         assert_eq!(drive_json(Path::new("/root"), true)["is_read_only"], true);
         assert_eq!(vsock_json(3, Path::new("/sock"))["guest_cid"], 3);
+    }
+
+    #[test]
+    fn api_socket_inode_matches_one_exact_binding() {
+        let table = "\
+0000000000000000: 00000002 00000000 00010000 0001 01 12019 /jail/firecracker/attempt/root/run/firecracker.socket
+0000000000000000: 00000002 00000000 00010000 0001 01 12020 /other/rpc.sock
+0000000000000000: 00000003 00000000 00000000 0002 01 12021 /jail/firecracker/attempt/root/run/firecracker.socket
+";
+        assert_eq!(
+            api_socket_inode(
+                table,
+                "/jail/firecracker/attempt/root/run/firecracker.socket"
+            ),
+            Err("ambiguous_socket_bindings")
+        );
+        let table = "\
+0000000000000000: 00000002 00000000 00010000 0001 01 12019 /jail/firecracker/attempt/root/run/firecracker.socket
+0000000000000000: 00000002 00000000 00010000 0001 01 12020 /other/rpc.sock
+";
+        assert_eq!(
+            api_socket_inode(
+                table,
+                "/jail/firecracker/attempt/root/run/firecracker.socket"
+            ),
+            Ok(12019)
+        );
+        assert_eq!(
+            api_socket_inode(table, "/other/rpc.sock"),
+            Ok(12020),
+            "an unbound trailing entry without a path column must not break parsing"
+        );
+        assert_eq!(
+            api_socket_inode(table, "/missing.sock"),
+            Err("socket_binding_not_found")
+        );
+    }
+
+    #[test]
+    fn socket_owner_and_stat_ticks_parse_fail_closed() {
+        assert_eq!(socket_inode_from_link("socket:[12019]"), Some(12019));
+        assert_eq!(socket_inode_from_link("socket:[x]"), None);
+        assert_eq!(socket_inode_from_link("[12019]"), None);
+        let links = [
+            (4242u32, "socket:[12019]".to_string()),
+            (99u32, "socket:[12020]".to_string()),
+            (7u32, "/run/firecracker.socket".to_string()),
+        ];
+        assert_eq!(owner_pid_of_socket(&links, 12019), Some(4242));
+        assert_eq!(owner_pid_of_socket(&links, 12020), Some(99));
+        assert_eq!(owner_pid_of_socket(&links, 1), None);
+        // Two different pids owning the same socket inode is ambiguous.
+        let conflicting = [
+            (4242u32, "socket:[12019]".to_string()),
+            (4243u32, "socket:[12019]".to_string()),
+        ];
+        assert_eq!(owner_pid_of_socket(&conflicting, 12019), None);
+        // The stat parser must survive a comm field containing parens and
+        // spaces, and refuse a truncated line.
+        let stat = "4242 (firecracker: --api-sock) S 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 77777 1 1 18446744073709551615 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1";
+        assert_eq!(start_ticks_from_stat(stat), Some(77777));
+        assert_eq!(process_state_from_stat(stat), Some('S'));
+        assert_eq!(start_ticks_from_stat("4242 (x) S 1"), None);
+    }
+
+    #[test]
+    fn terminal_stop_evidence_requires_process_gone_and_socket_silent() {
+        assert_eq!(terminal_stop_evidence(true, ApiProbe::Silent), Ok(()));
+        assert_eq!(
+            terminal_stop_evidence(false, ApiProbe::Silent),
+            Err("vmm_process_still_alive")
+        );
+        assert_eq!(
+            terminal_stop_evidence(true, ApiProbe::Answering),
+            Err("api_socket_still_answers")
+        );
+        assert_eq!(
+            terminal_stop_evidence(true, ApiProbe::Unknown("probe failed")),
+            Err("api_socket_evidence_unknown"),
+            "an undecided probe is evidence absent, never a confirmed stop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_socket_probe_distinguishes_listening_silent_and_not_a_socket() {
+        use std::os::unix::net::UnixListener;
+        let root = std::env::temp_dir().join(format!("vmicro-fc-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("firecracker.socket");
+        let listener = UnixListener::bind(&path).unwrap();
+        assert_eq!(probe_api_socket(&path), ApiProbe::Answering);
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(probe_api_socket(&path), ApiProbe::Silent);
+        assert_eq!(
+            probe_api_socket(&root.join("does-not-exist.sock")),
+            ApiProbe::Silent
+        );
+        let plain = root.join("plain.txt");
+        std::fs::write(&plain, b"not a socket").unwrap();
+        assert!(matches!(probe_api_socket(&plain), ApiProbe::Unknown(_)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn provider_terminal_evidence_path_is_per_attempt_and_validated() {
+        let attempt = "0123456789abcdef0123456789abcdef";
+        let socket = api_socket_path(Path::new("/state"), attempt).unwrap();
+        assert_eq!(
+            socket,
+            Path::new("/state/firecracker")
+                .join(attempt)
+                .join("root/run/firecracker.socket")
+        );
+        assert!(api_socket_path(Path::new("/state"), "short").is_err());
     }
 
     #[cfg(unix)]
