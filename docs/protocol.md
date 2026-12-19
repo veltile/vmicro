@@ -148,7 +148,12 @@ and refuse with ERROR `EXEC2 deadline exceeded; child process group
 killed`, and CANCEL acknowledgement bytes are identical. vmagent's AF_UNIX
 `--listen` mode serves one thread per connection, so a CANCEL can reach a
 group whose EXEC is still draining on another connection (the sequential
-console mode keeps the relay's limitation). vmagent fails closed for STREAM
+console mode keeps the relay's limitation). The vsock modes are sequential
+too, one connection at a time: in `--vsock` mode the guest dials the host
+(CID 2 — the macOS VZ helper bridge), while in `--vsock-listen` mode the
+guest listens and the host initiates the connection (the Firecracker
+runtime, whose host side dials the guest over the VMM's vsock UDS); the
+framed protocol is identical in both. vmagent fails closed for STREAM
 with ERROR `stream op not supported by agent v2.0`; no partial stream
 behavior is implemented. One policy delta: the COPY_IN request carries no
 allow-hidden flag byte, so both peers refuse hidden path components

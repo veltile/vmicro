@@ -74,19 +74,30 @@ suites, but it is no longer installed. BusyBox and its applet symlinks are
 removed so the image ships exactly one executable.
 
 vmagent reads and writes protocol frames on `/dev/console` through
-stdin/stdout (default mode). On linux it also has `--vsock [port]` (default
-port 1024): the same framed protocol over an AF_VSOCK connection dialed to
-the host (CID 2) — the transport for the macOS VZ runtime, whose helper
-bridges guest vsock port 1024 to an AF_UNIX socket on the host. Booting the
-image in vsock mode means `init=/vmagent --vsock` on the kernel cmdline
-(hvc0 console and virtio-socket are independent devices; nothing else on
-the command line changes). While `--vsock` is active the console is
-diagnostics-out only (the helper mirrors it to its stderr) — console stdio
-is not served in parallel; if the host listener is unreachable after the
-bounded retry budget (250ms interval, ~30s — pre-listener refusals are
-expected because the helper arms its listener after VM start), vmagent
-logs to stderr and serves the console for the rest of its lifetime instead
-of exiting (it is PID 1). `--listen <path>` for an AF_UNIX listener is
+stdin/stdout (default mode). On linux it also has two AF_VSOCK modes
+carrying the same framed protocol; they differ only in who dials.
+`--vsock [port]` (default port 1024) dials the host (CID 2) — the
+transport for the macOS VZ runtime, whose helper bridges guest vsock port
+1024 to an AF_UNIX socket on the host. `--vsock-listen [port]` (default
+port 1024) instead listens on the guest vsock port for host-initiated
+connections — the transport for the Firecracker runtime, whose host side
+connects to the vsock UDS the VMM exposes and sends the vsock CONNECT
+packet for the guest CID and port, so the guest must listen. The listener
+binds `VMADDR_CID_ANY` and therefore answers on whichever CID the guest
+was allocated. The framed protocol is identical in both modes. Booting
+the image in vsock mode means `init=/vmagent --vsock` (VZ) or
+`init=/vmagent --vsock-listen` (Firecracker) on the kernel cmdline (hvc0
+console and virtio-socket are independent devices; nothing else on the
+command line changes). While a vsock mode is active the console is
+diagnostics-out only — console stdio is not served in parallel (the VZ
+helper mirrors it to its stderr). Neither mode lets the agent exit on a
+transport problem (it is PID 1): if the `--vsock` host listener is
+unreachable after the bounded retry budget (250ms interval, ~30s —
+pre-listener refusals are expected because the helper arms its listener
+after VM start), or if `--vsock-listen` cannot bind or listen (port in
+use, vsock unsupported in the guest), vmagent logs to stderr and serves
+the console for the rest of its lifetime instead of exiting.
+`--listen <path>` for an AF_UNIX listener is
 supported but unused by this image (handy for host-side tests). Running as
 PID 1 it also performs the minimal runtime setup the retired init script
 used to do, best-effort with failures logged to stderr but never fatal:

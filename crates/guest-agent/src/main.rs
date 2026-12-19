@@ -4,7 +4,10 @@
 //! vmcrate serial control protocol v2 (v1-compatible) frames back-to-back.
 //! `--listen <path>` serves the same loop per AF_UNIX connection, and on
 //! linux `--vsock [port]` serves it over an AF_VSOCK connection dialed to
-//! the host (CID 2; default port 1024, the VZ helper bridge) — replacing
+//! the host (CID 2; default port 1024, the VZ helper bridge) while
+//! `--vsock-listen [port]` instead binds the guest vsock port and serves
+//! HOST-initiated connections (default port 1024; the Firecracker runtime,
+//! whose host side dials the guest over the VMM's vsock UDS) — replacing
 //! console stdio serving while active, with the console kept as
 //! diagnostics-out via stderr. As PID 1 the agent installs its hardening
 //! (signals, zombie reaper, mounts); argv parsing never fails open: any
@@ -13,7 +16,7 @@
 use guest_agent::{Agent, DEFAULT_WORKSPACE, forward, hypervsock, pid1, serve_stream, vsock};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -28,6 +31,12 @@ Usage:
                                 reachable within the retry budget (250ms interval,
                                 ~30s), the console mode takes over — the agent never
                                 exits on a dial failure (it is PID 1)
+  vmagent --vsock-listen [port] serve the same loop to host-initiated AF_VSOCK
+                                connections on <port> (default 1024; the Firecracker
+                                runtime, whose host side dials the guest). Replaces
+                                console stdio serving; if the bind or listen fails
+                                (port in use, vsock unsupported), the console mode
+                                takes over — the agent never exits (it is PID 1)
   vmagent --hypervsock --hypervsock-vmid <32-hex> --hypervsock-service <uuid>
                                 serve the same loop over Linux hv_sock to the configured
                                 parent partition VMID and service GUID
@@ -41,11 +50,14 @@ stderr carries diagnostics only; the protocol never touches it.";
 
 /// The selected transport. The default (no flag) is console stdio;
 /// `--vsock` replaces console serving while it is active (see
-/// [`vsock_mode`]); `--listen` serves per AF_UNIX connection. Repeating a
-/// transport flag keeps the last one (as `--listen` always did); combining
-/// `--stdio` with either transport flag is a usage error.
+/// [`vsock_mode`]); `--vsock-listen` binds a guest vsock port for
+/// host-initiated connections instead (see [`vsock_listen_mode`]);
+/// `--listen` serves per AF_UNIX connection. Repeating a transport flag
+/// keeps the last one (as `--listen` always did); combining `--stdio`
+/// with either transport flag is a usage error.
 enum Transport {
     Vsock(u32),
+    VsockListen(u32),
     HyperVsock([u8; 16], [u8; 16]),
     Listen(PathBuf),
 }
@@ -125,19 +137,29 @@ fn main() -> ExitCode {
                 // Optional port: a following non-flag argument is the
                 // port; a flag (or end of argv) selects the default
                 // bridge port.
-                let port = match args.next() {
-                    Some(value) if !value.to_string_lossy().starts_with('-') => {
-                        match vsock::parse_port(&value.to_string_lossy()) {
-                            Ok(port) => port,
-                            Err(message) => {
-                                eprintln!("vmagent: --vsock {message}\n{USAGE}");
-                                return ExitCode::from(2);
-                            }
-                        }
+                let port = match vsock::parse_optional_port(args.next().as_deref()) {
+                    Ok(port) => port,
+                    Err(message) => {
+                        eprintln!("vmagent: --vsock {message}\n{USAGE}");
+                        return ExitCode::from(2);
                     }
-                    _ => vsock::DEFAULT_PORT,
                 };
                 transport = Some(Transport::Vsock(port));
+            }
+            "--vsock-listen" => {
+                if !vsock::SUPPORTED {
+                    eprintln!("vmagent: --vsock-listen requires a linux guest (AF_VSOCK)\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+                // Optional port, parsed by the same rule as --vsock.
+                let port = match vsock::parse_optional_port(args.next().as_deref()) {
+                    Ok(port) => port,
+                    Err(message) => {
+                        eprintln!("vmagent: --vsock-listen {message}\n{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                };
+                transport = Some(Transport::VsockListen(port));
             }
             "--workspace" => match args.next() {
                 Some(value) => workspace = Some(PathBuf::from(value)),
@@ -183,6 +205,7 @@ fn main() -> ExitCode {
     match transport {
         Some(Transport::Listen(path)) => listen_mode(&agent, &path),
         Some(Transport::Vsock(port)) => vsock_mode(&agent, port, forwards),
+        Some(Transport::VsockListen(port)) => vsock_listen_mode(&agent, port, forwards),
         Some(Transport::HyperVsock(vmid, service)) => hypervsock_mode(&agent, vmid, service),
         None => console_mode(&agent),
     }
@@ -273,8 +296,88 @@ fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> Exit
     }
 }
 
-/// The console stdio mode — the default transport and the `--vsock`
-/// fallback (identical serving loop).
+/// The accepted-connection source of [`vsock_listen_mode`]: an endless
+/// iterator (the listener outlives the agent) whose items are the
+/// reader/writer halves of each accepted connection. Accept and clone
+/// failures are logged to stderr and skipped — a transport problem never
+/// ends the agent.
+struct Accepted<'a> {
+    listener: &'a vsock::Listener,
+}
+
+impl Iterator for Accepted<'_> {
+    type Item = (UnixStream, UnixStream);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let stream = match self.listener.accept() {
+                Ok(stream) => stream,
+                Err(error) => {
+                    eprintln!("vmagent: vsock accept failed: {error} (continuing)");
+                    continue;
+                }
+            };
+            match stream.try_clone() {
+                Ok(reader) => return Some((reader, stream)),
+                Err(error) => {
+                    eprintln!(
+                        "vmagent: cannot duplicate the vsock connection: {error} (continuing)"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `--vsock-listen` mode: bind the guest vsock control port and serve the
+/// framed protocol to HOST-initiated connections — the Firecracker
+/// runtime, whose host side connects to the VMM's vsock UDS and dials the
+/// guest CID:port, so the guest must listen (the `--vsock` dial mode is
+/// the macOS VZ helper transport, the other way round). Bind or listen
+/// failures (port in use, vsock unsupported in the guest) are not fatal:
+/// as PID 1 the agent logs to stderr and serves the console for the rest
+/// of its lifetime — the same policy the dial mode applies when its retry
+/// budget is exhausted. Each accepted connection is served by the same
+/// request loop as every other mode, one connection at a time; when the
+/// peer closes, the next connection is accepted, and a connection that
+/// ends with a protocol error is logged without ending the agent (the
+/// next connection is a fresh frame boundary).
+fn vsock_listen_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> ExitCode {
+    let listener = match vsock::listen_host(port) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!(
+                "vmagent: cannot listen on vsock port {port}: {error} \
+                 (serving the console instead)"
+            );
+            return console_mode(agent);
+        }
+    };
+    // The transport is up: start the forward listeners here, the same
+    // point the dial mode reaches after its first successful connection.
+    for item in forwards {
+        let _ = std::thread::Builder::new()
+            .name(format!("forward-{}", item.port))
+            .spawn(move || {
+                if let Err(e) = forward::serve(item) {
+                    eprintln!("vmagent: forward listener failed: {e}");
+                }
+            });
+    }
+    // The connection source never ends (each accept blocks); if it ever
+    // did return, PID 1 keeps serving the console instead of exiting.
+    vsock::serve_connections(
+        agent,
+        Accepted {
+            listener: &listener,
+        },
+    );
+    console_mode(agent)
+}
+
+/// The console stdio mode — the default transport and the fallback of
+/// every dial-out transport (`--vsock`, `--vsock-listen`,
+/// `--hypervsock`; identical serving loop).
 fn console_mode(agent: &Agent) -> ExitCode {
     let code = serve_stream(agent, &mut std::io::stdin(), &mut std::io::stdout());
     ExitCode::from(code as u8)
