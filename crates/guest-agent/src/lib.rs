@@ -28,6 +28,17 @@
 //!   EOF is followed by a fresh dial, because the host dials one request
 //!   per connection; a framing violation still exits non-zero (fail-closed,
 //!   like every mode).
+//! - `--vsock-listen [port]` **AF_VSOCK listen mode** (linux only): the
+//!   same loop served to HOST-initiated connections on a bound guest vsock
+//!   port (default 1024, wildcard CID `VMADDR_CID_ANY` — see `vsock`) —
+//!   the Firecracker transport, whose host side dials the guest over the
+//!   VMM's vsock UDS. Bind or listen failures are not fatal: the agent
+//!   logs to stderr and falls back to console stdio serving for the rest
+//!   of its lifetime (PID 1 never exits on a transport problem).
+//!   Connections are served one at a time by the same request loop; the
+//!   peer closing just means the next connection is accepted, and a
+//!   connection that ends with a protocol error is logged and skipped —
+//!   each connection is an independent, fresh frame boundary.
 //!
 //! stderr is diagnostics only and never carries protocol frames.
 //!
