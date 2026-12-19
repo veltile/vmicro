@@ -295,7 +295,8 @@ records.
 
 On Windows, `spawn` uses PowerShell cmdlets from the Hyper-V module. The
 optional `hyperv_powershell` config key selects the executable (default
-`powershell`). Calls pass each PowerShell argument separately and have a
+`powershell`); spawn and stop both resolve it from this one config key,
+and no environment override exists. Calls pass each PowerShell argument separately and have a
 60-second timeout. The image directory must contain `rootfs.vhdx` and
 `boot-esp.vhdx`; raw `rootfs.ext4` image directories are unsupported. The
 provider creates a differencing root disk, a Generation 2 VM, disconnects its

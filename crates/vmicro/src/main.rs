@@ -69,7 +69,9 @@ struct Config {
     fc_uid: Option<u32>,
     #[cfg(target_os = "linux")]
     fc_gid: Option<u32>,
-    #[cfg(windows)]
+    // Gated for test builds too: `hyperv_powershell` resolution is
+    // unit-tested off-Windows (spawn and stop must read the same key).
+    #[cfg(any(windows, test))]
     hyperv_powershell: Option<PathBuf>,
     #[serde(flatten)]
     unknown: std::collections::BTreeMap<String, toml::Value>,
@@ -1983,11 +1985,7 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
         cpu: spec.cpu,
         memory_mb: spec.memory_mb,
     };
-    let powershell = paths
-        .config
-        .hyperv_powershell
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("powershell"));
+    let powershell = hyperv_powershell(paths);
     let vm_id = match hyperv::spawn_hyper_v(&hyper_spec, &paths.state_dir, &powershell) {
         Ok(vm_id) => vm_id,
         Err(e) => {
@@ -3692,6 +3690,19 @@ fn validate_vz_terminal_event(
     Ok(true)
 }
 
+/// The Hyper-V PowerShell executable: the `hyperv_powershell` config key
+/// (`config.toml`), defaulting to `powershell`. Spawn and stop resolve it
+/// from this one key; there is deliberately no environment override, so a
+/// stray variable can never fork the two paths' behavior.
+#[cfg(any(windows, test))]
+fn hyperv_powershell(paths: &ResolvedPaths) -> PathBuf {
+    paths
+        .config
+        .hyperv_powershell
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("powershell"))
+}
+
 #[cfg(windows)]
 fn stop_windows(
     name: &str,
@@ -3726,9 +3737,7 @@ fn stop_windows(
             return 2;
         }
     };
-    let powershell = std::env::var_os("VMCRATE_HYPERV_POWERSHELL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("powershell"));
+    let powershell = hyperv_powershell(paths);
     // D7: the stop addresses the VM by Id and observes the terminal Off
     // state through the existing decoder with a deadline. A stop or
     // observation failure refuses: no receipt is written and no file is
@@ -4695,8 +4704,8 @@ mod tests {
     use super::finish_confirmed_dead;
     use super::{
         Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput, forwarded_cmdline,
-        helper_capability_fields, resolve_spawn_spec, sha256_hex, stopped_state_for_record,
-        validate_forwards, version_line, write_stop_receipt,
+        helper_capability_fields, hyperv_powershell, resolve_spawn_spec, sha256_hex,
+        stopped_state_for_record, validate_forwards, version_line, write_stop_receipt,
     };
 
     /// A gone pid is a confirmed stop only for records whose identity can
@@ -5142,6 +5151,40 @@ mod tests {
                 "process_identity": false, "disk_id": false, "intent": false
             })
         );
+    }
+
+    /// The Hyper-V PowerShell executable is resolved from the
+    /// `hyperv_powershell` config key alone, for spawn and stop alike.
+    #[test]
+    fn hyperv_powershell_resolution_reads_the_config_key() {
+        use std::path::PathBuf;
+        let paths = |config: Config| ResolvedPaths {
+            config_path: PathBuf::from("config.toml"),
+            config,
+            state_dir: PathBuf::from("/tmp/vmicro"),
+        };
+        let configured = Config {
+            hyperv_powershell: Some(PathBuf::from("/usr/local/bin/pwsh")),
+            ..Config::default()
+        };
+        assert_eq!(
+            hyperv_powershell(&paths(configured)),
+            PathBuf::from("/usr/local/bin/pwsh")
+        );
+        assert_eq!(
+            hyperv_powershell(&paths(Config::default())),
+            PathBuf::from("powershell")
+        );
+    }
+
+    /// The former Hyper-V PowerShell environment override must stay
+    /// removed: no code path reads it, on spawn or stop. The needle is
+    /// assembled by `concat!` so this source file itself never contains
+    /// the literal sequence it forbids.
+    #[test]
+    fn hyperv_powershell_has_no_environment_override() {
+        let needle = concat!("VMCRATE_", "HYPERV_POWERSHELL");
+        assert!(!include_str!("main.rs").contains(needle));
     }
 
     #[test]
