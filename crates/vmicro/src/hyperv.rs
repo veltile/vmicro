@@ -126,27 +126,14 @@ pub fn decode_observation(
     })
 }
 
-#[allow(dead_code)]
-pub fn observation_argv(id: VmId) -> Vec<String> {
-    vec![
-        "Get-VM".into(),
-        "-Id".into(),
-        id.format(),
-        "-ErrorAction".into(),
-        "Stop".into(),
-    ]
-}
-
 // ----------------------------------------------------------------------------
-// W2-A-R2: TEST-ONLY / UNCALLED pure capture slice. Nothing here spawns
-// processes, touches the filesystem, or is reachable from the CLI or the
-// Windows runtime: this is the reviewed projection/reducer shape for a
-// later, separately reviewed platform step. PowerShell 5.1 compatible:
-// explicit `Id` and `State` STRINGS only (a plain `Select-Object |
-// ConvertTo-Json` would serialize the VM state enum numerically on 5.1,
-// which the decoder refuses to guess). The `-Id` selector takes the exact
-// GUID; there is no name or wildcard fallback by construction, and nothing
-// in this slice writes.
+// D7: the capture slice is wired into the Windows runtime below — the stop
+// path addresses the VM by Id and observes its terminal state through this
+// decoder with a deadline. PowerShell 5.1 compatible: explicit `Id` and
+// `State` STRINGS only (a plain `Select-Object | ConvertTo-Json` would
+// serialize the VM state enum numerically on 5.1, which the decoder refuses
+// to guess). The `-Id` selector takes the exact GUID; there is no name or
+// wildcard fallback by construction, and nothing in this slice writes.
 // ----------------------------------------------------------------------------
 
 // Bounded capture parameters. The timeout is ONE absolute deadline for the
@@ -348,28 +335,6 @@ impl CaptureReducer {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
-pub struct BridgeIdentity {
-    pub process_id: Option<u32>,
-    pub service_id: [u8; 16],
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)]
-pub struct DetachedStart {
-    pub vm_id: Option<VmId>,
-    pub provider_binding_verified: bool,
-}
-impl DetachedStart {
-    #[allow(dead_code)]
-    pub fn authorize(&self) -> Result<VmId, &'static str> {
-        if !self.provider_binding_verified {
-            return Err("detached_provider_binding_unverified");
-        }
-        self.vm_id.ok_or("detached_vm_id_missing")
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
     pub name: String,
@@ -478,20 +443,73 @@ pub fn set_processor_argv(name: &str, cpu: u32) -> Vec<String> {
     ]
 }
 
-pub fn stop_argv(name: &str) -> Vec<Vec<String>> {
+/// D7: the VM is addressed by its recorded GUID, never by its name —
+/// a name is reusable, the Id is the exact VM the record binds.
+pub fn stop_argv(id: VmId) -> Vec<Vec<String>> {
     vec![vec![
         "Stop-VM".into(),
-        "-Name".into(),
-        vm_name(name),
+        "-Id".into(),
+        id.format(),
         "-TurnOff".into(),
         "-Force".into(),
     ]]
+}
+
+/// Capture the real VM GUID right after `New-VM`: the fresh VM is
+/// addressed by its name exactly once here; everything afterwards uses
+/// the Id.
+pub fn new_vm_capture_argv(name: &str) -> Vec<String> {
+    vec![
+        "Get-VM".into(),
+        "-Name".into(),
+        vm_name(name),
+        "-ErrorAction".into(),
+        "Stop".into(),
+        "|".into(),
+        "Select-Object".into(),
+        "-ExpandProperty".into(),
+        "Id".into(),
+    ]
+}
+
+/// Decode the GUID line captured after `New-VM`. Exactly one trimmed GUID
+/// token is accepted; anything else refuses.
+pub fn decode_new_vm_guid(output: &[u8]) -> Result<VmId, String> {
+    const MAX_CAPTURE_BYTES: usize = 1024;
+    if output.len() > MAX_CAPTURE_BYTES {
+        return Err("captured VM id output exceeded the capture bound".into());
+    }
+    let text = std::str::from_utf8(output).map_err(|_| "captured VM id is not UTF-8")?;
+    if !text.is_ascii() {
+        return Err("captured VM id is not ASCII".into());
+    }
+    let trimmed = text.trim();
+    if trimmed.lines().count() != 1 {
+        return Err("captured VM id is not a single line".into());
+    }
+    VmId::parse(trimmed)
+}
+
+/// D7: the stop observation decision. Only a positively decoded observation
+/// of THIS VM in the Off state confirms the stop; an undecodable observation
+/// keeps polling until the deadline, and a different VM's Id refuses
+/// immediately.
+pub fn stop_observation_verdict(
+    observation: &Observation,
+    expected: VmId,
+) -> Result<bool, &'static str> {
+    match observation {
+        Observation::Known(vm) if vm.vm_id == expected => Ok(vm.state == VmState::Off),
+        Observation::Known(_) => Err("observed VM id does not match the record"),
+        Observation::Unknown(_) => Ok(false),
+    }
 }
 
 #[cfg(windows)]
 mod runtime {
     use super::*;
     use std::{
+        io::Read,
         process::{Command, Stdio},
         time::Duration,
     };
@@ -523,7 +541,176 @@ mod runtime {
         }
     }
 
-    pub fn spawn(spec: &SpawnSpec, state: &Path, powershell: &Path) -> Result<(), String> {
+    /// One bounded PowerShell invocation whose stdout is captured. The
+    /// output is capped and the child must exit inside the deadline.
+    pub fn invoke_output(
+        powershell: &Path,
+        argv: &[String],
+        state: &Path,
+        max_output_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        crate::append_log(state, &format!("vmicro: powershell argv={argv:?}"));
+        let mut child = Command::new(powershell)
+            .args(["-NoProfile", "-Command"])
+            .args(argv)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot start PowerShell: {e}"))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let mut reader = child
+            .stdout
+            .take()
+            .ok_or("cannot capture PowerShell stdout")?;
+        let collected = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => return out,
+                    Ok(n) => {
+                        out.extend_from_slice(&buffer[..n]);
+                        if out.len() > max_output_bytes {
+                            return out;
+                        }
+                    }
+                    Err(_) => return out,
+                }
+            }
+        });
+        loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                let output = collected.join().unwrap_or_default();
+                return if status.success() {
+                    Ok(output)
+                } else {
+                    Err(format!("PowerShell failed: {status}"))
+                };
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("PowerShell call timed out after 60 seconds".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// One bounded observation of the VM through the capture slice: the
+    /// JSON projection is decoded by the CaptureReducer, which concludes
+    /// only on a pipe EOF plus a confirmed child exit inside one deadline.
+    pub fn capture_once(
+        id: VmId,
+        powershell: &Path,
+        state: &Path,
+        bounds: CaptureBounds,
+    ) -> Result<Observation, String> {
+        let script = capture_script(id);
+        crate::append_log(state, &format!("vmicro: powershell argv={script:?}"));
+        let mut child = Command::new(powershell)
+            .args(["-NoProfile", "-Command"])
+            .arg(&script)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot start PowerShell: {e}"))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(bounds.timeout_secs);
+        let mut reader = child.stdout.take().ok_or("cannot capture VM observation")?;
+        // The bounded pipe reader feeds its evidence into the reducer and
+        // hands both back: a fault (read error, overflow) concludes the
+        // reducer immediately and must survive the join.
+        let reducer = std::thread::spawn(move || {
+            let mut reducer = CaptureReducer::new(id, bounds);
+            let mut buffer = [0u8; 4096];
+            let mut out = Vec::new();
+            let event = loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) => break CaptureEvent::OutputComplete(std::mem::take(&mut out)),
+                    Ok(n) => {
+                        out.extend_from_slice(&buffer[..n]);
+                        if out.len() > bounds.max_output_bytes {
+                            break CaptureEvent::OutputOverflow;
+                        }
+                    }
+                    Err(_) => break CaptureEvent::ReadError,
+                }
+            };
+            let pipe_conclusion = reducer.tick(CaptureInput::Pipe(event));
+            (reducer, pipe_conclusion)
+        });
+        // Both loop exits assign a conclusion before breaking; the initial
+        // value is never read.
+        let conclusion;
+        loop {
+            match child.try_wait().map_err(|e| e.to_string())? {
+                Some(status) => {
+                    let (mut reducer, pipe_conclusion) = reducer.join().unwrap_or_else(|_| {
+                        (
+                            CaptureReducer::new(id, bounds),
+                            Some(Err(CaptureError::Io("pipe reader lost".into()))),
+                        )
+                    });
+                    let exit = if status.success() {
+                        ExitConfirmation::Ok
+                    } else {
+                        ExitConfirmation::Failed
+                    };
+                    conclusion = pipe_conclusion.or_else(|| reducer.tick(CaptureInput::Exit(exit)));
+                    break;
+                }
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let (mut reducer, pipe_conclusion) = reducer.join().unwrap_or_else(|_| {
+                            (
+                                CaptureReducer::new(id, bounds),
+                                Some(Err(CaptureError::Io("pipe reader lost".into()))),
+                            )
+                        });
+                        conclusion =
+                            pipe_conclusion.or_else(|| reducer.tick(CaptureInput::Deadline));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        match conclusion {
+            Some(Ok(observation)) => Ok(observation),
+            Some(Err(CaptureError::Timeout)) => Err("VM observation deadline exceeded".into()),
+            Some(Err(CaptureError::Overflow)) => {
+                Err("VM observation output exceeded the capture bound".into())
+            }
+            Some(Err(CaptureError::Io(message))) => {
+                Err(format!("VM observation I/O error: {message}"))
+            }
+            None => Err("VM observation concluded without evidence".into()),
+        }
+    }
+
+    /// Observe the VM by Id until it reports Off, bounded by the deadline.
+    /// Unknown observations keep polling; a mismatching VM Id refuses.
+    pub fn observe_until_off(
+        id: VmId,
+        powershell: &Path,
+        state: &Path,
+        deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        let bounds = CaptureBounds::default();
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err("the VM did not reach the Off state before the stop deadline".into());
+            }
+            let observation = capture_once(id, powershell, state, bounds)?;
+            if super::stop_observation_verdict(&observation, id)? {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn spawn(spec: &SpawnSpec, state: &Path, powershell: &Path) -> Result<VmId, String> {
         let commands = spawn_argv(spec)?;
         let service = service_id(&spec.name);
         let exe =
@@ -546,14 +733,26 @@ mod runtime {
         for argv in commands {
             invoke(powershell, &argv, state)?;
         }
-        Ok(())
+        // D7: capture the real VM GUID right after New-VM and return it for
+        // the validated record; every later lifecycle step addresses the VM
+        // by this Id.
+        let output = invoke_output(powershell, &new_vm_capture_argv(&spec.name), state, 1024)?;
+        decode_new_vm_guid(&output)
     }
 
-    pub fn stop(name: &str, state: &Path, powershell: &Path) -> Result<(), String> {
-        for argv in stop_argv(name) {
+    pub fn stop(id: &VmId, state: &Path, powershell: &Path) -> Result<(), String> {
+        for argv in stop_argv(*id) {
             invoke(powershell, &argv, state)?;
         }
-        Ok(())
+        // D7: only an observed terminal Off state (through the existing
+        // decoder, bounded) lets the caller write the receipt and delete
+        // the record.
+        observe_until_off(
+            *id,
+            powershell,
+            state,
+            std::time::Instant::now() + Duration::from_secs(30),
+        )
     }
 }
 
@@ -679,6 +878,9 @@ pub use runtime::{spawn as spawn_hyper_v, stop as stop_hyper_v};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_GUID_S: &str = "00112233-4455-6677-8899-aabbccddeeff";
+
     #[test]
     fn plans_hyperv_lifecycle_and_refuses_incomplete_image() {
         let dir = std::env::temp_dir().join(format!("vmicro-hv-{}", std::process::id()));
@@ -731,10 +933,11 @@ mod tests {
             .map(|v: Vec<&str>| v.into_iter().map(str::to_owned).collect())
             .collect::<Vec<Vec<String>>>()
         );
+        let id = VmId::parse(TEST_GUID_S).unwrap();
         assert_eq!(
-            stop_argv("demo"),
+            stop_argv(id),
             vec![
-                vec!["Stop-VM", "-Name", "vmicro-demo", "-TurnOff", "-Force"]
+                vec!["Stop-VM", "-Id", TEST_GUID_S, "-TurnOff", "-Force"]
                     .into_iter()
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
@@ -787,15 +990,38 @@ mod tests {
             decode_observation(id, true, Some(&id.format()), Some("FutureState")),
             Observation::Unknown(_)
         ));
+        // D7: only the Off state of the exact VM confirms a stop.
         assert_eq!(
-            observation_argv(id),
-            vec![
-                "Get-VM",
-                "-Id",
-                "00112233-4455-6677-8899-aabbccddeeff",
-                "-ErrorAction",
-                "Stop"
-            ]
+            stop_observation_verdict(
+                &decode_observation(id, true, Some(&id.format()), Some("Off")),
+                id
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            stop_observation_verdict(
+                &decode_observation(id, true, Some(&id.format()), Some("Running")),
+                id
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            stop_observation_verdict(
+                &decode_observation(
+                    VmId::parse("ffeeddcc-bbaa-9988-7766-554433221100").unwrap(),
+                    true,
+                    Some("ffeeddcc-bbaa-9988-7766-554433221100"),
+                    Some("Off")
+                ),
+                id
+            ),
+            Err("observed VM id does not match the record"),
+            "a different VM's Off state is never this VM's terminal proof"
+        );
+        assert_eq!(
+            stop_observation_verdict(&decode_observation(id, false, None, None), id),
+            Ok(false),
+            "an undecodable observation keeps polling until the deadline"
         );
     }
 
@@ -806,22 +1032,51 @@ mod tests {
             vec!["Set-VMProcessor", "-VMName", "vmicro-demo", "-Count", "2"]
         );
         assert_eq!(
-            stop_argv("demo"),
+            stop_argv(VmId::parse(TEST_GUID_S).unwrap()),
             vec![
-                vec!["Stop-VM", "-Name", "vmicro-demo", "-TurnOff", "-Force"]
+                vec!["Stop-VM", "-Id", TEST_GUID_S, "-TurnOff", "-Force"]
                     .into_iter()
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
             ]
         );
-        let detached = DetachedStart {
-            vm_id: None,
-            provider_binding_verified: false,
-        };
         assert_eq!(
-            detached.authorize(),
-            Err("detached_provider_binding_unverified")
+            new_vm_capture_argv("demo"),
+            vec![
+                "Get-VM",
+                "-Name",
+                "vmicro-demo",
+                "-ErrorAction",
+                "Stop",
+                "|",
+                "Select-Object",
+                "-ExpandProperty",
+                "Id"
+            ]
         );
+    }
+
+    /// D7: the GUID captured right after New-VM must be exactly one valid
+    /// GUID line; anything else refuses.
+    #[test]
+    fn captured_new_vm_guid_decodes_only_exact_single_guid_lines() {
+        let ok = format!("{TEST_GUID_S}\n");
+        assert_eq!(
+            decode_new_vm_guid(ok.as_bytes()),
+            Ok(VmId::parse(TEST_GUID_S).unwrap())
+        );
+        assert_eq!(
+            decode_new_vm_guid(TEST_GUID_S.as_bytes()),
+            Ok(VmId::parse(TEST_GUID_S).unwrap()),
+            "a missing trailing newline is trimmed"
+        );
+        for bad in [
+            "not-a-guid".as_bytes(),
+            format!("{TEST_GUID_S}\n{TEST_GUID_S}\n").as_bytes(),
+            b"\xff\xfe".as_ref(),
+        ] {
+            assert!(decode_new_vm_guid(bad).is_err(), "{bad:?}");
+        }
     }
 }
 

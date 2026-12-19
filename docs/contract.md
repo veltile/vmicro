@@ -239,11 +239,15 @@ optional `hyperv_powershell` config key selects the executable (default
 `boot-esp.vhdx`; raw `rootfs.ext4` image directories are unsupported. The
 provider creates a differencing root disk, a Generation 2 VM, disconnects its
 network adapter (NIC-less by contract), assigns a named-pipe serial console,
-and starts it. Before `Start-VM`, vmicro launches a detached host bridge that
+and starts it. Right after `New-VM`, vmicro captures the real VM GUID
+(`Get-VM -Name ... | Select-Object -ExpandProperty Id`) and records it
+validated as `hyperv_vmid` in `instance.json`; a capture that is not exactly
+one GUID line refuses the spawn. Before `Start-VM`, vmicro launches a
+detached host bridge that
 listens on AF_HYPERV and forwards accepted connections to
 `\\.\pipe\vmicro-<name>`. The service GUID is a stable UUID-shaped hash of
-the instance name and is recorded in `instance.json` with the listener
-wildcard VMID. Hyper-V exposes hvsocket services to the parent partition by
+the instance name and is recorded in `instance.json`. Hyper-V exposes
+hvsocket services to the parent partition by
 default; the guest dials the parent partition VMID and this service GUID.
 The guest boot configuration supplies `--hypervsock-vmid` as 32 hex digits
 and `--hypervsock-service` as the service UUID because the parent partition
@@ -385,8 +389,13 @@ exception is a record whose `socket_path` is exactly the VZ helper default
 dials unix. Any other legacy shape (including every legacy Firecracker
 record) refuses the guest operation instead of guessing a transport.
 `vmicro stop` on windows tears down Hyper-V instances
-through their provider; a record without a Hyper-V binding refuses before
-any effect. An unconfirmed teardown (signal sent, death unproven) keeps
+through their provider: the stop addresses the VM by its recorded GUID
+(`Stop-VM -Id <guid>` — never by the reusable name), then observes the
+terminal Off state through the GUID-typed capture decoder with a bounded
+deadline before the receipt is written or the record is removed. A record
+without a Hyper-V binding, with a binding that is not a valid VM GUID, or
+whose VM does not reach Off before the deadline refuses before any effect
+and keeps every file. An unconfirmed teardown (signal sent, death unproven) keeps
 the record for reconciliation on every platform.
 
 Each instance has `<root>/<name>/instance.json` containing `pid`,

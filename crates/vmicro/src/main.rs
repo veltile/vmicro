@@ -1988,10 +1988,13 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
         .hyperv_powershell
         .clone()
         .unwrap_or_else(|| PathBuf::from("powershell"));
-    if let Err(e) = hyperv::spawn_hyper_v(&hyper_spec, &paths.state_dir, &powershell) {
-        eprintln!("spawn: {e}");
-        return 2;
-    }
+    let vm_id = match hyperv::spawn_hyper_v(&hyper_spec, &paths.state_dir, &powershell) {
+        Ok(vm_id) => vm_id,
+        Err(e) => {
+            eprintln!("spawn: {e}");
+            return 2;
+        }
+    };
     if let Err(e) = std::fs::create_dir_all(&dir) {
         eprintln!("spawn: state directory: {e}");
         return 2;
@@ -2015,7 +2018,7 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
         disk_id: spec.disk_id.clone(),
         spawn_claim_id: None,
         service_id: Some(hyperv::format_guid(&hyperv::service_id(&spec.name))),
-        hyperv_vmid: Some("00000000-0000-0000-0000-000000000000 (listener wildcard)".into()),
+        hyperv_vmid: Some(vm_id.format()),
         owner_run_id: spec.owner_run_id.clone(),
         proc_start: process_start_token(std::process::id()),
         transport: Some(Transport::NamedPipe),
@@ -3699,19 +3702,38 @@ fn stop_windows(
     paths: &ResolvedPaths,
 ) -> u8 {
     // No POSIX process group exists to signal: Hyper-V instances stop
-    // through their provider, anything else refuses before any effect
-    // until the native lifecycle lands (review §6).
-    if instance.hyperv_vmid.is_none() {
-        eprintln!(
-            "stopping instance {name} is not supported on this host yet: the record has no \
-             Hyper-V binding; nothing was changed"
-        );
-        return 2;
-    }
+    // through their provider by their recorded VM GUID, anything else
+    // refuses before any effect.
+    let vm_id = match instance
+        .hyperv_vmid
+        .as_deref()
+        .map(hyperv::VmId::parse)
+        .transpose()
+    {
+        Ok(Some(vm_id)) => vm_id,
+        Ok(None) => {
+            eprintln!(
+                "stopping instance {name} is not supported on this host yet: the record has \
+                 no Hyper-V binding; nothing was changed"
+            );
+            return 2;
+        }
+        Err(error) => {
+            eprintln!(
+                "instance {name}: the recorded Hyper-V binding is not a valid VM id ({error}); \
+                 stopping is refused and nothing was changed"
+            );
+            return 2;
+        }
+    };
     let powershell = std::env::var_os("VMCRATE_HYPERV_POWERSHELL")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("powershell"));
-    if let Err(e) = hyperv::stop_hyper_v(name, &paths.state_dir, &powershell) {
+    // D7: the stop addresses the VM by Id and observes the terminal Off
+    // state through the existing decoder with a deadline. A stop or
+    // observation failure refuses: no receipt is written and no file is
+    // removed.
+    if let Err(e) = hyperv::stop_hyper_v(&vm_id, &paths.state_dir, &powershell) {
         eprintln!("failed to stop instance {name}: {e}");
         return 1;
     }
@@ -3730,7 +3752,6 @@ fn stop_windows(
     0
 }
 
-#[cfg(unix)]
 /// D6: exclusive, crash-safe guard for the CID allocation window: an
 /// flock on a persistent lock file, released by the kernel when the holder
 /// dies, so a stale lock can never wedge future spawns.
@@ -3761,6 +3782,7 @@ fn lock_cid_allocation(state_dir: &std::path::Path) -> Result<std::fs::File, Str
     }
 }
 
+#[cfg(unix)]
 fn lock_instance_lifecycle(
     state_dir: &std::path::Path,
     name: &str,
