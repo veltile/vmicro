@@ -1099,7 +1099,7 @@ mod hv_w2a_r2_tests {
         })
     }
 
-    /// Normal, incomplete, and mis-grouped shapes against the strict N/D
+    /// Normal, incomplete, and wrongly grouped shapes against the strict N/D
     /// grammar; both letter cases accepted, non-ASCII refused before any
     /// indexing.
     #[test]
@@ -1113,7 +1113,7 @@ mod hv_w2a_r2_tests {
         assert!(VmId::parse("00112233-4455-6677-8899-aabbccddeef").is_err());
         assert!(VmId::parse("00112233-4455-6677-8899-aabbccddeeff0").is_err());
         assert!(VmId::parse("").is_err());
-        // Mis-grouped: 36 characters with dashes at the wrong positions,
+        // Wrongly grouped: 36 characters with dashes at the wrong positions,
         // a missing dash group, and a doubled dash.
         assert!(VmId::parse("0011223-34455-6677-8899-aabbccddeeff").is_err());
         assert!(VmId::parse("001122334-4556677889-9aabbccddeeff").is_err());
