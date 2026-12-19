@@ -21,11 +21,11 @@ mod lifecycle;
 
 #[test]
 fn pinned_layout_and_config_fixture_are_deterministic() {
-    let attempt = "0123456789abcdef0123456789abcdef";
+    let jail_id = "0123456789abcdef";
     let layout = firecracker::firecracker_layout(
         std::path::Path::new("/var/lib/vmicro"),
         "firecracker",
-        attempt,
+        jail_id,
     )
     .unwrap();
     assert_eq!(layout.short_id, "0123456789abcdef");
@@ -63,6 +63,36 @@ fn pinned_layout_and_config_fixture_are_deterministic() {
     assert!(config.to_string().find("firecracker.socket").is_none());
 }
 
+/// F1: the jail id is exactly 16 LOWERCASE hex digits — the jail directory
+/// name and the jailer's `--id`. Anything else (uppercase, wrong length,
+/// non-hex, a whole 32-digit attempt id) is refused before any path is
+/// derived.
+#[test]
+fn layout_accepts_only_16_lowercase_hex_digits_as_the_jail_id() {
+    let base = std::path::Path::new("/var/lib/vmicro");
+    let good = "b17eb00b5eedc0ff";
+    let layout = firecracker::firecracker_layout(base, "firecracker", good).unwrap();
+    assert_eq!(layout.short_id, good);
+    assert_eq!(
+        layout.attempt_dir,
+        std::path::Path::new("/var/lib/vmicro/firecracker/b17eb00b5eedc0ff")
+    );
+    for rejected in [
+        "B17EB00B5EEDC0FF",                 // uppercase
+        "b17eb00b5eedc0f",                  // 15 digits
+        "b17eb00b5eedc0ffe",                // 17 digits
+        "b17eb00b5eedc0fg",                 // non-hex
+        "",                                 // empty
+        "0123456789abcdef0123456789abcdef", // a whole attempt id
+    ] {
+        let error = firecracker::firecracker_layout(base, "firecracker", rejected).unwrap_err();
+        assert!(
+            error.contains("invalid_firecracker_layout"),
+            "jail id {rejected:?} must be refused: {error}"
+        );
+    }
+}
+
 /// F1/L6: the unix-path refusal must let an operator compute the limit: it
 /// names the offending host path and its exact byte count against the 108
 /// byte `sun_path` bound.
@@ -72,8 +102,7 @@ fn layout_refusal_reports_the_offending_path_and_byte_length() {
     // and the vsock socket is the first to exceed the bound (59 + 49 = 108).
     let state = std::path::Path::new("/tmp").join(format!("v{}", "l".repeat(54)));
     let error =
-        firecracker::firecracker_layout(&state, "firecracker", "0123456789abcdef0123456789abcdef")
-            .unwrap_err();
+        firecracker::firecracker_layout(&state, "firecracker", "0123456789abcdef").unwrap_err();
     let offending = state
         .join("firecracker")
         .join("0123456789abcdef")
@@ -105,8 +134,8 @@ fn staged_jail_passes_access_verification_for_the_vmm_identity() {
     let root = std::path::PathBuf::from(format!("/tmp/vmicro-fc-staging-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let attempt = "0123456789abcdef0123456789abcdef";
-    let layout = firecracker::firecracker_layout(&root, "firecracker", attempt).unwrap();
+    let jail_id = "0123456789abcdef";
+    let layout = firecracker::firecracker_layout(&root, "firecracker", jail_id).unwrap();
     let objects = root.join("images").join("objects");
     std::fs::create_dir_all(&objects).unwrap();
     let pins = [
@@ -409,7 +438,7 @@ fn api_put_and_patch_preserve_json_entity_headers() {
         intent: "create".into(),
         disk_id: "disk".into(),
         digest: "digest".into(),
-        attempt_id: "attempt".into(),
+        jail_id: "0123456789abcdef".into(),
         port: 1024,
         cid: 7,
     };
@@ -716,7 +745,7 @@ fn api_peer_observes_all_configuration_calls_before_instance_start() {
         intent: "create".into(),
         disk_id: "disk".into(),
         digest: "sha256:pin".into(),
-        attempt_id: "0123456789abcdef0123456789abcdef".into(),
+        jail_id: "0123456789abcdef".into(),
         port: 1024,
         cid: 7,
     };
