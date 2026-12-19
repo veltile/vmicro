@@ -27,7 +27,7 @@ test:sec3_decode_properties 2              # real 2 on macos-aarch64; derived: s
 test:serial_rpc 9                          # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:stats_protocol 4                      # real 4 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
 bin:vmicro 129                             # real 134 on macos-aarch64; derived: 129 on linux-x86_64 (2 unit tests gated #[cfg(all(test, unix, not(target_os = "linux")))] in src/main.rs, 3 gated #[cfg(target_os = "macos")] in src/purge_guard/tests.rs)
-test:firecracker_fixtures 58               # real 58 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:firecracker_fixtures 67               # real 67 on macos-aarch64 (own fixtures plus the `#[path]`-included src/firecracker.rs `#[cfg(test)]` units); derived: same on linux-x86_64 (#![cfg(unix)] only, no host-gated units)
 test:image_manifest 9                      # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:instance_cli 53                       # real 55 on macos-aarch64 (2 tests #[cfg(target_os = "macos")]); derived: 53 on linux-x86_64
 test:spawn 9                               # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
