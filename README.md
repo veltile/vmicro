@@ -26,26 +26,45 @@ contract, using the `MICRO_BIN` configuration key for its checksum. The two
 repositories have no Rust dependency between them. A checksum mismatch fails
 closed. That contract is drafted in
 [`docs/contract.md`](docs/contract.md) (**DRAFT, pending architect
-review**). The repo split decision lives in vmcrate's
-`docs/plan/micro-runner-backlog.md` ("Repo split", 2026-12-12).
+review**). The boundary decision is vmcrate ADR-0006,
+`../vmcrate/docs/adr/0006-micro-runtime-boundary.md`.
 
 ## Status
 
-Skeleton. Concretely:
+Implemented. `crates/vmicro` is the host CLI with the verbs `capabilities`,
+`spawn`, `exec`, `copy-in`, `export-diff`, `stats`, `stop`, `purge`,
+`status`, and `image add`/`image resolve`
+(`crates/vmicro/src/main.rs`, `enum Command`). Providers and their
+verification posture:
 
-- `crates/vmicro` — CLI stub; every verb (`spawn`, `exec`, `copy-in`,
-  `export-diff`, `stop`, `status`) prints "not implemented" and exits 2.
+- **macOS — Virtualization.framework (VZ) via the Swift helper**
+  (`helpers/vz-micro`): implemented; lifecycle live-verified with vmcrate
+  on 2026-12-19 (`apply`, `status`, `exec`, `stats`, `stop`, `destroy` on
+  the vmcrate `dbc9e7e` + vmicro `391b320` pair; see vmcrate's support
+  matrix), with earlier live boot evidence in `docs/contract.md` and
+  `docs/vz-helper.md`.
+- **Linux — Firecracker** (`crates/vmicro/src/firecracker.rs`):
+  implemented; host-probed by unit and fixture tests only
+  (`crates/vmicro/tests/firecracker_fixtures.rs`), never run live — live
+  checks need a real KVM host.
+- **Windows — Hyper-V** (`crates/vmicro/src/hyperv.rs`): implemented;
+  compile-probed and host-probed only
+  (`crates/vmicro/tests/windows_cli_frontend.rs` plus the `hyperv` model
+  tests), never run live — live checks need a real Hyper-V host.
+
+Supporting crates:
+
 - `crates/micro-rpc` — protocol v1/v2 framing ported verbatim from vmcrate
   (`mod serial_rpc`), transport-neutral behind a `ByteStreamDialer` trait
-  (first impl: std `UnixStream`), shim-tested against a fake relay and
-  framing unit tests.
+  (std `UnixStream`; the Hyper-V named pipe on Windows; the Firecracker
+  vsock packet dialer lives in `crates/vmicro`), shim-tested against fake
+  relays and framing unit tests.
 - `crates/guest-agent` — `vmagent`, the Rust guest agent: the protocol v2
   peer (PING/EXEC/EXEC2/CANCEL/COPY_IN/EXPORT_DIFF, STREAM fail-closed)
   running as PID 1 in the micro guest image (`init=/vmagent`; no init
   script, no shell, no python in the image).
 - `guest/` — the micro image recipe plus the python relay kept as the
   reference peer for the test suites (retired from the image).
-- Backend work is at different stages: macOS VZ is live-verified; Windows Hyper-V and Linux Firecracker are implemented and host-probed, with live checks pending real Hyper-V and KVM hosts.
 
 ## Layout
 
