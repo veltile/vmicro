@@ -5,7 +5,9 @@
 `vmicro` is a local micro-VM runner: a Firecracker analogue by contract and
 lifecycle, not a self-written hypervisor. macOS uses a Swift helper over
 Virtualization.framework in `helpers/vz-micro`; the lightweight Hyper-V
-profile for Windows and Firecracker driver for Linux are planned. The sibling
+profile for Windows and the Firecracker driver for Linux are implemented
+but not live-verified (host-probed / compile-probed only; evidence labels
+live in `docs/contract.md`). The sibling
 `../vmcrate` repository (a sibling directory checked out next to this
 repository) is the orchestrator; it consumes a pinned `vmicro` binary.
 
@@ -73,5 +75,5 @@ git commands. Never commit with a red gate.
 - `docs/vz-helper.md` — Swift helper.
 - `docs/kernel.md` — guest kernel.
 - `guest/micro/README.md` — image and build environment contract.
-- Backlog: `../vmcrate/ROADMAP.md`; repo split plan:
-  `../vmcrate/docs/plan/micro-runner-backlog.md`.
+- vmcrate boundary decision: ADR-0006
+  (`../vmcrate/docs/adr/0006-micro-runtime-boundary.md`).
