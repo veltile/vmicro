@@ -1,0 +1,35 @@
+# vmicro test inventory — gate data for scripts/check-test-inventory.py.
+#
+# Format: <target-name> <min-passed> [host-tag]; untagged = required on every
+# host the gate runs on; a tagged target is required only on the matching host.
+#
+# macos-aarch64 counts are REAL: full `cargo test --workspace --locked
+# --all-targets --no-fail-fast` on darwin-arm64 (cargo 1.100.1, 2026-12-19),
+# 20 targets, 336 passed, exit 0. No crate has doc-tests (cargo printed no
+# `Doc-tests` block).
+#
+# linux-x86_64 minimums are DERIVED from the `#![cfg(...)]`/`#[cfg(...)]`
+# gates in each file (NOT run — no Linux host in this task); the per-line
+# notes say which counts are derived. For files whose only gate is
+# `#![cfg(unix)]` (or none), the linux-x86_64 set compiles identically, so
+# the untagged minimum equals the macos-aarch64 count.
+lib:guest_agent 12                         # real 12 on macos-aarch64; derived: 13 on linux-x86_64 (one #[cfg(target_os = "linux")] test in src/vsock.rs)
+bin:vmagent 0 none                         # binary harness has no #[cfg(test)] code: 0 unit tests by design; tagged `none` so it is registered but never required
+test:handler 16                            # real 16 on macos-aarch64; derived: 17 on linux-x86_64 (one #[cfg(target_os = "linux")] test)
+test:interop 1                             # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates; drives the native vmagent build)
+test:stdio_native 10                       # real 10 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
+lib:micro_rpc 12                           # real 12 on macos-aarch64; derived: same on linux-x86_64 (no target_os-gated unit tests)
+test:flush_root 4                          # real 4 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:project_features 4                    # real 4 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:relay_v2 1                            # real 1 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:sec3_deadline_budget 7                # real 7 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
+test:sec3_decode_properties 2              # real 2 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
+test:serial_rpc 9                          # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:stats_protocol 4                      # real 4 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
+bin:vmicro 119                             # real 124 on macos-aarch64; derived: 119 on linux-x86_64 (2 unit tests gated #[cfg(all(test, unix, not(target_os = "linux")))] in src/main.rs, 3 gated #[cfg(target_os = "macos")] in src/purge_guard/tests.rs)
+test:firecracker_fixtures 56               # real 56 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:image_manifest 9                      # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:instance_cli 53                       # real 55 on macos-aarch64 (2 tests #[cfg(target_os = "macos")]); derived: 53 on linux-x86_64
+test:spawn 9                               # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:stop_cli_arguments 1                  # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
+test:windows_cli_frontend 1 windows-x86_64 # whole file is #![cfg(windows)]: 0 tests on macos/linux (2 test fns behind the gate); registered here, required only on windows-x86_64
