@@ -3,7 +3,7 @@ license.workspace = true
 name = "micro-rpc"
 version.workspace = true
 edition.workspace = true
-description = "vmcrate serial control protocol v1 framing and dialers for the vmicro microVM runner"
+description = "vmcrate serial control protocol v1/v2 framing and dialers for the vmicro microVM runner"
 
 [dependencies]
 anyhow = "1"
