@@ -281,6 +281,7 @@ mod tests {
             owner_run_id: None,
             service_id: None,
             hyperv_vmid: None,
+            transport: None,
             forwards: Vec::new(),
         };
         let held = crate::lock_instance_lifecycle(&state, name).unwrap();

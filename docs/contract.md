@@ -362,14 +362,26 @@ Receipt JSON uses this shape (the owner field is omitted when unknown):
 Guest access (exec, stats, copy-in, export-diff) is transport-parametric:
 unix hosts dial the control socket, windows hosts dial the Hyper-V named
 pipe — one shared code path over the platform dialer, no `not(linux)`
-shortcut for unix. `vmicro stop` on windows tears down Hyper-V instances
+shortcut for unix. On Linux the dialer is selected only from the record's
+`transport` field — never from the socket file name: Firecracker records
+carry `transport: "vsock"` and dial the vsock packet protocol with the
+CONNECT handshake; `transport: "unix"` dials the plain AF_UNIX socket and
+`transport: "named_pipe"` is the Windows Hyper-V pipe (refused elsewhere).
+A record without the field fails closed for guest operations — the single
+exception is a record whose `socket_path` is exactly the VZ helper default
+`<state_dir>/<name>/relay.sock`, which is a legacy macOS helper record and
+dials unix. Any other legacy shape (including every legacy Firecracker
+record) refuses the guest operation instead of guessing a transport.
+`vmicro stop` on windows tears down Hyper-V instances
 through their provider; a record without a Hyper-V binding refuses before
 any effect. An unconfirmed teardown (signal sent, death unproven) keeps
 the record for reconciliation on every platform.
 
 Each instance has `<root>/<name>/instance.json` containing `pid`,
 `socket_path`, `image`, `created_unix`, and (for spawns since the
-generation binding) an optional `generation`; its running agent socket is
+generation binding) an optional `generation`; spawns also record the
+guest control `transport` (one of `unix`, `vsock`, `named_pipe`; absent
+only for legacy records). Its running agent socket is
 `<root>/<name>/relay.sock`. Names are limited to 1–128 ASCII letters, digits,
 dot, underscore, and hyphen, excluding `.` and `..`.
 

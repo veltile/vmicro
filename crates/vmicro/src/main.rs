@@ -388,6 +388,20 @@ fn main() -> ExitCode {
     ExitCode::from(run(cli.command))
 }
 
+/// The guest control transport of one instance, written by the spawn path
+/// that created the record. Dialer selection reads only this field — socket
+/// file names are never sniffed (D2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Transport {
+    /// AF_UNIX control socket (macOS VZ helper default).
+    Unix,
+    /// Firecracker host-side vsock packet socket (CONNECT handshake).
+    Vsock,
+    /// Hyper-V named pipe (Windows).
+    NamedPipe,
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Instance {
     pid: u32,
@@ -415,8 +429,36 @@ struct Instance {
     owner_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proc_start: Option<u64>,
+    /// How the host reaches this instance's guest agent. Written by the
+    /// spawn path; a record without it fails closed for guest operations,
+    /// except the documented VZ helper default (see `guest_transport`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transport: Option<Transport>,
     #[serde(default)]
     forwards: Vec<ForwardSpec>,
+}
+
+/// The transport for a guest operation, read from the record only. A record
+/// without the field is refused — unless its socket path is exactly the VZ
+/// helper default `<state_dir>/<name>/relay.sock`, in which case the record
+/// predates the field on the macOS helper path and dials unix. Every other
+/// legacy shape (including every Firecracker record) fails closed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn guest_transport(
+    name: &str,
+    instance: &Instance,
+    paths: &ResolvedPaths,
+) -> Result<Transport, String> {
+    if let Some(transport) = instance.transport {
+        return Ok(transport);
+    }
+    if instance.socket_path == paths.state_dir.join(name).join("relay.sock") {
+        return Ok(Transport::Unix);
+    }
+    Err(format!(
+        "instance {name} record predates the transport binding and its socket path is not \
+         the VZ helper default; guest operations are refused"
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -1771,6 +1813,7 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
                 hyperv_vmid: None,
                 owner_run_id: spec.owner_run_id.clone(),
                 proc_start: Some(spawned.proc_start),
+                transport: Some(Transport::Vsock),
                 forwards: spec.forwards.clone(),
             };
             let bytes = match serde_json::to_vec(&instance) {
@@ -1930,6 +1973,7 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
         hyperv_vmid: Some("00000000-0000-0000-0000-000000000000 (listener wildcard)".into()),
         owner_run_id: spec.owner_run_id.clone(),
         proc_start: process_start_token(std::process::id()),
+        transport: Some(Transport::NamedPipe),
         forwards: spec.forwards.clone(),
     };
     let write_result = serde_json::to_vec(&instance)
@@ -2132,22 +2176,19 @@ fn transfer_client(
     paths: &ResolvedPaths,
 ) -> Result<SerialRpcClient<HostDialer>, String> {
     let (_, instance) = read_instance(name, paths)?;
-    #[cfg(target_os = "linux")]
-    let dialer = if instance
-        .socket_path
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().starts_with("fc-vsock-"))
-    {
-        HostDialer::Firecracker(firecracker::VsockDialer::new(
+    let dialer = match guest_transport(name, &instance, paths)? {
+        Transport::Vsock => HostDialer::Firecracker(firecracker::VsockDialer::new(
             instance.socket_path,
             firecracker::cid_for(name),
             1024,
-        ))
-    } else {
-        HostDialer::Unix(UnixSocketDialer::new(instance.socket_path).map_err(|e| e.to_string())?)
+        )),
+        Transport::Unix => HostDialer::Unix(
+            UnixSocketDialer::new(instance.socket_path).map_err(|e| e.to_string())?,
+        ),
+        Transport::NamedPipe => {
+            return Err("named-pipe transport is not available on this host".into());
+        }
     };
-    #[cfg(not(target_os = "linux"))]
-    let dialer = UnixSocketDialer::new(instance.socket_path).map_err(|e| e.to_string())?;
     Ok(SerialRpcClient::new(dialer))
 }
 /// The guest client for non-Linux hosts: the platform transport decides —
@@ -2387,8 +2428,15 @@ fn status(name: &str, paths: &ResolvedPaths) -> u8 {
                 "process_unknown"
             } else {
                 #[cfg(target_os = "linux")]
-                let negotiation = client_for_instance(name, &i)
-                    .map(|client| client.negotiate(Duration::from_secs(1)));
+                let negotiation = match client_for_instance(name, &i, paths) {
+                    Ok(client) => Some(client.negotiate(Duration::from_secs(1))),
+                    Err(error) => {
+                        // Status stays an observation: the transport refusal
+                        // is reported, and no known transport answers.
+                        eprintln!("{error}");
+                        None
+                    }
+                };
                 #[cfg(all(unix, not(target_os = "linux")))]
                 let negotiation = UnixSocketDialer::new(i.socket_path.clone())
                     .ok()
@@ -2527,7 +2575,13 @@ fn guest_stats_for_instance(
         return ("unreachable", serde_json::Value::Null);
     }
     #[cfg(target_os = "linux")]
-    let client = client_for_instance(name, instance);
+    let client = match client_for_instance(name, instance, paths) {
+        Ok(client) => Some(client),
+        Err(error) => {
+            eprintln!("stats: {error}");
+            None
+        }
+    };
     #[cfg(all(unix, not(target_os = "linux")))]
     let client = UnixSocketDialer::new(instance.socket_path.clone())
         .ok()
@@ -2588,21 +2642,25 @@ fn stopped_state_for_record(observed: &'static str, proc_start: Option<u64>) -> 
     }
 }
 #[cfg(target_os = "linux")]
-fn client_for_instance(name: &str, i: &Instance) -> Option<SerialRpcClient<HostDialer>> {
-    let d = if i
-        .socket_path
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().starts_with("fc-vsock-"))
-    {
-        HostDialer::Firecracker(firecracker::VsockDialer::new(
+fn client_for_instance(
+    name: &str,
+    i: &Instance,
+    paths: &ResolvedPaths,
+) -> Result<SerialRpcClient<HostDialer>, String> {
+    let dialer = match guest_transport(name, i, paths)? {
+        Transport::Vsock => HostDialer::Firecracker(firecracker::VsockDialer::new(
             i.socket_path.clone(),
             firecracker::cid_for(name),
             1024,
-        ))
-    } else {
-        HostDialer::Unix(UnixSocketDialer::new(i.socket_path.clone()).ok()?)
+        )),
+        Transport::Unix => HostDialer::Unix(
+            UnixSocketDialer::new(i.socket_path.clone()).map_err(|e| e.to_string())?,
+        ),
+        Transport::NamedPipe => {
+            return Err("named-pipe transport is not available on this host".into());
+        }
     };
-    Some(SerialRpcClient::new(d))
+    Ok(SerialRpcClient::new(dialer))
 }
 fn flush_bound_guest(
     name: &str,
@@ -4157,9 +4215,12 @@ fn exec(
             return 126;
         }
     };
-    let Some(client) = client_for_instance(name, &instance) else {
-        eprintln!("RPC dialer setup failed");
-        return 126;
+    let client = match client_for_instance(name, &instance, paths) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("exec: {error} for instance {name}; exec refused");
+            return 126;
+        }
     };
     exec_with_client(client, timeout, argv, &input, owner.is_some())
 }
@@ -4493,6 +4554,75 @@ mod tests {
         );
     }
 
+    /// D2: dialer selection reads only the sealed transport field. Legacy
+    /// records fail closed except when the socket path is exactly the VZ
+    /// helper default.
+    #[test]
+    fn guest_transport_reads_the_recorded_field_and_defaults_only_for_the_helper_socket() {
+        use super::{Transport, guest_transport};
+        use std::path::PathBuf;
+        let root = std::env::temp_dir().join(format!("vmicro-transport-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = ResolvedPaths {
+            config_path: root.join("config.toml"),
+            config: Config::default(),
+            state_dir: root.clone(),
+        };
+        let record = |transport: Option<Transport>, socket: PathBuf| Instance {
+            pid: 4242,
+            socket_path: socket,
+            image: "image".into(),
+            created_unix: 1,
+            generation: None,
+            attempt_id: None,
+            disk_id: None,
+            spawn_claim_id: None,
+            service_id: None,
+            hyperv_vmid: None,
+            owner_run_id: None,
+            proc_start: None,
+            transport,
+            forwards: Vec::new(),
+        };
+        assert_eq!(
+            guest_transport(
+                "demo",
+                &record(Some(Transport::Vsock), root.join("vsock.sock")),
+                &paths
+            ),
+            Ok(Transport::Vsock)
+        );
+        assert_eq!(
+            guest_transport(
+                "demo",
+                &record(Some(Transport::NamedPipe), root.join("pipe")),
+                &paths
+            ),
+            Ok(Transport::NamedPipe)
+        );
+        assert_eq!(
+            guest_transport(
+                "demo",
+                &record(None, root.join("demo").join("relay.sock")),
+                &paths
+            ),
+            Ok(Transport::Unix),
+            "exactly the VZ helper default socket path may default to unix"
+        );
+        let refused = guest_transport(
+            "demo",
+            &record(None, root.join("demo").join("rpc.sock")),
+            &paths,
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("predates the transport binding"),
+            "{refused}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn firecracker_spawn_input_refuses_unsupported_forwards() {
         let mut input = serde_json::json!({
@@ -4548,6 +4678,7 @@ mod tests {
             hyperv_vmid: None,
             owner_run_id: Some("run-1".into()),
             proc_start: Some(1),
+            transport: None,
             forwards: Vec::new(),
         };
         write_stop_receipt("demo", &instance, true, &paths).unwrap();
