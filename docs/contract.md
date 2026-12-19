@@ -1,7 +1,8 @@
 # vmcrate <-> vmicro CLI / exit-code contract
 
-**Adopted 2026-12-12.** The vmicro CLI implements `spawn` dispatch plus
-`exec`, `status`, `stop`, `copy-in`, and `export-diff`.
+**Adopted 2026-12-12.** The vmicro CLI implements `capabilities`, `spawn`,
+`exec`, `status`, `stats`, `stop`, `purge`, `copy-in`, `export-diff`, and
+`image add`/`image resolve`.
 
 ## Consuming pattern (vmcrate ADR-0001 pattern)
 
@@ -16,7 +17,7 @@
   egress gating) stays host-side in vmcrate; vmicro never receives or
   proxies credentials.
 
-## The six verbs
+## The verbs
 
 Command shape: `vmicro <verb> [args]`. Human-readable diagnostics go to
 stderr; machine-readable results go to stdout. Startup config, state, and
@@ -29,7 +30,8 @@ per verb.
 
 | Verb | Signature (draft) | Effect | Stdout (draft) |
 |---|---|---|---|
-| `spawn` | `vmicro spawn` (JSON spec on stdin) | Boot a microVM from a spec (image, resources, per-VM control socket path, guest agent asset) | VM id + control socket path (one line) |
+| `capabilities` | `vmicro capabilities` | Advertise the admission contract without starting a VM; read-only (never creates the state directory or appends `vmicro.log`) | one line of compact JSON (schema below) |
+| `spawn` | `vmicro spawn` (JSON spec on stdin) | Boot a microVM from a spec (image, resources, per-VM control socket path, guest agent asset) | macOS VZ only: `<name> <bridge socket path>` (one line, printed by the helper that spawn exec-replaces into); Firecracker and Hyper-V spawn print nothing on stdout |
 | `exec` | `vmicro exec --name <name> [--owner ID --attempt <32-hex>] [--timeout-ms N] -- <argv...>` | Run one command in the guest over the serial control channel. A bound exec requires confirmed runtime identity and v2 EXEC2 | guest stdout as raw bytes; guest stderr goes to vmicro's stderr |
 | `stats` | `vmicro stats --name <name> [--owner ID --attempt <32-hex>]` | Read optional guest metrics; a bound sample is discarded if runtime identity is unconfirmed or changes during the request | JSON schema v1 with status and optional sample |
 | `copy-in` | `vmicro copy-in --name <name> --src DIR --dst /workspace` | Copy regular files into guest `/workspace` after host path policy checks; dotfiles are refused unconditionally by both peers in v1 | none |
@@ -39,6 +41,25 @@ per verb.
 | `status` | `vmicro status --name <name> [--read-only]` | Report instance liveness and negotiated agent capabilities | JSON `{schema_version,name,state,pid,image,agent[,generation]}` |
 | `image add` | `vmicro image add --path DIR [--digest sha256:<hex>]` | Publish a local bundle (`vmlinux` + `rootfs.ext4`) as the content-addressed store object `$STATE_DIR/images/objects/<hex>` and record it in `$STATE_DIR/images/manifest.json` under its canonical digest; the bytes are hashed while they stream into a private staging copy, and a disagreeing `--digest` expectation is refused, never overridden. Re-adding identical bytes is idempotent and prints the same digest; before success, an existing store object is re-hashed. If it no longer matches its published digest, add refuses with exit `2` and changes nothing: the previous bytes are preserved, with no overwrite or rebind | the canonical digest (one line) |
 | `image resolve` | `vmicro image resolve --digest sha256:<hex>` | Print the recorded store object for a digest after re-hashing it: the object must still hold the published bytes. A legacy record pointing at an arbitrary user path is refused with a re-registration pointer | the store object path (one line) |
+
+`capabilities` stdout is exactly one line of compact JSON, printed by
+`crates/vmicro/src/main.rs` (`Command::Capabilities`); a host with no
+helper configured prints the all-false form:
+
+```json
+{"delegated_spawn":false,"helpers":{"disk_id":false,"intent":false,"process_identity":false},"project_flush":false,"schema_version":1}
+```
+
+`schema_version` is always `1`. `delegated_spawn` and `project_flush`
+report the configured provider (macOS: a confirmed helper handshake;
+Linux: the Firecracker provider is configured; every other platform:
+false). The `helpers` object forwards only the positively advertised
+fields of one successful platform-helper `capabilities` handshake
+(`schema_version` 1 with `owner_generation` true); an absent, failing,
+slow (two-second deadline), malformed, or legacy helper reports all three
+fields false. vmcrate consumes exactly these keys: `schema_version`,
+`delegated_spawn`, `project_flush`, `helpers.process_identity`,
+`helpers.disk_id`, and `helpers.intent`.
 
 `image resolve` never creates the state directory, takes a lock, or appends
 `vmicro.log`. An unknown digest exits `1`; malformed input, an unreadable
@@ -169,16 +190,49 @@ changes command success or output behavior.
 
 ### Linux Firecracker provider (FC-1)
 
+**Implemented, not live-verified.** Everything in this section is
+host-probed by unit and fixture tests only
+(`crates/vmicro/src/firecracker.rs`,
+`crates/vmicro/tests/firecracker_fixtures.rs`); no Firecracker VMM has
+been started live by this repository.
+
 On Linux, `spawn` selects Firecracker when `fc_bin` is configured in
-`config.toml` or `VMICRO_FC_BIN` is set. `fc_jailer` / `VMICRO_FC_JAILER`
-select the jailer; absent values use `firecracker` and `jailer` from PATH.
-`mkfs.ext4` must also be available on PATH. `fc_uid` and `fc_gid` select the
-jailer identity (default 1000). The jailer default seccomp filter remains
-enabled. The provider does not configure a NIC or create or join a host
-network namespace. It creates a 2 GiB ext4 writable workspace disk and boots
-`vmlinux` with a read-only rootfs, a writable workspace virtio drive and
-virtio-vsock. The guest PID-1 mounts `/dev/vdb` at `/workspace` when present;
-failure is logged and boot continues.
+`config.toml` or `VMICRO_FC_BIN` is set (configuring only the jailer does
+not select the provider). The provider does not configure a NIC or create
+or join a host network namespace. It creates a 2 GiB ext4 writable
+workspace disk and boots `vmlinux` with a read-only rootfs, a writable
+workspace virtio drive and virtio-vsock. The guest PID-1 mounts `/dev/vdb`
+at `/workspace` when present; failure is logged and boot continues.
+
+Configuration, as implemented today:
+
+- Config keys: `fc_bin`, `fc_jailer`, `fc_uid`, `fc_gid`.
+- Environment: `VMICRO_FC_BIN` and `VMICRO_FC_JAILER` override the
+  corresponding config keys; precedence is environment, then config, then
+  the PATH names `firecracker` and `jailer`. `VMICRO_FC_VERSION` is a
+  strict extra pin: after the jailer and VMM versions are checked against
+  each other, both must equal it exactly or the spawn refuses with
+  `firecracker-version-pin-mismatch`.
+- `fc_uid` / `fc_gid` select the jailer identity (default 1000); they
+  have no environment override.
+- `mkfs.ext4` is resolved from PATH (there is no config key for it) and,
+  like the resolved `firecracker` and `jailer` binaries and `/usr/bin/id`
+  (the Unix state-root validation shells out to `id -u`), must exist on
+  the host.
+- The jailer chroots into `<state_dir>/firecracker/<attempt_id>/root` and
+  drops to the configured uid/gid, so it must run as root or with
+  `CAP_SYS_CHROOT`, `CAP_SETUID`, and `CAP_SETGID`. The jailer default
+  seccomp filter remains enabled.
+- Socket path length is bounded: both per-attempt AF_UNIX paths (the API
+  socket `<state_dir>/firecracker/<attempt_id>/root/run/firecracker.socket`
+  and the guest control listener
+  `<state_dir>/firecracker/<attempt_id>/root/run/bewray-vsock_<port>`)
+  must fit `sockaddr_un` including its trailing NUL (108 bytes on Linux).
+  The API socket suffix alone is 73 bytes, so the state directory must
+  satisfy `len(state_dir) <= 34`; the guest control listener allows 35
+  with the four-digit default port 1024 and tightens back to 34 for a
+  five-digit `vsock_port_id` (10000–65535). A longer root refuses with
+  `firecracker_unix_path_too_long`.
 
 Linux also accepts the existing optional `attempt_id`, `disk_id`,
 `image_digest`, and `vsock_port_id` spawn fields; they remain optional for
@@ -193,9 +247,16 @@ The recorded digest is `image_digest` when supplied, otherwise the locally
 computed bundle digest (or `unverified-local-image` for explicit unpinned
 kernel/rootfs paths).
 
-The registry socket path is the Firecracker host-side vsock UDS
-`<state_dir>/fc-vsock-<name>`. Per the **firecracker vsock protocol
-(published)**, each packet has an 8-byte little-endian `{op:u32,len:u32}`
+The guest control socket for one attempt is the Firecracker host-side
+vsock UDS
+`<state_dir>/firecracker/<attempt_id>/root/run/bewray-vsock_<port>`
+(`crates/vmicro/src/firecracker.rs`, `firecracker_layout` and its
+`guest_control_listener`; the default `vsock_port_id` is 1024). The
+instance record carries that path as `socket_path` with
+`transport: "vsock"` and the allocated `vsock_cid`, and guest operations
+dial from the record — never from a name-derived path. Per the
+**firecracker vsock protocol (published)**, each packet has an 8-byte
+little-endian `{op:u32,len:u32}`
 header followed by `len` payload bytes. Ops are REQUEST=1 (host connect),
 RESPONSE=2 (guest accepts), RST=3, RW=4 (stream data), and CREDIT_UPDATE=6.
 REQUEST and RESPONSE carry a 24-byte little-endian
@@ -433,8 +494,8 @@ guest command. For `exec`, vmicro returns the guest command's exit code when it 
 | `130` | Cancelled |
 | `1` | Stop could not confirm process termination; instance metadata is retained |
 
-Other verbs use `0` for success and fail-closed nonzero errors. Until
-implemented, verbs exit `2`; clap usage errors also exit `2`.
+Other verbs use `0` for success and fail-closed nonzero errors; clap
+usage errors exit `2`.
 
 ## Data and versioning decisions
 
