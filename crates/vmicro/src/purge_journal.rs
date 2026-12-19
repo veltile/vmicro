@@ -159,7 +159,8 @@ enum SyncPoint {
 
 /// The scope uses the same permanent lock inode as Rust and Swift lifecycle
 /// operations; it is not a second mutex. The journal cannot outlive that guard.
-/// A modern stop must already have created receipts/<name>; no legacy fallback.
+/// A modern stop must already have created `receipts/<name>`; no legacy
+/// fallback.
 pub(crate) struct LockedPurgeJournal(HistoryScope);
 
 impl LockedPurgeJournal {
