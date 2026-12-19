@@ -1,9 +1,11 @@
 name: micro-kernel
 
+# Deliberately no `schedule` trigger: the guest-image workflow pins the
+# kernel artifact digests (KERNEL_IMAGE_SHA256_* in image.yml), so an
+# unattended rebuild would break that pin every week. The kernel changes
+# only by an explicit dispatch here and a re-pin of its digest.
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "17 5 * * 1"
 
 env:
   KERNEL_SOURCE_URL: https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz
