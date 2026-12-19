@@ -1,4 +1,17 @@
 //! Linux Firecracker provider and its host-side vsock UDS adapter.
+//!
+//! ## Privilege model (Linux)
+//!
+//! Every spawn runs the VMM inside a jailer chroot; there is no unjailed
+//! path. The jailer needs to `chroot(2)` and drop privileges, so the caller
+//! must be root or hold `CAP_SYS_CHROOT`, `CAP_SETUID`, and `CAP_SETGID`.
+//! When the configured `fc_uid` differs from the caller, staging the VM's
+//! own workspace disk additionally needs `CAP_CHOWN`, and creating the
+//! jail's `dev/kvm` device node needs `CAP_MKNOD` (root covers all of
+//! these). `mkfs.ext4` and `/usr/bin/id` must be installed, and the VMM
+//! identity (`fc_uid`/`fc_gid`, default 1000) needs read access to the
+//! host's `/dev/kvm`. An unprivileged caller without these capabilities is
+//! refused with a typed error before any effect — never a silent fallback.
 
 // The private provider also holds planning helpers and fixture models that
 // are not referenced by the native binary yet. Keep their existing lint scope.
@@ -8,6 +21,21 @@ use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The jail-relative kernel path the VMM is configured with. The jailer
+/// chroots to the attempt's `root` directory, so the path is resolved
+/// inside the jail, and the staged hard link carries the same name.
+pub const JAIL_KERNEL_PATH: &str = "./vmlinux";
+/// The jail-relative read-only rootfs path (see [`JAIL_KERNEL_PATH`]).
+pub const JAIL_ROOTFS_PATH: &str = "./rootfs.ext4";
+/// The jail-relative writable workspace path (see [`JAIL_KERNEL_PATH`]).
+pub const JAIL_WORKSPACE_PATH: &str = "./workspace.img";
+/// The API socket path the jailer passes to the VMM (`--api-sock` after
+/// `--`), inside the chroot; the host-side path is `<jail_root>/run/api.sock`.
+pub const JAIL_API_SOCK: &str = "/run/api.sock";
+/// The `uds_path` of `PUT /vsock` (the host→guest endpoint), inside the
+/// chroot; the host-side path is `<jail_root>/run/vsock.sock`.
+pub const JAIL_VSOCK_UDS: &str = "/run/vsock.sock";
 
 #[cfg(unix)]
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -143,50 +171,91 @@ fn api_call(
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct FirecrackerLayout {
+    /// `<state>/<exec>/<short id>/: the per-attempt jail directory. It is
+    /// never reused: a spawn refuses when it already exists.
+    pub attempt_dir: PathBuf,
+    /// `<attempt_dir>/root`: the directory the jailer chroots to; the
+    /// staged assets and both sockets live inside it.
     pub jail_root: PathBuf,
+    /// The first 16 hex characters of the attempt id — the jailer's `--id`.
+    pub short_id: String,
+    /// Host-side path of [`JAIL_API_SOCK`]: what vmicro dials and probes.
     pub api_socket: PathBuf,
-    pub guest_channel_base: PathBuf,
-    pub guest_control_listener: PathBuf,
+    /// Host-side path of [`JAIL_VSOCK_UDS`]: the dialer's endpoint.
+    pub vsock_socket: PathBuf,
+}
+
+/// The jail directory name for an executable: the resolved binary's file
+/// name (normally installed as `firecracker`). A path without a usable
+/// final component is refused — it could never name the jailer's
+/// `<chroot-base-dir>/<exec file name>/` directory.
+pub fn exec_file_name(executable: &Path) -> Result<String, &'static str> {
+    let name = executable.file_name().ok_or("invalid_firecracker_layout")?;
+    valid_exec_file_name(name.to_str().ok_or("invalid_firecracker_layout")?).map(str::to_owned)
+}
+
+/// A single path component: no separator, never a relative traversal.
+fn valid_exec_file_name(name: &str) -> Result<&str, &'static str> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err("invalid_firecracker_layout");
+    }
+    Ok(name)
 }
 
 /// Syntactic layout only; callers must separately prove ownership of base.
+/// `<id>` is the first 16 hex characters of the 32-character attempt id,
+/// exactly where the jailer puts the jail for `--chroot-base-dir <base>`
+/// and `--id <short id>`.
 pub fn firecracker_layout(
     verified_base: &Path,
-    pinned_executable_name: &str,
+    resolved_executable_name: &str,
     attempt: &str,
-    port: u16,
-) -> Result<FirecrackerLayout, &'static str> {
+) -> Result<FirecrackerLayout, String> {
     if !verified_base.is_absolute()
-        || pinned_executable_name != "firecracker"
         || attempt.len() != 32
         || !attempt.bytes().all(|c| c.is_ascii_hexdigit())
-        || port == 0
     {
-        return Err("invalid_firecracker_layout");
+        return Err("invalid_firecracker_layout".into());
     }
-    let jail_root = verified_base
-        .join(pinned_executable_name)
-        .join(attempt)
-        .join("root");
+    let exec = valid_exec_file_name(resolved_executable_name)?;
+    let short_id = attempt[..16].to_owned();
+    let attempt_dir = verified_base.join(exec).join(&short_id);
+    let jail_root = attempt_dir.join("root");
     let run = jail_root.join("run");
     let layout = FirecrackerLayout {
-        api_socket: run.join("firecracker.socket"),
-        guest_channel_base: run.join("bewray-vsock"),
-        guest_control_listener: run.join(format!("bewray-vsock_{port}")),
+        api_socket: run.join("api.sock"),
+        attempt_dir,
         jail_root,
+        short_id,
+        vsock_socket: run.join("vsock.sock"),
     };
-    // sockaddr_un.sun_path includes a trailing NUL on Linux (108 bytes).
-    if layout.api_socket.as_os_str().as_encoded_bytes().len() >= 108
-        || layout
-            .guest_control_listener
-            .as_os_str()
-            .as_encoded_bytes()
-            .len()
-            >= 108
-    {
-        return Err("firecracker_unix_path_too_long");
+    // sockaddr_un.sun_path includes a trailing NUL on Linux (108 bytes);
+    // the check must let an operator compute the limit, so the refusal
+    // names the offending path and its byte length.
+    for path in [&layout.api_socket, &layout.vsock_socket] {
+        let length = path.as_os_str().as_encoded_bytes().len();
+        if length >= 108 {
+            return Err(format!(
+                "firecracker_unix_path_too_long: {} is {length} bytes; the state directory \
+                 must be shorter",
+                path.display()
+            ));
+        }
     }
     Ok(layout)
+}
+
+/// A jail directory is never reused: a spawn with an attempt id whose jail
+/// directory already exists refuses before any staging effect.
+#[cfg(unix)]
+pub fn refuse_existing_jail(attempt_dir: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(attempt_dir).is_ok() {
+        return Err(format!(
+            "firecracker_jail_already_exists: {}",
+            attempt_dir.display()
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Eq, PartialEq)]
@@ -383,33 +452,28 @@ pub fn terminal_stop_evidence(pid_gone: bool, api: ApiProbe) -> Result<(), &'sta
     }
 }
 
-/// One `/proc/net/unix` data row: `(inode, bound path)`. Rows with fewer
-/// columns, or without a bound path (unbound sockets), parse to `None` or
-/// an empty path and never match a real socket path.
-pub fn parse_socket_row(line: &str) -> Option<(u64, &str)> {
-    let mut columns = line.splitn(8, ' ');
-    let inode = columns.nth(6)?.parse().ok()?;
-    Some((inode, columns.next().unwrap_or("")))
-}
-
-/// The inode of the unix socket bound to exactly `path`, parsed from
-/// `/proc/net/unix` text. Multiple distinct bindings for one path are
-/// refused — a single listener is the only unambiguous VMM identity.
-pub fn api_socket_inode(table: &str, path: &str) -> Result<u64, &'static str> {
-    let mut found: Option<u64> = None;
-    for line in table.lines() {
-        let Some((inode, bound_path)) = parse_socket_row(line) else {
-            continue;
-        };
-        if bound_path != path {
-            continue;
-        }
-        match found {
-            Some(existing) if existing != inode => return Err("ambiguous_socket_bindings"),
-            _ => found = Some(inode),
-        }
+/// The identity input for the owner scan: the inode of the bound API
+/// socket file, classified from a stat result. A symlink or a non-socket
+/// is refused — the per-attempt jail socket is never either, so anything
+/// else under that exact path must not be trusted as VMM evidence. The
+/// kernel records the same inode in `/proc/<pid>/fd` readlinks, so this
+/// inode identifies the VMM without consulting `/proc/net/unix`: a
+/// chrooted VMM binds its socket under its chroot-relative name, and the
+/// text table shows that name (`/run/api.sock`) for every jail, where a
+/// host-absolute match can never succeed.
+#[cfg(any(target_os = "linux", test))]
+pub fn socket_inode_from_metadata(
+    is_symlink: bool,
+    is_socket: bool,
+    inode: u64,
+) -> Result<u64, &'static str> {
+    if is_symlink {
+        return Err("api_socket_is_symlink");
     }
-    found.ok_or("socket_binding_not_found")
+    if !is_socket {
+        return Err("api_socket_is_not_a_socket");
+    }
+    Ok(inode)
 }
 
 /// Parse a `/proc/<pid>/fd/<n>` readlink payload of the shape `socket:[ino]`.
@@ -452,10 +516,19 @@ pub fn process_state_from_stat(stat: &str) -> Option<char> {
 }
 
 /// The per-attempt Firecracker API socket path used for terminal evidence.
-/// The full layout validation still runs; the port only shapes the guest
-/// listener name and does not affect this path.
-pub fn api_socket_path(base: &Path, attempt: &str) -> Result<PathBuf, &'static str> {
-    firecracker_layout(base, "firecracker", attempt, 1024).map(|layout| layout.api_socket)
+/// The full layout validation still runs; the executable name is the jail
+/// directory name the spawn used (the configured binary's file name).
+pub fn api_socket_path(
+    base: &Path,
+    exec_file_name: &str,
+    attempt: &str,
+) -> Result<PathBuf, &'static str> {
+    firecracker_layout(base, exec_file_name, attempt)
+        .map(|layout| layout.api_socket)
+        .map_err(|error| match error.as_str() {
+            "invalid_firecracker_layout" => "invalid_firecracker_layout",
+            _ => "firecracker_unix_path_too_long",
+        })
 }
 
 /// The VMM pid is derived from who owns the API socket, never from the
@@ -483,11 +556,23 @@ mod proc_identity {
         }
     }
 
+    /// The API socket file's inode, taken from the filesystem. The VMM
+    /// chroots before it binds, so `/proc/net/unix` only ever shows the
+    /// chroot-relative bound name shared by every jail; the socket file's
+    /// own inode is unambiguous and matches the `/proc/<pid>/fd` readlinks.
     #[cfg(target_os = "linux")]
     fn read_socket_inode(api_socket: &Path) -> Result<u64, &'static str> {
-        let table =
-            std::fs::read_to_string("/proc/net/unix").map_err(|_| "proc_net_unix_unreadable")?;
-        super::api_socket_inode(&table, &api_socket.display().to_string())
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let metadata =
+            std::fs::symlink_metadata(api_socket).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => "api_socket_missing",
+                _ => "api_socket_unreadable",
+            })?;
+        super::socket_inode_from_metadata(
+            metadata.file_type().is_symlink(),
+            metadata.file_type().is_socket(),
+            metadata.ino(),
+        )
     }
 
     /// Scan `/proc/<pid>/fd` for the open descriptor referring to `inode`.
@@ -578,6 +663,7 @@ pub use proc_identity::probe_api_socket;
 #[cfg(target_os = "linux")]
 pub use proc_identity::{resolve_vmm_identity, terminate_vmm};
 
+#[allow(clippy::too_many_arguments)]
 pub fn config_json(
     kernel: &Path,
     rootfs: &Path,
@@ -585,33 +671,66 @@ pub fn config_json(
     cpu: u32,
     memory_mb: u32,
     cid: u32,
-    guest_channel_base: &Path,
+    uds_path: &Path,
+    boot_args: &str,
 ) -> serde_json::Value {
     serde_json::json!({
-        "boot-source": boot_json(kernel),
+        "boot-source": boot_json(kernel, boot_args),
         "machine-config": machine_json(cpu, memory_mb),
         "drives": [drive_json(rootfs, true), drive_json(workspace, false)],
-        "vsock": vsock_json(cid, guest_channel_base),
+        "vsock": vsock_json(cid, uds_path),
     })
 }
 
-/// Configure and start one VMM through its private HTTP API socket.
+/// The guest kernel command line, shared by the API `boot-source` body and
+/// the forwarded-cmdline builder so both can never drift. The console is
+/// per architecture (Firecracker's PL011 is ttyAMA0 on aarch64, the serial
+/// port ttyS0 on x86_64); the guest agent runs as PID 1 and listens for
+/// host-initiated vsock connections (`--vsock-listen`, default port 1024).
+/// `i8042.noaux` is an x86 parameter; the lab boot log shows no rejection
+/// on aarch64 and Linux ignores unknown parameters, so it stays on both.
+pub fn guest_boot_args(arch: &str) -> Result<&'static str, &'static str> {
+    match arch {
+        "aarch64" => Ok(
+            "console=ttyAMA0 reboot=k panic=1 pci=off i8042.noaux quiet init=/vmagent \
+             --vsock-listen",
+        ),
+        "x86_64" => Ok(
+            "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux quiet init=/vmagent \
+             --vsock-listen",
+        ),
+        _ => Err("firecracker_unsupported_guest_architecture"),
+    }
+}
+
+/// Configure and start one VMM through its private HTTP API socket. All
+/// asset paths are jail-relative (the VMM is chrooted to the jail root):
+/// the staged `./vmlinux`, `./rootfs.ext4`, and `./workspace.img`, and the
+/// vsock endpoint `/run/vsock.sock` inside the jail.
 #[cfg(unix)]
 pub fn configure_and_start(
     api_socket: &Path,
     spec: &SpawnSpec,
-    workspace: &Path,
+    boot_args: &str,
     cid: u32,
-    channel: &Path,
 ) -> Result<(), String> {
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(api_socket)
         .map_err(|e| format!("cannot connect Firecracker API: {e}"))?;
     for (path, body) in [
-        ("/boot-source", boot_json(&spec.kernel)),
-        ("/drives/rootfs", drive_json(&spec.rootfs, true)),
-        ("/drives/workspace", drive_json(workspace, false)),
-        ("/vsock", vsock_json(cid, channel)),
+        (
+            "/boot-source",
+            boot_json(Path::new(JAIL_KERNEL_PATH), boot_args),
+        ),
+        (
+            "/drives/rootfs",
+            drive_json(Path::new(JAIL_ROOTFS_PATH), true),
+        ),
+        (
+            "/drives/workspace",
+            drive_json(Path::new(JAIL_WORKSPACE_PATH), false),
+        ),
+        ("/vsock", vsock_json(cid, Path::new(JAIL_VSOCK_UDS))),
         ("/machine-config", machine_json(spec.cpu, spec.memory_mb)),
         (
             "/actions",
@@ -700,6 +819,11 @@ pub struct SpawnSpec {
     pub cid: u32,
 }
 
+/// The jailer invocation: chroot base, exec file, the short attempt id,
+/// the identity drop, `--daemonize`, and then (after the `--` separator,
+/// which forwards everything that follows to the VMM) the API socket the
+/// VMM must bind — `/run/api.sock` inside its chroot, so the host-side
+/// path is `<jail_root>/run/api.sock`.
 pub fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> Vec<String> {
     vec![
         "--chroot-base-dir".into(),
@@ -713,11 +837,362 @@ pub fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> 
         "--gid".into(),
         gid.to_string(),
         "--daemonize".into(),
+        "--".into(),
+        "--api-sock".into(),
+        JAIL_API_SOCK.into(),
     ]
 }
 
-pub fn boot_json(kernel: &Path) -> serde_json::Value {
-    serde_json::json!({"kernel_image_path":kernel,"boot_args":"console=ttyS0 reboot=k panic=1 pci=off i8042.noaux quiet init=/vmagent --vsock"})
+/// The kernel capability bit this provider's privilege model needs for
+/// `chown(2)` on the staged workspace disk.
+pub const CAP_CHOWN: u32 = 0;
+
+/// Whether a caller may `chown`: root, or an explicit `CAP_CHOWN` in the
+/// effective set. An absent capability mask assumes nothing.
+pub fn can_chown(caller_euid: u32, effective_capabilities: Option<u64>) -> bool {
+    caller_euid == 0 || capability_bit_set(effective_capabilities, CAP_CHOWN)
+}
+
+/// Whether `bit` is set in the effective capability mask (`None` means no
+/// mask was readable, so no capability is assumed).
+pub fn capability_bit_set(capabilities: Option<u64>, bit: u32) -> bool {
+    bit < 64 && capabilities.is_some_and(|caps| caps & (1u64 << bit) != 0)
+}
+
+/// The `CapEff:` hex mask from a `/proc/self/status` text. An absent or
+/// malformed line yields `None` — no capability is then assumed.
+pub fn parse_cap_eff(status: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let value = line.strip_prefix("CapEff:")?.trim();
+        u64::from_str_radix(value, 16).ok()
+    })
+}
+
+/// The typed ownership decision for the workspace disk, computed BEFORE
+/// any spawn effect: a privileged caller chowns the VM's own disk to the
+/// jail identity; an unprivileged caller whose own uid already is the VMM
+/// uid needs nothing; anything else refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceOwnership {
+    Chown,
+    Unchanged,
+}
+
+pub fn workspace_ownership_decision(
+    caller_can_chown: bool,
+    caller_uid: u32,
+    fc_uid: u32,
+) -> Result<WorkspaceOwnership, &'static str> {
+    if caller_can_chown {
+        Ok(WorkspaceOwnership::Chown)
+    } else if fc_uid == caller_uid {
+        Ok(WorkspaceOwnership::Unchanged)
+    } else {
+        Err("firecracker_jail_ownership_requires_privilege")
+    }
+}
+
+/// The file permission a uid/gid pair has under access(2) semantics
+/// (owner, group, other, plus the root bypass), derived from a stat result
+/// so the staging verification is unit-testable without setuid. Only the
+/// single group is compared because the VMM runs with exactly
+/// `(fc_uid, fc_gid)` — the jailer drops to that pair, and no
+/// supplementary group survives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessCheck {
+    Read,
+    Write,
+    Execute,
+}
+
+pub fn access_as(
+    uid: u32,
+    gid: u32,
+    file_uid: u32,
+    file_gid: u32,
+    mode: u32,
+    check: AccessCheck,
+) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    let (owner, group, other) = match check {
+        AccessCheck::Read => (0o400, 0o040, 0o004),
+        AccessCheck::Write => (0o200, 0o020, 0o002),
+        AccessCheck::Execute => (0o100, 0o010, 0o001),
+    };
+    if uid == file_uid {
+        return mode & owner != 0;
+    }
+    if gid == file_gid {
+        return mode & group != 0;
+    }
+    mode & other != 0
+}
+
+#[cfg(unix)]
+fn set_file_mode(path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|error| format!("cannot set mode {mode:o} on {}: {error}", path.display()))
+}
+
+/// Create the jail directory skeleton with fixed 0755 modes: the VMM's
+/// uid must traverse every level below the state root, whatever the
+/// caller's umask is.
+#[cfg(unix)]
+pub fn prepare_jail_dirs(layout: &FirecrackerLayout) -> Result<(), String> {
+    let exec_dir = layout
+        .attempt_dir
+        .parent()
+        .ok_or("invalid_firecracker_layout")?
+        .to_path_buf();
+    for dir in [
+        exec_dir,
+        layout.attempt_dir.clone(),
+        layout.jail_root.clone(),
+        layout.jail_root.join("run"),
+        layout.jail_root.join("dev"),
+    ] {
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("cannot create jail directory {}: {error}", dir.display()))?;
+        set_file_mode(&dir, 0o755)?;
+    }
+    Ok(())
+}
+
+/// Copy `source` to `staged` and accept it only when its digest matches
+/// the source's (the pinned object's bytes); a partial or mismatching copy
+/// is removed again.
+#[cfg(unix)]
+pub fn copy_verified(
+    source: &Path,
+    staged: &Path,
+    file_digest: &dyn Fn(&Path) -> Result<String, String>,
+) -> Result<(), String> {
+    if let Err(error) = std::fs::copy(source, staged) {
+        let _ = std::fs::remove_file(staged);
+        return Err(format!("cannot copy {}: {error}", source.display()));
+    }
+    let verified = (|| {
+        let source_digest = file_digest(source)?;
+        let staged_digest = file_digest(staged)?;
+        if source_digest != staged_digest {
+            return Err(format!(
+                "firecracker_staged_copy_mismatch: {} does not match its pinned bytes",
+                staged.display()
+            ));
+        }
+        Ok(())
+    })();
+    if verified.is_err() {
+        let _ = std::fs::remove_file(staged);
+        return verified;
+    }
+    Ok(())
+}
+
+/// Stage one pinned bundle asset into the jail root: a hard link to the
+/// pinned object under `<state>/images/objects` (same filesystem), or,
+/// when the link fails, a copy re-hashed against the pinned bytes — a
+/// mismatch is never staged. The staged asset is mode 0644.
+#[cfg(unix)]
+pub fn stage_bundle_asset(
+    source: &Path,
+    staged: &Path,
+    file_digest: &dyn Fn(&Path) -> Result<String, String>,
+) -> Result<(), String> {
+    if let Err(link_error) = std::fs::hard_link(source, staged) {
+        copy_verified(source, staged, file_digest).map_err(|error| {
+            format!(
+                "cannot stage {} as {}: {error} (hard link failed: {link_error})",
+                source.display(),
+                staged.display()
+            )
+        })?;
+    }
+    set_file_mode(staged, 0o644)
+}
+
+/// Link the instance's own workspace disk into the jail root under its
+/// staged name. The link shares the inode, so the ownership change below
+/// applies to the VM's own disk — never to a shared image object. The
+/// workspace lives on the same filesystem by construction, so a failed
+/// link refuses the spawn instead of silently copying a live disk.
+#[cfg(unix)]
+pub fn stage_workspace_disk(workspace: &Path, staged: &Path) -> Result<(), String> {
+    std::fs::hard_link(workspace, staged).map_err(|error| {
+        format!(
+            "cannot link workspace {} into the jail as {}: {error}",
+            workspace.display(),
+            staged.display()
+        )
+    })
+}
+
+/// Apply the ownership decision to the workspace disk itself and set its
+/// staged mode 0600.
+#[cfg(unix)]
+pub fn apply_workspace_ownership(
+    workspace: &Path,
+    decision: WorkspaceOwnership,
+    fc_uid: u32,
+    fc_gid: u32,
+) -> Result<(), String> {
+    if decision == WorkspaceOwnership::Chown {
+        std::os::unix::fs::chown(workspace, Some(fc_uid), Some(fc_gid)).map_err(|error| {
+            format!(
+                "cannot chown workspace {} to ({fc_uid}, {fc_gid}): {error}",
+                workspace.display()
+            )
+        })?;
+    }
+    set_file_mode(workspace, 0o600)
+}
+
+/// The kvm minor number from a `/proc/misc` text (`<minor> kvm` lines).
+#[cfg(any(target_os = "linux", test))]
+pub fn kvm_minor_from_proc_misc(table: &str) -> Option<u32> {
+    table.lines().find_map(|line| {
+        let (minor, name) = line.trim().split_once(' ')?;
+        if name != "kvm" {
+            return None;
+        }
+        minor.parse().ok()
+    })
+}
+
+/// The jailed VMM can only reach KVM through a device node inside its
+/// chroot (the lab boot proves the jailed provider needs it): create
+/// `<jail>/dev/kvm` as a character device with major 10 and the host's
+/// `/proc/misc` kvm minor, mode 0666, then verify the VMM identity can
+/// really open it. Refuses when kvm is absent or the node cannot be
+/// created or is inaccessible — never an unjailed fallback.
+#[cfg(target_os = "linux")]
+fn stage_kvm_device(node: &Path, fc_uid: u32, fc_gid: u32) -> Result<(), String> {
+    let minor = kvm_minor_from_proc_misc(
+        &std::fs::read_to_string("/proc/misc")
+            .map_err(|error| format!("cannot read /proc/misc: {error}"))?,
+    )
+    .ok_or("firecracker_kvm_unavailable: no kvm device in /proc/misc")?;
+    let c_path = std::ffi::CString::new(node.as_os_str().as_encoded_bytes())
+        .map_err(|_| "firecracker_jail_kvm_path_invalid")?;
+    // SAFETY: mknod takes a path pointer, a mode, and a device number.
+    if unsafe {
+        libc::mknod(
+            c_path.as_ptr(),
+            libc::S_IFCHR | 0o666,
+            libc::makedev(10, minor),
+        )
+    } != 0
+    {
+        return Err(format!(
+            "cannot create kvm device node {}: {}",
+            node.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    set_file_mode(node, 0o666)?;
+    for check in [AccessCheck::Read, AccessCheck::Write] {
+        verify_access_as(node, fc_uid, fc_gid, check, "kvm device")?;
+    }
+    Ok(())
+}
+
+/// One access(2)-style check against the real file's stat result.
+#[cfg(unix)]
+fn verify_access_as(
+    path: &Path,
+    fc_uid: u32,
+    fc_gid: u32,
+    check: AccessCheck,
+    what: &str,
+) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("cannot inspect staged {what} {}: {error}", path.display()))?;
+    if !access_as(
+        fc_uid,
+        fc_gid,
+        metadata.uid(),
+        metadata.gid(),
+        metadata.permissions().mode(),
+        check,
+    ) {
+        return Err(format!(
+            "firecracker_jail_access_refused: fc_uid {fc_uid} lacks {what} access to {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Re-verify the staged jail after staging: the VMM identity must be able
+/// to traverse the jail directories, read the kernel and rootfs, and read
+/// and write the workspace. Anything else refuses the spawn before the
+/// jailer starts — the VMM would otherwise die mid-boot with no record.
+#[cfg(unix)]
+pub fn verify_stage_access(
+    layout: &FirecrackerLayout,
+    fc_uid: u32,
+    fc_gid: u32,
+) -> Result<(), String> {
+    let exec_dir = layout
+        .attempt_dir
+        .parent()
+        .ok_or("invalid_firecracker_layout")?;
+    for dir in [
+        exec_dir,
+        layout.attempt_dir.as_path(),
+        layout.jail_root.as_path(),
+        layout.jail_root.join("run").as_path(),
+    ] {
+        verify_access_as(dir, fc_uid, fc_gid, AccessCheck::Execute, "traversal")?;
+    }
+    verify_access_as(
+        &layout.jail_root.join(JAIL_KERNEL_PATH),
+        fc_uid,
+        fc_gid,
+        AccessCheck::Read,
+        "kernel",
+    )?;
+    verify_access_as(
+        &layout.jail_root.join(JAIL_ROOTFS_PATH),
+        fc_uid,
+        fc_gid,
+        AccessCheck::Read,
+        "rootfs",
+    )?;
+    for check in [AccessCheck::Read, AccessCheck::Write] {
+        verify_access_as(
+            &layout.jail_root.join(JAIL_WORKSPACE_PATH),
+            fc_uid,
+            fc_gid,
+            check,
+            "workspace",
+        )?;
+    }
+    Ok(())
+}
+
+/// The caller's effective uid (`geteuid(2)`).
+#[cfg(target_os = "linux")]
+fn caller_euid() -> u32 {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The caller's effective capability mask from `/proc/self/status`; an
+/// unreadable mask means no capability is assumed (fail closed).
+#[cfg(target_os = "linux")]
+fn effective_capabilities() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| parse_cap_eff(&status))
+}
+
+pub fn boot_json(kernel: &Path, boot_args: &str) -> serde_json::Value {
+    serde_json::json!({"kernel_image_path":kernel,"boot_args":boot_args})
 }
 pub fn machine_json(cpu: u32, memory: u32) -> serde_json::Value {
     serde_json::json!({"vcpu_count":cpu,"mem_size_mib":memory})
@@ -795,7 +1270,7 @@ pub fn scan_used_vsock_cids(state: &Path) -> Result<std::collections::BTreeSet<u
 }
 
 #[cfg(target_os = "linux")]
-fn resolve_executable(path: &Path, label: &str) -> Result<PathBuf, String> {
+pub fn resolve_executable(path: &Path, label: &str) -> Result<PathBuf, String> {
     let candidates = if path.components().count() > 1 {
         vec![path.to_path_buf()]
     } else {
@@ -813,14 +1288,15 @@ fn resolve_executable(path: &Path, label: &str) -> Result<PathBuf, String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-struct LaunchTools {
-    firecracker: PathBuf,
-    jailer: PathBuf,
-    mkfs: PathBuf,
+#[derive(Debug, Clone)]
+pub struct LaunchTools {
+    pub firecracker: PathBuf,
+    pub jailer: PathBuf,
+    pub mkfs: PathBuf,
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn resolve_launch_tools(
+pub fn resolve_launch_tools(
     firecracker: &Path,
     jailer: &Path,
     mkfs: &Path,
@@ -852,6 +1328,7 @@ pub fn spawn(
     mkfs: &Path,
     uid: u32,
     gid: u32,
+    file_digest: &dyn Fn(&Path) -> Result<String, String>,
 ) -> Result<SpawnedVmm, String> {
     use std::process::Command;
     // This profile has no NIC, and the jailer is not joined to a custom
@@ -875,6 +1352,23 @@ pub fn spawn(
             return Err(format!("required image file is missing: {}", p.display()));
         }
     }
+    let exec = exec_file_name(&fc).map_err(str::to_string)?;
+    let layout = firecracker_layout(state, &exec, &spec.attempt_id)?;
+    // A jail directory is never reused, and a non-positive guest vsock
+    // port has no listener; both refuse before any effect.
+    refuse_existing_jail(&layout.attempt_dir)?;
+    if spec.port == 0 {
+        return Err("firecracker_vsock_port_invalid: the guest vsock port must be positive".into());
+    }
+    // The ownership decision runs before ANY effect (no state, no jail, no
+    // workspace): an unprivileged caller whose uid differs from the VMM
+    // uid is refused instead of staging a disk the VMM cannot open.
+    let ownership = workspace_ownership_decision(
+        can_chown(caller_euid(), effective_capabilities()),
+        caller_euid(),
+        uid,
+    )
+    .map_err(str::to_string)?;
     let jailer_version = Command::new(&jailer)
         .arg("--version")
         .output()
@@ -886,8 +1380,6 @@ pub fn spawn(
         .ok_or("firecracker-preflight: cannot parse jailer version")?;
     std::fs::create_dir_all(state)
         .map_err(|e| format!("cannot create Firecracker state directory: {e}"))?;
-    let layout = firecracker_layout(state, "firecracker", &spec.attempt_id, spec.port)
-        .map_err(str::to_string)?;
     let workspace = state.join(format!("workspace-{}-{}.ext4", spec.name, spec.generation));
     let metadata = state.join(&spec.name).join("disk.json");
     let identity = WorkspaceIdentity {
@@ -929,9 +1421,26 @@ pub fn spawn(
             },
         )?;
     }
-    std::fs::create_dir_all(layout.jail_root.join("run"))
-        .map_err(|e| format!("cannot create jail run directory: {e}"))?;
-    let args = jailer_argv(&spec.attempt_id, &fc, state, uid, gid);
+    // Stage the jail before the jailer starts: directories the VMM uid can
+    // traverse, the pinned kernel and rootfs as hard links (or a verified
+    // copy), the VM's own workspace disk linked and owned by the jail
+    // identity, and the kvm device node inside the chroot.
+    prepare_jail_dirs(&layout)?;
+    stage_bundle_asset(
+        &spec.kernel,
+        &layout.jail_root.join(JAIL_KERNEL_PATH),
+        file_digest,
+    )?;
+    stage_bundle_asset(
+        &spec.rootfs,
+        &layout.jail_root.join(JAIL_ROOTFS_PATH),
+        file_digest,
+    )?;
+    stage_workspace_disk(&workspace, &layout.jail_root.join(JAIL_WORKSPACE_PATH))?;
+    apply_workspace_ownership(&workspace, ownership, uid, gid)?;
+    stage_kvm_device(&layout.jail_root.join("dev/kvm"), uid, gid)?;
+    verify_stage_access(&layout, uid, gid)?;
+    let args = jailer_argv(&layout.short_id, &fc, state, uid, gid);
     Command::new(&jailer)
         .args(args)
         .spawn()
@@ -960,18 +1469,11 @@ pub fn spawn(
     // configured: the jailer launcher exits on --daemonize, and only the
     // VMM itself binds the socket, so socket ownership is the provider
     // identity recorded in the instance registry.
-    let vsock = layout.guest_control_listener.clone();
+    let vsock = layout.vsock_socket.clone();
     let identity_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let identity = resolve_vmm_identity(&fc_socket, identity_deadline)?;
-    let cid = spec.cid;
-    configure_and_start(
-        &fc_socket,
-        spec,
-        &workspace,
-        cid,
-        &layout.guest_channel_base,
-    )
-    .inspect_err(|_| {
+    let boot_args = guest_boot_args(std::env::consts::ARCH).map_err(str::to_string)?;
+    configure_and_start(&fc_socket, spec, boot_args, spec.cid).inspect_err(|_| {
         // The VMM is identified and the VM start failed: do not leave an
         // orphan provider running with no instance record.
         terminate_vmm(identity.pid);
@@ -1178,32 +1680,98 @@ mod tests {
     #[test]
     fn layout_rejects_untrusted_inputs_and_checks_unix_boundary() {
         let attempt = "0123456789abcdef0123456789abcdef";
-        assert!(firecracker_layout(Path::new("relative"), "firecracker", attempt, 1024).is_err());
-        assert!(firecracker_layout(Path::new("/tmp/fc"), "other", attempt, 1024).is_err());
-        assert!(firecracker_layout(Path::new("/tmp/fc"), "firecracker", "bad", 1024).is_err());
-        assert!(firecracker_layout(Path::new("/tmp/fc"), "firecracker", attempt, 0).is_err());
-        let layout =
-            firecracker_layout(Path::new("/tmp/fc"), "firecracker", attempt, 1024).unwrap();
+        assert!(firecracker_layout(Path::new("relative"), "firecracker", attempt).is_err());
+        assert!(
+            firecracker_layout(Path::new("/tmp/fc"), "other/binary", attempt)
+                .unwrap_err()
+                .contains("invalid_firecracker_layout")
+        );
+        assert!(
+            firecracker_layout(Path::new("/tmp/fc"), "..", attempt)
+                .unwrap_err()
+                .contains("invalid_firecracker_layout")
+        );
+        assert!(
+            firecracker_layout(Path::new("/tmp/fc"), "firecracker", "bad")
+                .unwrap_err()
+                .contains("invalid_firecracker_layout")
+        );
+        let layout = firecracker_layout(Path::new("/tmp/fc"), "firecracker", attempt).unwrap();
+        assert_eq!(layout.short_id, "0123456789abcdef");
+        assert_eq!(
+            layout.attempt_dir,
+            Path::new("/tmp/fc/firecracker/0123456789abcdef")
+        );
         assert_eq!(
             layout.api_socket,
-            Path::new("/tmp/fc/firecracker")
-                .join(attempt)
-                .join("root/run/firecracker.socket")
+            Path::new("/tmp/fc/firecracker/0123456789abcdef/root/run/api.sock")
+        );
+        assert_eq!(
+            layout.vsock_socket,
+            Path::new("/tmp/fc/firecracker/0123456789abcdef/root/run/vsock.sock")
         );
         let long = PathBuf::from(format!("/{}", "b".repeat(70)));
-        assert_eq!(
-            firecracker_layout(&long, "firecracker", attempt, 1024),
-            Err("firecracker_unix_path_too_long")
+        let refusal = firecracker_layout(&long, "firecracker", attempt).unwrap_err();
+        let offending = long
+            .join("firecracker")
+            .join("0123456789abcdef")
+            .join("root/run/api.sock");
+        assert!(
+            refusal.contains("firecracker_unix_path_too_long"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains(&format!(
+                "{} is {} bytes",
+                offending.display(),
+                offending.as_os_str().as_encoded_bytes().len()
+            )),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("the state directory must be shorter"),
+            "{refusal}"
         );
         assert!(
             firecracker_layout(
                 Path::new(&format!("/{}", "b".repeat(10))),
                 "firecracker",
-                attempt,
-                1024
+                attempt
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn exec_file_name_takes_the_resolved_binary_name() {
+        assert_eq!(
+            exec_file_name(Path::new("/opt/fc/bin/firecracker-v1.19.0")).unwrap(),
+            "firecracker-v1.19.0"
+        );
+        assert_eq!(
+            exec_file_name(Path::new("firecracker")).unwrap(),
+            "firecracker"
+        );
+        assert!(exec_file_name(Path::new("/")).is_err());
+        assert!(exec_file_name(Path::new("/a/..")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_refuses_an_existing_jail_directory_before_any_effect() {
+        let root = std::env::temp_dir().join(format!("vmicro-fc-jail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let attempt_dir = root.join("firecracker").join("0123456789abcdef");
+        assert!(refuse_existing_jail(&attempt_dir).is_ok());
+        std::fs::create_dir_all(&attempt_dir).unwrap();
+        let refusal = refuse_existing_jail(&attempt_dir).unwrap_err();
+        assert!(
+            refusal.contains("firecracker_jail_already_exists"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("0123456789abcdef"), "{refusal}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1295,7 +1863,8 @@ mod tests {
             2,
             512,
             3,
-            Path::new("/run/bewray-vsock"),
+            Path::new(JAIL_VSOCK_UDS),
+            guest_boot_args("x86_64").unwrap(),
         );
         assert!(config.get("network-interfaces").is_none());
         assert!(config.to_string().find("firecracker.socket").is_none());
@@ -1307,71 +1876,286 @@ mod tests {
     #[test]
     fn argv_and_json_shapes() {
         assert_eq!(
-            jailer_argv("x", Path::new("/fc"), Path::new("/jail"), 1000, 1000),
+            jailer_argv(
+                "0123456789abcdef",
+                Path::new("/fc"),
+                Path::new("/jail"),
+                1000,
+                1000
+            ),
             [
                 "--chroot-base-dir",
                 "/jail",
                 "--exec-file",
                 "/fc",
                 "--id",
-                "x",
+                "0123456789abcdef",
                 "--uid",
                 "1000",
                 "--gid",
                 "1000",
-                "--daemonize"
+                "--daemonize",
+                "--",
+                "--api-sock",
+                "/run/api.sock"
             ]
         );
-        let b = boot_json(Path::new("/img/vmlinux"));
-        assert_eq!(b["kernel_image_path"], "/img/vmlinux");
-        assert!(
-            b["boot_args"]
-                .as_str()
-                .unwrap()
-                .contains("init=/vmagent --vsock")
-        );
+        let b = boot_json(Path::new("./vmlinux"), guest_boot_args("aarch64").unwrap());
+        assert_eq!(b["kernel_image_path"], "./vmlinux");
+        let args = b["boot_args"].as_str().unwrap();
+        assert!(args.contains("init=/vmagent --vsock-listen"), "{args}");
+        assert!(args.contains("console=ttyAMA0"), "{args}");
         assert_eq!(
             machine_json(2, 512),
             serde_json::json!({"vcpu_count":2,"mem_size_mib":512})
         );
-        assert_eq!(drive_json(Path::new("/root"), true)["is_read_only"], true);
-        assert_eq!(vsock_json(3, Path::new("/sock"))["guest_cid"], 3);
+        assert_eq!(
+            drive_json(Path::new("./rootfs.ext4"), true)["is_read_only"],
+            true
+        );
+        assert_eq!(vsock_json(3, Path::new(JAIL_VSOCK_UDS))["guest_cid"], 3);
+    }
+
+    /// F4: the shared command line is per architecture and identical for
+    /// both builders; an unsupported host architecture refuses.
+    #[test]
+    fn guest_boot_args_are_per_architecture_and_shared() {
+        let arm = guest_boot_args("aarch64").unwrap();
+        let x86 = guest_boot_args("x86_64").unwrap();
+        assert!(arm.contains("console=ttyAMA0"), "{arm}");
+        assert!(x86.contains("console=ttyS0"), "{x86}");
+        assert!(!arm.contains("ttyS0"), "{arm}");
+        for args in [arm, x86] {
+            assert!(args.contains("reboot=k panic=1 pci=off"), "{args}");
+            assert!(args.contains("i8042.noaux quiet"), "{args}");
+            assert!(args.contains("init=/vmagent --vsock-listen"), "{args}");
+            assert!(!args.contains("--vsock "), "{args}");
+        }
+        assert_eq!(
+            guest_boot_args("riscv64"),
+            Err("firecracker_unsupported_guest_architecture")
+        );
+    }
+
+    /// F2: the VMM identity input comes from the socket file's own stat
+    /// result; a symlink or a non-socket under the jail path is refused.
+    #[test]
+    fn socket_inode_from_metadata_refuses_symlink_and_non_socket() {
+        assert_eq!(socket_inode_from_metadata(false, true, 12019), Ok(12019));
+        assert_eq!(
+            socket_inode_from_metadata(true, true, 12019),
+            Err("api_socket_is_symlink")
+        );
+        assert_eq!(
+            socket_inode_from_metadata(false, false, 12019),
+            Err("api_socket_is_not_a_socket")
+        );
+    }
+
+    /// F3: the workspace ownership rule is typed and fails closed, and the
+    /// capability inputs behind it parse fail-closed.
+    #[test]
+    fn workspace_ownership_rule_fails_closed_and_capability_inputs_parse() {
+        assert_eq!(
+            workspace_ownership_decision(true, 0, 1000),
+            Ok(WorkspaceOwnership::Chown)
+        );
+        assert_eq!(
+            workspace_ownership_decision(false, 1000, 1000),
+            Ok(WorkspaceOwnership::Unchanged)
+        );
+        assert_eq!(
+            workspace_ownership_decision(can_chown(0, None), 0, 1000),
+            Ok(WorkspaceOwnership::Chown),
+            "root can chown without any capability mask"
+        );
+        assert_eq!(
+            workspace_ownership_decision(can_chown(1000, None), 1001, 1000),
+            Err("firecracker_jail_ownership_requires_privilege")
+        );
+        assert!(can_chown(0, None));
+        assert!(!can_chown(1000, None), "no mask means no capability");
+        assert!(can_chown(1000, Some(1)));
+        assert!(!can_chown(1000, Some(1 << 18)));
+        assert!(capability_bit_set(Some(u64::MAX), CAP_CHOWN));
+        assert!(!capability_bit_set(None, CAP_CHOWN));
+        assert!(!capability_bit_set(Some(0), 64));
+        assert_eq!(
+            parse_cap_eff("Name:\tvmicro\nCapEff:\t000001ffffffffff\nCapBnd:\t0\n"),
+            Some(0x000001ffffffffff)
+        );
+        assert_eq!(parse_cap_eff("Name:\tvmicro\nUid:\t1000\n"), None);
+        assert_eq!(parse_cap_eff("CapEff:\tnot-hex\n"), None);
+    }
+
+    /// F3: access(2)-equivalent reasoning over a stat result, including the
+    /// root bypass and the exact single-group rule of the jailer identity.
+    #[test]
+    fn access_as_matches_access_semantics() {
+        let (uid, gid, fuid, fgid, mode) = (1000, 1000, 1000, 1000, 0o640);
+        // Owner class of an rw-r----- file: read and write.
+        assert!(access_as(uid, gid, fuid, fgid, mode, AccessCheck::Read));
+        assert!(access_as(uid, gid, fuid, fgid, mode, AccessCheck::Write));
+        // Group class of the same file for a non-owner in the same group:
+        // read-only.
+        assert!(access_as(1001, 1000, fuid, fgid, mode, AccessCheck::Read));
+        assert!(!access_as(1001, 1000, fuid, fgid, mode, AccessCheck::Write));
+        // Other class is denied entirely.
+        assert!(!access_as(1002, 1002, fuid, fgid, mode, AccessCheck::Read));
+        // An r-------- owner file denies the owner's write.
+        assert!(!access_as(uid, gid, fuid, fgid, 0o400, AccessCheck::Write));
+        // The root bypass and directory traversal.
+        assert!(access_as(0, 0, fuid, fgid, 0o400, AccessCheck::Write));
+        assert!(access_as(uid, gid, fuid, fgid, 0o750, AccessCheck::Execute));
+        assert!(!access_as(
+            uid,
+            gid,
+            fuid,
+            fgid,
+            0o644,
+            AccessCheck::Execute
+        ));
+    }
+
+    /// F3: staging rules — hard link on the same filesystem, verified copy
+    /// fallback, modes, and the never-proceed-on-mismatch rule.
+    #[cfg(unix)]
+    #[test]
+    fn staging_links_pins_and_refuses_mismatched_copies() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = PathBuf::from(format!("/tmp/vmicro-fc-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let pin = root.join("vmlinux");
+        std::fs::write(&pin, b"kernel-bytes").unwrap();
+        let staged = root.join("jail").join(JAIL_KERNEL_PATH);
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        let digest = |path: &Path| {
+            std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .map(|bytes| format!("len:{}", bytes.len()))
+        };
+        stage_bundle_asset(&pin, &staged, &digest).unwrap();
+        let staged_meta = std::fs::symlink_metadata(&staged).unwrap();
+        let pin_meta = std::fs::symlink_metadata(&pin).unwrap();
+        assert_eq!(
+            staged_meta.ino(),
+            pin_meta.ino(),
+            "a hard link shares the inode"
+        );
+        assert_eq!(staged_meta.permissions().mode() & 0o777, 0o644);
+        // The copy fallback verifies the copy against the pinned bytes and
+        // removes a mismatching copy instead of staging it.
+        std::fs::remove_file(&staged).unwrap();
+        let lying_digest = |path: &Path| {
+            if path == staged {
+                Ok("len:other".into())
+            } else {
+                digest(path)
+            }
+        };
+        let error = copy_verified(&pin, &staged, &lying_digest).unwrap_err();
+        assert!(
+            error.contains("firecracker_staged_copy_mismatch"),
+            "{error}"
+        );
+        assert!(!staged.exists(), "a mismatching copy is not staged");
+        // A verified copy passes when the digests agree.
+        copy_verified(&pin, &staged, &digest).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"kernel-bytes");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// F3: the workspace disk links into the jail and the ownership
+    /// decision applies to the VM's own disk with staged mode 0600.
+    #[cfg(unix)]
+    #[test]
+    fn workspace_staging_applies_ownership_to_the_vm_disk_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("vmicro-fc-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let workspace = root.join("workspace-demo-g1.ext4");
+        std::fs::write(&workspace, b"disk").unwrap();
+        let staged = root.join("jail/workspace.img");
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        stage_workspace_disk(&workspace, &staged).unwrap();
+        // The invoking user already owns the disk: the Unchanged decision
+        // must not chown but still stages mode 0600.
+        apply_workspace_ownership(&workspace, WorkspaceOwnership::Unchanged, 4242, 4242).unwrap();
+        let mode = std::fs::metadata(&workspace).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the jail link shares the inode"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// F3: the post-staging re-verification refuses when any staged file is
+    /// not accessible to the VMM identity.
+    #[cfg(unix)]
+    #[test]
+    fn verify_stage_access_refuses_unreadable_or_unwritable_staged_files() {
+        use std::os::unix::fs::PermissionsExt;
+        // A short state root: the layout refuses paths beyond the unix
+        // socket bound, and macOS default temp directories exceed it.
+        let root = PathBuf::from(format!("/tmp/vmicro-fc-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exec_dir = root.join("firecracker");
+        let attempt_dir = exec_dir.join("0123456789abcdef");
+        let jail_root = attempt_dir.join("root");
+        std::fs::create_dir_all(jail_root.join("run")).unwrap();
+        let attempt = "0123456789abcdef0123456789abcdef";
+        let layout = firecracker_layout(&root, "firecracker", attempt).unwrap();
+        for name in [JAIL_KERNEL_PATH, JAIL_ROOTFS_PATH, JAIL_WORKSPACE_PATH] {
+            std::fs::write(jail_root.join(name), b"x").unwrap();
+        }
+        // A uid that is never ours: the checks exercise the other class.
+        let (uid, gid) = (1_000_000u32, 1_000_000u32);
+        let mode = |path: &Path, bits: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        for dir in [
+            exec_dir.clone(),
+            attempt_dir.clone(),
+            jail_root.clone(),
+            jail_root.join("run"),
+        ] {
+            mode(&dir, 0o755);
+        }
+        for name in [JAIL_KERNEL_PATH, JAIL_ROOTFS_PATH] {
+            mode(&jail_root.join(name), 0o644);
+        }
+        mode(&jail_root.join(JAIL_WORKSPACE_PATH), 0o604);
+        assert!(
+            verify_stage_access(&layout, uid, gid).is_err(),
+            "the workspace must be writable for fc_uid"
+        );
+        mode(&jail_root.join(JAIL_WORKSPACE_PATH), 0o646);
+        assert!(verify_stage_access(&layout, uid, gid).is_ok());
+        // A jail directory without the traversal bit refuses too.
+        mode(&attempt_dir, 0o700);
+        assert!(verify_stage_access(&layout, uid, gid).is_err());
+        mode(&attempt_dir, 0o755);
+        // And an unreadable kernel.
+        mode(&jail_root.join(JAIL_KERNEL_PATH), 0o600);
+        assert!(verify_stage_access(&layout, uid, gid).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn api_socket_inode_matches_one_exact_binding() {
-        let table = "\
-0000000000000000: 00000002 00000000 00010000 0001 01 12019 /jail/firecracker/attempt/root/run/firecracker.socket
-0000000000000000: 00000002 00000000 00010000 0001 01 12020 /other/rpc.sock
-0000000000000000: 00000003 00000000 00000000 0002 01 12021 /jail/firecracker/attempt/root/run/firecracker.socket
-";
+    fn kvm_minor_parse_ignores_other_devices() {
         assert_eq!(
-            api_socket_inode(
-                table,
-                "/jail/firecracker/attempt/root/run/firecracker.socket"
-            ),
-            Err("ambiguous_socket_bindings")
+            kvm_minor_from_proc_misc(" 37 vhost-net\n 10 network\n"),
+            None,
+            "no kvm line means no minor"
         );
-        let table = "\
-0000000000000000: 00000002 00000000 00010000 0001 01 12019 /jail/firecracker/attempt/root/run/firecracker.socket
-0000000000000000: 00000002 00000000 00010000 0001 01 12020 /other/rpc.sock
-";
-        assert_eq!(
-            api_socket_inode(
-                table,
-                "/jail/firecracker/attempt/root/run/firecracker.socket"
-            ),
-            Ok(12019)
-        );
-        assert_eq!(
-            api_socket_inode(table, "/other/rpc.sock"),
-            Ok(12020),
-            "an unbound trailing entry without a path column must not break parsing"
-        );
-        assert_eq!(
-            api_socket_inode(table, "/missing.sock"),
-            Err("socket_binding_not_found")
-        );
+        assert_eq!(kvm_minor_from_proc_misc("238 kvm\n"), Some(238));
+        assert_eq!(kvm_minor_from_proc_misc(""), None);
+        assert_eq!(kvm_minor_from_proc_misc("x kvm\n"), None);
+        assert_eq!(kvm_minor_from_proc_misc(" 238 kvm_extra\n"), None);
     }
 
     #[test]
@@ -1484,14 +2268,12 @@ mod tests {
     #[test]
     fn provider_terminal_evidence_path_is_per_attempt_and_validated() {
         let attempt = "0123456789abcdef0123456789abcdef";
-        let socket = api_socket_path(Path::new("/state"), attempt).unwrap();
+        let socket = api_socket_path(Path::new("/state"), "firecracker", attempt).unwrap();
         assert_eq!(
             socket,
-            Path::new("/state/firecracker")
-                .join(attempt)
-                .join("root/run/firecracker.socket")
+            Path::new("/state/firecracker/0123456789abcdef/root/run/api.sock")
         );
-        assert!(api_socket_path(Path::new("/state"), "short").is_err());
+        assert!(api_socket_path(Path::new("/state"), "firecracker", "short").is_err());
     }
 
     #[cfg(unix)]

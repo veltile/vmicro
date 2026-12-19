@@ -26,38 +26,136 @@ fn pinned_layout_and_config_fixture_are_deterministic() {
         std::path::Path::new("/var/lib/vmicro"),
         "firecracker",
         attempt,
-        1024,
     )
     .unwrap();
+    assert_eq!(layout.short_id, "0123456789abcdef");
     assert_eq!(
         layout.api_socket,
-        std::path::Path::new(
-            "/var/lib/vmicro/firecracker/0123456789abcdef0123456789abcdef/root/run/firecracker.socket",
-        )
+        std::path::Path::new("/var/lib/vmicro/firecracker/0123456789abcdef/root/run/api.sock"),
+    );
+    assert_eq!(
+        layout.vsock_socket,
+        std::path::Path::new("/var/lib/vmicro/firecracker/0123456789abcdef/root/run/vsock.sock",)
     );
     let config = firecracker::config_json(
-        std::path::Path::new("/image/vmlinux"),
-        std::path::Path::new("/jail/root/base.ext4"),
-        std::path::Path::new("/jail/root/workspace.ext4"),
+        std::path::Path::new("./vmlinux"),
+        std::path::Path::new("./rootfs.ext4"),
+        std::path::Path::new("./workspace.img"),
         2,
         512,
         7,
-        &layout.guest_channel_base,
+        std::path::Path::new(firecracker::JAIL_VSOCK_UDS),
+        firecracker::guest_boot_args("x86_64").unwrap(),
     );
     assert_eq!(
         config,
         serde_json::json!({
-            "boot-source": {"kernel_image_path":"/image/vmlinux","boot_args":"console=ttyS0 reboot=k panic=1 pci=off i8042.noaux quiet init=/vmagent --vsock"},
+            "boot-source": {"kernel_image_path":"./vmlinux","boot_args":"console=ttyS0 reboot=k panic=1 pci=off i8042.noaux quiet init=/vmagent --vsock-listen"},
             "machine-config": {"vcpu_count":2,"mem_size_mib":512},
             "drives": [
-                {"drive_id":"rootfs","path_on_host":"/jail/root/base.ext4","is_root_device":true,"is_read_only":true},
-                {"drive_id":"workspace","path_on_host":"/jail/root/workspace.ext4","is_root_device":false,"is_read_only":false}
+                {"drive_id":"rootfs","path_on_host":"./rootfs.ext4","is_root_device":true,"is_read_only":true},
+                {"drive_id":"workspace","path_on_host":"./workspace.img","is_root_device":false,"is_read_only":false}
             ],
-            "vsock": {"guest_cid":7,"uds_path":"/var/lib/vmicro/firecracker/0123456789abcdef0123456789abcdef/root/run/bewray-vsock"}
+            "vsock": {"guest_cid":7,"uds_path":"/run/vsock.sock"}
         })
     );
     assert!(config.get("network-interfaces").is_none());
     assert!(config.to_string().find("firecracker.socket").is_none());
+}
+
+/// F1/L6: the unix-path refusal must let an operator compute the limit: it
+/// names the offending host path and its exact byte count against the 108
+/// byte `sun_path` bound.
+#[test]
+fn layout_refusal_reports_the_offending_path_and_byte_length() {
+    // A state root chosen so the api socket still fits (59 + 48 = 107 bytes)
+    // and the vsock socket is the first to exceed the bound (59 + 49 = 108).
+    let state = std::path::Path::new("/tmp").join(format!("v{}", "l".repeat(54)));
+    let error =
+        firecracker::firecracker_layout(&state, "firecracker", "0123456789abcdef0123456789abcdef")
+            .unwrap_err();
+    let offending = state
+        .join("firecracker")
+        .join("0123456789abcdef")
+        .join("root/run/vsock.sock");
+    assert!(error.contains("firecracker_unix_path_too_long"), "{error}");
+    assert!(
+        error.contains(&format!(
+            "{} is {} bytes",
+            offending.display(),
+            offending.as_os_str().as_encoded_bytes().len()
+        )),
+        "{error}"
+    );
+    assert!(
+        error.contains("the state directory must be shorter"),
+        "{error}"
+    );
+}
+
+/// F3: the whole staging sequence a spawn performs on a fresh jail —
+/// directories the VMM uid can traverse, hard-linked pinned assets at
+/// mode 0644, and the workspace linked and staged at mode 0600 — passes
+/// its re-verification.
+#[test]
+fn staged_jail_passes_access_verification_for_the_vmm_identity() {
+    use std::os::unix::fs::PermissionsExt;
+    // A short state root: the layout refuses unix paths beyond 108 bytes,
+    // and macOS default temp directories exceed that bound.
+    let root = std::path::PathBuf::from(format!("/tmp/vmicro-fc-staging-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let attempt = "0123456789abcdef0123456789abcdef";
+    let layout = firecracker::firecracker_layout(&root, "firecracker", attempt).unwrap();
+    let objects = root.join("images").join("objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    let pins = [
+        (objects.join("vmlinux"), firecracker::JAIL_KERNEL_PATH),
+        (objects.join("rootfs.ext4"), firecracker::JAIL_ROOTFS_PATH),
+    ];
+    for (pin, _) in &pins {
+        std::fs::write(pin, b"image").unwrap();
+    }
+    let workspace = root.join("workspace-demo-g1.ext4");
+    std::fs::write(&workspace, b"disk").unwrap();
+    let digest = |path: &std::path::Path| {
+        std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .map(|bytes| format!("sha256-fixture:{}", bytes.len()))
+    };
+    firecracker::prepare_jail_dirs(&layout).unwrap();
+    for (pin, staged_name) in &pins {
+        firecracker::stage_bundle_asset(pin, &layout.jail_root.join(staged_name), &digest).unwrap();
+    }
+    firecracker::stage_workspace_disk(
+        &workspace,
+        &layout.jail_root.join(firecracker::JAIL_WORKSPACE_PATH),
+    )
+    .unwrap();
+    firecracker::apply_workspace_ownership(
+        &workspace,
+        firecracker::WorkspaceOwnership::Unchanged,
+        1000,
+        1000,
+    )
+    .unwrap();
+    // The invoking user's uid plays the VMM uid here: the staged jail must
+    // be fully usable by an identity that is not root and owns nothing but
+    // what staging handed it.
+    let fc_uid = unsafe { libc::geteuid() };
+    let fc_gid = unsafe { libc::getegid() };
+    firecracker::verify_stage_access(&layout, fc_uid, fc_gid).unwrap();
+    let staged_mode = std::fs::metadata(layout.jail_root.join(firecracker::JAIL_WORKSPACE_PATH))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(staged_mode & 0o777, 0o600);
+    let linked_mode = std::fs::metadata(layout.jail_root.join(firecracker::JAIL_KERNEL_PATH))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(linked_mode & 0o777, 0o644);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -258,19 +356,25 @@ fn api_put_and_patch_preserve_json_entity_headers() {
         for (path, body) in [
             (
                 "/boot-source",
-                firecracker::boot_json(std::path::Path::new("/image/kernel")),
+                firecracker::boot_json(
+                    std::path::Path::new(firecracker::JAIL_KERNEL_PATH),
+                    firecracker::guest_boot_args("aarch64").unwrap(),
+                ),
             ),
             (
                 "/drives/rootfs",
-                firecracker::drive_json(std::path::Path::new("/image/rootfs"), true),
+                firecracker::drive_json(std::path::Path::new(firecracker::JAIL_ROOTFS_PATH), true),
             ),
             (
                 "/drives/workspace",
-                firecracker::drive_json(std::path::Path::new("/instance/workspace"), false),
+                firecracker::drive_json(
+                    std::path::Path::new(firecracker::JAIL_WORKSPACE_PATH),
+                    false,
+                ),
             ),
             (
                 "/vsock",
-                firecracker::vsock_json(7, std::path::Path::new("/instance/vsock")),
+                firecracker::vsock_json(7, std::path::Path::new(firecracker::JAIL_VSOCK_UDS)),
             ),
             (
                 "/machine-config",
@@ -312,9 +416,8 @@ fn api_put_and_patch_preserve_json_entity_headers() {
     firecracker::configure_and_start(
         &path,
         &spec,
-        std::path::Path::new("/instance/workspace"),
+        firecracker::guest_boot_args("aarch64").unwrap(),
         7,
-        std::path::Path::new("/instance/vsock"),
     )
     .unwrap();
     assert_eq!(firecracker::stop_api(&path).unwrap().status, 204);
@@ -464,9 +567,11 @@ fn terminal_evidence_table_refuses_undecided_and_living_providers() {
 }
 
 /// D1: /proc parsing fixtures. The comm field may contain parentheses and
-/// spaces; the columns after it must not shift.
+/// spaces; the columns after it must not shift. The VMM identity input is
+/// the socket file's own inode (a chrooted VMM never shows its host-absolute
+/// socket path in `/proc/net/unix`), so the owner scan consumes that inode.
 #[test]
-fn proc_stat_and_socket_table_parsing_survive_hostile_comms() {
+fn proc_stat_parsing_survives_hostile_comms() {
     let stat = "4242 (fir)ecracker --sock) S 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 77777 1 1";
     assert_eq!(
         firecracker::start_ticks_from_stat(stat),
@@ -474,9 +579,8 @@ fn proc_stat_and_socket_table_parsing_survive_hostile_comms() {
         "the last ')' closes the comm field"
     );
     assert_eq!(firecracker::process_state_from_stat(stat), Some('S'));
-    let table = "0000000000000000: 00000002 00000000 00010000 0001 01 424242 /jail/a/root/run/firecracker.socket\n";
     assert_eq!(
-        firecracker::api_socket_inode(table, "/jail/a/root/run/firecracker.socket"),
+        firecracker::socket_inode_from_metadata(false, true, 424242),
         Ok(424242)
     );
     let links = [
@@ -619,9 +723,8 @@ fn api_peer_observes_all_configuration_calls_before_instance_start() {
     firecracker::configure_and_start(
         &path,
         &spec,
-        std::path::Path::new("/workspace"),
+        firecracker::guest_boot_args("x86_64").unwrap(),
         7,
-        std::path::Path::new("/run/vsock"),
     )
     .unwrap();
     peer.join().unwrap();
