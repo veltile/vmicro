@@ -86,3 +86,10 @@ cargo test --locked
 ```
 
 All three gates must pass before any change is committed.
+
+## License
+
+vmicro is dual-licensed under the MIT and the Apache License 2.0, at your
+option: [`LICENSE-MIT`](LICENSE-MIT) and
+[`LICENSE-APACHE`](LICENSE-APACHE) (the workspace crate field is
+`license = "MIT OR Apache-2.0"`).
