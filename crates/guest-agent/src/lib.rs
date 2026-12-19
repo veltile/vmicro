@@ -26,8 +26,8 @@
 //!   While vsock mode is active the console stdio is not served (the
 //!   console stays diagnostics-out via stderr). Every clean frame-boundary
 //!   EOF is followed by a fresh dial, because the host dials one request
-//!   per connection; a framing violation still exits non-zero (fail-closed,
-//!   like every mode).
+//!   per connection; a framing violation still exits non-zero (fail-closed —
+//!   single-stream modes exit, per-connection modes drop the connection).
 //! - `--vsock-listen [port]` **AF_VSOCK listen mode** (linux only): the
 //!   same loop served to HOST-initiated connections on a bound guest vsock
 //!   port (default 1024, wildcard CID `VMADDR_CID_ANY` — see `vsock`) —
@@ -67,8 +67,8 @@
 //! - Unknown opcodes, an announced frame above the cap, and a frame
 //!   truncated by EOF each answer with one ERROR frame (where alignment
 //!   still allows) and stop serving with a non-zero exit — fail-closed, as
-//!   the relay does. For a PID-1 agent this means the VM dies rather than
-//!   desynchronize from its peer.
+//!   the relay does: single-stream modes exit the process (PID 1, so the
+//!   VM dies rather than desynchronize); per-connection modes drop the connection.
 //!
 //! # Policy deltas vs the reference relay (fail-closed)
 //!

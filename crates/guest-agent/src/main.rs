@@ -250,7 +250,10 @@ fn hypervsock_mode(agent: &Agent, vmid: [u8; 16], service: [u8; 16]) -> ExitCode
 /// request per connection, every clean frame-boundary EOF (`serve_stream`
 /// returning 0) is followed by a fresh dial. A framing violation keeps the
 /// fail-closed stdio semantics: exit non-zero, which as PID 1 kills the VM
-/// rather than risk desynchronization with its peer.
+/// rather than risk desynchronization with its peer. Exiting on a framing
+/// violation is the single-stream policy: the per-connection modes
+/// (`--listen`, `--vsock-listen`) drop the connection and keep serving —
+/// each one is a fresh frame boundary.
 fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> ExitCode {
     let mut forwards_started = false;
     loop {

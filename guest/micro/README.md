@@ -75,7 +75,9 @@ removed so the image ships exactly one executable.
 
 vmagent reads and writes protocol frames on `/dev/console` through
 stdin/stdout (default mode). On linux it also has two AF_VSOCK modes
-carrying the same framed protocol; they differ only in who dials.
+carrying the same framed protocol; they differ in who dials — and in
+connection-error policy (dial: a fatal frame error ends the agent with a
+non-zero exit; listen: the connection is dropped and the next accepted).
 `--vsock [port]` (default port 1024) dials the host (CID 2) — the
 transport for the macOS VZ runtime, whose helper bridges guest vsock port
 1024 to an AF_UNIX socket on the host. `--vsock-listen [port]` (default
