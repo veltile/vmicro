@@ -15,8 +15,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      # The shipped vmagent is built by the repository's pinned toolchain
+      # (rust-toolchain.toml, 1.100.1) — not a floating stable.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
       - name: Install musl targets for the pinned toolchain
         run: rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
