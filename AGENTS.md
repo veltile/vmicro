@@ -47,7 +47,9 @@ For Swift changes, run `swift build -c release` in `helpers/vz-micro`; full
 `swift test` is not a reliable check on the development Mac. For changes to
 `guest/agent-linux-x86_64/serial_relay.py`, run
 `PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile
-guest/agent-linux-x86_64/serial_relay.py`. The lead runs the final gate and
+guest/agent-linux-x86_64/serial_relay.py`. For changes to
+`guest/micro/make-e2e-bundle.sh`, run
+`bash guest/micro/test-make-e2e-bundle.sh`. The lead runs the final gate and
 commits.
 
 ## Image and kernel discipline
