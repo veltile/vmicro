@@ -39,6 +39,11 @@ pub const OP_FEATURE_STREAM: u8 = 0x02;
 pub const OP_FEATURE_CANCEL: u8 = 0x04;
 /// Advertises support for deadline-bearing EXEC2 requests.
 pub const OP_FEATURE_EXEC2: u8 = 0x08;
+/// Linux agent supports flushing its root disk before an orderly stop.
+pub const OP_FEATURE_FLUSH_ROOT: u8 = 0x20;
+/// Flush root filesystem; one-byte request and one-byte acknowledgement.
+pub const OP_FLUSH_ROOT: u8 = b'F';
+
 /// Hard cap for one protocol frame in either direction. The serial RPC
 /// channel v1 has no verified bulk design, so anything larger fails closed.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -361,13 +366,20 @@ pub fn write_frame<S: ByteStream>(stream: &mut S, payload: &[u8], deadline: Inst
 /// Read one framed reply, bounded and capped. The announced length is
 /// checked before the body buffer is allocated.
 pub fn read_frame<S: ByteStream>(stream: &mut S, deadline: Instant) -> Result<Vec<u8>> {
+    read_frame_bounded(stream, deadline, MAX_FRAME_BYTES)
+}
+
+pub(crate) fn read_frame_bounded<S: ByteStream>(
+    stream: &mut S,
+    deadline: Instant,
+    cap: usize,
+) -> Result<Vec<u8>> {
     let mut prefix = [0u8; 4];
     read_exact_deadline(stream, &mut prefix, deadline)?;
     let length = u32::from_be_bytes(prefix) as usize;
-    if length > MAX_FRAME_BYTES {
+    if length > cap {
         bail!(
-            "serial RPC reply announces a {length}-byte frame, above the \
-             {MAX_FRAME_BYTES}-byte protocol cap"
+            "serial RPC reply announces a {length}-byte frame, above the {cap}-byte protocol cap"
         );
     }
     let mut payload = vec![0u8; length];

@@ -12,22 +12,50 @@
 //! The adopted contract is documented in `docs/contract.md`.
 
 use clap::{Parser, Subcommand};
-use micro_rpc::{ExecLimits, SerialRpcClient, UnixSocketDialer};
+use lifecycle::{
+    Binding as StopBinding, Flush as StopFlush, LifecycleAction, ProofVerdict,
+    Receipt as StopReceiptProof, ReceiptState, RunProof, StopAction, StopReceipt,
+    acknowledge_absent_stop, classify_lifecycle, validate_run_proof,
+};
+#[cfg(unix)]
+use lifecycle::{Runtime as StopRuntime, plan_stop};
+#[cfg(not(target_os = "linux"))]
+use micro_rpc::DialerKind;
+#[cfg(unix)]
+use micro_rpc::UnixSocketDialer;
+use micro_rpc::{ExecLimits, SerialRpcClient};
+use receipt_storage::{ReceiptArtifact, ReceiptStore};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
-#[cfg(unix)]
+// Native provider modules are target-gated in production. Keep the
+// existing Unix Firecracker fixtures and portable Hyper-V model in tests.
+#[cfg(any(target_os = "linux", all(test, unix)))]
 mod firecracker;
+#[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hyperv;
+mod lifecycle;
+#[cfg(unix)]
+mod purge_guard;
+#[cfg(unix)]
+mod purge_history;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod purge_journal;
+mod receipt_storage;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod transfer;
+#[cfg(target_os = "macos")]
+mod vz_launch;
+#[cfg(all(test, target_os = "macos"))]
+mod vz_peer_identity;
+#[cfg(all(test, unix))]
+mod vz_stop_evidence;
+#[cfg(target_os = "macos")]
+use vz_launch::spawn;
 
 #[derive(Debug, Default, Deserialize)]
 struct Config {
@@ -54,7 +82,7 @@ struct ResolvedPaths {
     state_dir: PathBuf,
 }
 
-fn resolve_paths() -> Result<ResolvedPaths, String> {
+fn resolve_paths(write_log: bool) -> Result<ResolvedPaths, String> {
     let config_path = if let Some(path) = std::env::var_os("VMICRO_CONFIG") {
         PathBuf::from(path)
     } else if let Some(path) = std::env::var_os("XDG_CONFIG_HOME") {
@@ -92,21 +120,26 @@ fn resolve_paths() -> Result<ResolvedPaths, String> {
     } else {
         (PathBuf::from("/tmp/vmicro"), "default")
     };
-    append_log(
-        &state_dir,
-        &format!(
-            "vmicro: config={} ({})",
-            config_path.display(),
-            if config_loaded { "loaded" } else { "absent" }
-        ),
-    );
-    append_log(
-        &state_dir,
-        &format!(
-            "vmicro: state={} (source={state_source})",
-            state_dir.display()
-        ),
-    );
+    if write_log {
+        validate_state_root(&state_dir, true)?;
+    }
+    if write_log {
+        append_log(
+            &state_dir,
+            &format!(
+                "vmicro: config={} ({})",
+                config_path.display(),
+                if config_loaded { "loaded" } else { "absent" }
+            ),
+        );
+        append_log(
+            &state_dir,
+            &format!(
+                "vmicro: state={} (source={state_source})",
+                state_dir.display()
+            ),
+        );
+    }
     Ok(ResolvedPaths {
         config_path,
         config,
@@ -128,6 +161,61 @@ fn append_log(state_dir: &std::path::Path, line: &str) {
     }
 }
 
+#[cfg(unix)]
+fn validate_state_root(path: &std::path::Path, create: bool) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .map_err(|e| format!("cannot create state root {}: {e}", path.display()))?;
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect state root {}: {error}",
+                path.display()
+            ));
+        }
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect state root {}: {e}", path.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!(
+            "state root {} must be a real directory; symlinks and files are refused",
+            path.display()
+        ));
+    }
+    let current_uid = std::process::Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|output| output.trim().parse::<u32>().ok());
+    if current_uid != Some(meta.uid()) {
+        return Err(format!(
+            "state root {} must be owned by the current user",
+            path.display()
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o700 {
+        return Err(format!(
+            "state root {} must have private mode 0700",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn validate_state_root(_path: &std::path::Path, _create: bool) -> Result<(), String> {
+    Ok(())
+}
+
 /// vmicro — local microVM runner (macOS Virtualization.framework /
 /// Windows Hyper-V / Linux Firecracker), consumed by vmcrate as a pinned
 /// external binary.
@@ -140,12 +228,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Advertise supported admission contracts without starting a VM
+    Capabilities,
     /// Boot a microVM from a JSON spec on stdin
     Spawn,
     /// Run one command inside the guest
     Exec {
         #[arg(long)]
         name: String,
+        /// Bind this exec to the runtime owner. Omit with --attempt for legacy standalone exec.
+        #[arg(long)]
+        owner: Option<String>,
+        /// Bind this exec to the runtime attempt (32 hexadecimal characters). Omit with --owner for legacy standalone exec.
+        #[arg(long)]
+        attempt: Option<String>,
         #[arg(long, default_value_t = 300_000)]
         timeout_ms: u64,
         #[arg(last = true, required = true)]
@@ -171,11 +267,77 @@ enum Command {
     Stop {
         #[arg(long)]
         name: String,
+        /// Refuse unless the instance record carries exactly this
+        /// generation: a stop bound to an older generation never tears down
+        /// a newer one, and the metadata stays preserved.
+        #[arg(long)]
+        generation: Option<String>,
+        #[arg(long)]
+        attempt: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        /// On macOS, require the bound guest to flush its root disk before stopping.
+        #[arg(long)]
+        flush_guest: bool,
+    },
+    /// Stop and remove an instance directory after generation confirmation.
+    Purge {
+        #[arg(long)]
+        name: String,
+        #[arg(long, required = true)]
+        generation: String,
+        #[arg(long)]
+        attempt: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        disk_id: Option<String>,
+        #[arg(long)]
+        flush_guest: bool,
+    },
+    /// Read optional metrics from the microVM guest agent
+    Stats {
+        #[arg(long)]
+        name: String,
+        #[arg(long, requires = "attempt")]
+        owner: Option<String>,
+        #[arg(long, requires = "owner")]
+        attempt: Option<String>,
     },
     /// Report the status of a microVM
     Status {
         #[arg(long)]
         name: String,
+        /// Inspect without creating or appending runtime logs.
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Manage the digest-to-bundle image manifest
+    Image {
+        #[command(subcommand)]
+        command: ImageCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImageCommand {
+    /// Record a local image bundle in the state manifest under its
+    /// canonical digest
+    Add {
+        /// Local bundle directory containing `vmlinux` and `rootfs.ext4`.
+        #[arg(long)]
+        path: PathBuf,
+        /// The digest the caller expects; it must equal the computed
+        /// canonical bundle digest (see docs/contract.md) or the command
+        /// fails.
+        #[arg(long)]
+        digest: Option<String>,
+    },
+    /// Print the recorded bundle path for a digest (one line)
+    Resolve {
+        /// The digest to resolve (`sha256:<64 hex>`).
+        #[arg(long)]
+        digest: String,
     },
 }
 
@@ -208,10 +370,17 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     }
-    if std::env::args_os()
-        .skip(1)
-        .any(|arg| arg == "--version" || arg == "-V")
-    {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let is_version = |arg: std::ffi::OsString| arg == "--version" || arg == "-V";
+    let show_version = if args.peek().is_some_and(|arg| arg == "stop") {
+        // Keep the documented per-verb version by itself, but never report
+        // successful version output for a malformed lifecycle request.
+        args.next();
+        args.next().is_some_and(is_version) && args.next().is_none()
+    } else {
+        args.take_while(|arg| arg != "--").any(is_version)
+    };
+    if show_version {
         println!("{}", version_line());
         return ExitCode::SUCCESS;
     }
@@ -219,20 +388,68 @@ fn main() -> ExitCode {
     ExitCode::from(run(cli.command))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Instance {
     pid: u32,
     socket_path: PathBuf,
     image: String,
     created_unix: u64,
+    /// Opaque generation owning this record. Teardown decisions key on it:
+    /// a stop that names a different generation must not touch this
+    /// instance, and an unconfirmed teardown leaves the record for
+    /// reconciliation. Records written before the field existed read as
+    /// `None` and keep their legacy stop semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spawn_claim_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     service_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hyperv_vmid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proc_start: Option<u64>,
     #[serde(default)]
     forwards: Vec<ForwardSpec>,
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_token(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let end = stat.rfind(')')?;
+    stat[end + 2..].split_whitespace().nth(19)?.parse().ok()
+}
+#[cfg(target_os = "macos")]
+fn process_start_token(pid: u32) -> Option<u64> {
+    // libproc's PROC_PIDTBSDINFO carries the same kernel start time the
+    // Swift helper reads from kinfo_proc.p_starttime; libc 0.2 does not
+    // expose kinfo_proc for macOS, so the BSD struct comes through
+    // proc_bsdinfo instead. Token units are nanos since the epoch at
+    // process start, identical to the Swift side.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let bytes = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
+            size_of::<libc::proc_bsdinfo>() as libc::c_int,
+        )
+    };
+    if (bytes as usize) < size_of::<libc::proc_bsdinfo>() {
+        return None;
+    }
+    Some(info.pbi_start_tvsec * 1_000_000_000 + info.pbi_start_tvusec * 1_000)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_start_token(_pid: u32) -> Option<u64> {
+    None
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -258,6 +475,75 @@ fn instance_dir(name: &str, state_dir: &std::path::Path) -> Result<PathBuf, Stri
     validate_name(name)?;
     Ok(state_dir.join(name))
 }
+/// Provably dead: the pid is gone (ESRCH), or — Linux only — it is a
+/// zombie whose parent has not reaped it yet. A zombie answers
+/// kill(pid, 0) exactly like a live process, so kill alone can never
+/// confirm a teardown; signal delivery is not death.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[cfg(unix)]
+fn process_confirmed_dead(pid: i32) -> bool {
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(paren) = stat.rfind(')')
+            && let Some(state) = stat[paren + 2..].chars().next()
+        {
+            return state == 'Z';
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn signal_after_recheck<T>(alive: bool, send: impl FnOnce() -> T) -> Option<T> {
+    alive.then(send)
+}
+
+/// A generation is opaque but bounded: hex only, so it stays safe inside
+/// registry file names.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn is_valid_generation(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn is_valid_attempt_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+/// 12 random hex digits identifying one spawn attempt. Generation-keyed
+/// working files (Firecracker workspace, jail, vsock socket) isolate the
+/// disks and names of different generations from each other.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+fn fresh_generation() -> String {
+    #[cfg(unix)]
+    {
+        let mut bytes = [0u8; 6];
+        if let Ok(mut urandom) = std::fs::File::open("/dev/urandom")
+            && Read::read_exact(&mut urandom, &mut bytes).is_ok()
+        {
+            return bytes.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    format!(
+        "{:012x}",
+        nanos.rotate_left(17) ^ ((std::process::id() as u64) << 32)
+    )
+}
+/// The caller's generation when valid, a fresh one otherwise. An invalid
+/// explicit generation is a refused spawn, never a silent replacement.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn spawn_generation(spec_generation: Option<&str>) -> Result<String, String> {
+    match spec_generation {
+        Some(g) if is_valid_generation(g) => Ok(g.to_string()),
+        Some(_) => Err("invalid generation: expected up to 64 hex digits".into()),
+        None => Ok(fresh_generation()),
+    }
+}
 fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 128
@@ -266,6 +552,7 @@ fn validate_name(name: &str) -> Result<(), String> {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
         || name == "."
         || name == ".."
+        || ["locks", "receipts", "images", "reservations", "terminals"].contains(&name)
     {
         return Err("invalid instance name".into());
     }
@@ -274,16 +561,36 @@ fn validate_name(name: &str) -> Result<(), String> {
 fn read_instance(name: &str, paths: &ResolvedPaths) -> Result<(PathBuf, Instance), String> {
     let dir = instance_dir(name, &paths.state_dir)?;
     let path = dir.join("instance.json");
-    let bytes = std::fs::read(path).map_err(|e| format!("unknown instance: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("unknown instance: {e}")
+        } else {
+            format!("cannot read instance metadata: {e}")
+        }
+    })?;
     let instance: Instance =
         serde_json::from_slice(&bytes).map_err(|e| format!("invalid instance metadata: {e}"))?;
-    if instance.pid <= 1 || instance.pid == std::process::id() {
+    if instance.pid <= 1 || instance.pid > i32::MAX as u32 || instance.pid == std::process::id() {
         return Err("invalid instance process id".into());
     }
     Ok((dir, instance))
 }
 fn run(command: Command) -> u8 {
-    let paths = match resolve_paths() {
+    // Resolve never creates or appends anything: it is the read-only
+    // manifest lookup delegated admissions rely on.
+    let write_log = !matches!(
+        &command,
+        Command::Capabilities
+            | Command::Stats { .. }
+            | Command::Status {
+                read_only: true,
+                ..
+            }
+            | Command::Image {
+                command: ImageCommand::Resolve { .. },
+            }
+    );
+    let paths = match resolve_paths(write_log) {
         Ok(paths) => paths,
         Err(e) => {
             eprintln!("{e}");
@@ -291,23 +598,863 @@ fn run(command: Command) -> u8 {
         }
     };
     match command {
+        Command::Capabilities => {
+            let helpers = probe_helper_capabilities(&paths);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema_version": 1, "delegated_spawn": supports_delegated_spawn(&paths),
+                    "project_flush": cfg!(target_os = "macos") && supports_project_flush(&paths),
+                    "helpers": helpers
+                })
+            );
+            0
+        }
         Command::Exec {
             name,
+            owner,
+            attempt,
             timeout_ms,
             argv,
-        } => exec(&name, timeout_ms, argv, &paths),
-        Command::Status { name } => status(&name, &paths),
-        Command::Stop { name } => stop(&name, &paths),
+        } => exec(
+            &name,
+            owner.as_deref(),
+            attempt.as_deref(),
+            timeout_ms,
+            argv,
+            &paths,
+        ),
+        Command::Status { name, .. } => status(&name, &paths),
+        Command::Stats {
+            name,
+            owner,
+            attempt,
+        } => stats(&name, owner.as_deref(), attempt.as_deref(), &paths),
+        Command::Stop {
+            name,
+            generation,
+            attempt,
+            owner,
+            flush_guest,
+        } => {
+            if attempt.as_deref().is_some_and(|v| !is_valid_attempt_id(v)) {
+                eprintln!("invalid attempt_id");
+                return 2;
+            }
+            if let Some(attempt) = attempt.as_deref()
+                && matches!(read_instance(&name, &paths), Err(error) if error.starts_with("unknown instance:"))
+            {
+                return stop_absent_attempt(
+                    &name,
+                    attempt,
+                    generation.as_deref(),
+                    owner.as_deref(),
+                    flush_guest,
+                    true,
+                    &paths,
+                );
+            }
+            let flushed = if flush_guest {
+                if let Err(error) = flush_bound_guest(
+                    &name,
+                    generation.as_deref(),
+                    attempt.as_deref(),
+                    owner.as_deref(),
+                    &paths,
+                ) {
+                    eprintln!("guest flush refused for {name}: {error}");
+                    return 1;
+                }
+                true
+            } else {
+                false
+            };
+            stop(
+                &name,
+                generation.as_deref(),
+                attempt.as_deref(),
+                owner.as_deref(),
+                flushed,
+                false,
+                &paths,
+            )
+        }
+        Command::Purge {
+            name,
+            generation,
+            attempt,
+            owner,
+            disk_id,
+            flush_guest,
+        } => {
+            if let Err(error) = validate_name(&name) {
+                eprintln!("{error}");
+                return 2;
+            }
+            if attempt.as_deref().is_some_and(|v| !is_valid_attempt_id(v)) {
+                eprintln!("invalid attempt_id");
+                return 2;
+            }
+            if !is_valid_generation(&generation) {
+                eprintln!("invalid generation");
+                return 2;
+            }
+            #[cfg(target_os = "macos")]
+            let modern_binding = match (&owner, &attempt, &disk_id) {
+                (Some(owner), Some(attempt), Some(disk)) => Some(purge_history::PurgeBinding {
+                    name: name.clone(),
+                    owner_run_id: owner.clone(),
+                    generation: generation.clone(),
+                    attempt_id: attempt.clone(),
+                    disk_id: disk.clone(),
+                }),
+                _ => None,
+            };
+            #[cfg(target_os = "macos")]
+            if let Some(binding) = &modern_binding {
+                if let Err(error) = binding.validate(&name, &generation) {
+                    eprintln!("purge binding refused: {error}");
+                    return 2;
+                }
+                let pending = paths
+                    .state_dir
+                    .join("locks")
+                    .join(format!("{name}.purge-pending"));
+                if !matches!(std::fs::symlink_metadata(pending), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return match purge_journal::retry(&paths.state_dir, binding, flush_guest) {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            eprintln!("purge reconciliation refused: {error}");
+                            1
+                        }
+                    };
+                }
+                if matches!(std::fs::symlink_metadata(paths.state_dir.join(&name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                    && matches!(receipt_scope(&name, &paths), Ok(Some(_)))
+                {
+                    match purge_journal::acknowledge_completed(
+                        &paths.state_dir,
+                        binding,
+                        flush_guest,
+                    ) {
+                        Ok(true) => return 0,
+                        Ok(false) => {}
+                        Err(error) => {
+                            eprintln!("completed purge acknowledgement refused: {error}");
+                            return 1;
+                        }
+                    }
+                }
+            }
+            #[cfg(unix)]
+            if let Err(error) =
+                purge_history::require_no_pending_purge(&paths.state_dir, &name, true)
+            {
+                eprintln!("purge refused before stop or flush: {error}");
+                return 1;
+            }
+            let receipt_present = match attempt.as_deref() {
+                Some(attempt) => read_exact_receipt(&name, attempt, &paths).map(|r| r.is_some()),
+                None => receipt_scope(&name, &paths).and_then(|dir| {
+                    if dir.is_some()
+                        || read_instance(&name, &paths)
+                            .is_ok_and(|(_, record)| record.attempt_id.is_some())
+                    {
+                        return Err("attempt-bound proof requires --attempt".into());
+                    }
+                    let path = evidence_path(&paths.state_dir, "receipts", &name, None)?;
+                    evidence_bytes(&path).map(|bytes| bytes.is_some())
+                }),
+            };
+            match receipt_present {
+                Ok(true)
+                    if !stop_receipt_matches(
+                        &name,
+                        &generation,
+                        attempt.as_deref(),
+                        owner.as_deref(),
+                        &paths,
+                    ) =>
+                {
+                    eprintln!("stop receipt unreadable or identity mismatch; purge refused");
+                    return 1;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "stop receipt unreadable or identity mismatch; purge refused: {error}"
+                    );
+                    return 1;
+                }
+                _ => {}
+            }
+            if !verify_ownership(
+                &name,
+                &OwnershipExpected {
+                    generation: Some(&generation),
+                    attempt_id: attempt.as_deref(),
+                    owner_run_id: owner.as_deref(),
+                    disk_id: disk_id.as_deref(),
+                },
+                &paths,
+            ) {
+                eprintln!(
+                    "{}; purge refused",
+                    ownership_refusal_reason(
+                        &name,
+                        &OwnershipExpected {
+                            generation: Some(&generation),
+                            attempt_id: attempt.as_deref(),
+                            owner_run_id: owner.as_deref(),
+                            disk_id: disk_id.as_deref()
+                        },
+                        &paths
+                    )
+                );
+                return 1;
+            }
+            let dir = match instance_dir(&name, &paths.state_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
+            if let Err(error) = validate_instance_directory(&dir) {
+                eprintln!("purge refused or failed: {error}");
+                return 1;
+            }
+            let flushed = if flush_guest {
+                if let Err(error) = flush_bound_guest(
+                    &name,
+                    Some(&generation),
+                    attempt.as_deref(),
+                    owner.as_deref(),
+                    &paths,
+                ) {
+                    eprintln!("guest flush refused for {name}: {error}");
+                    return 1;
+                }
+                true
+            } else {
+                false
+            };
+            let result = stop(
+                &name,
+                Some(&generation),
+                attempt.as_deref(),
+                owner.as_deref(),
+                flushed,
+                true,
+                &paths,
+            );
+            if result != 0 {
+                return result;
+            }
+            let dir = match instance_dir(&name, &paths.state_dir) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
+            if !stop_receipt_matches(
+                &name,
+                &generation,
+                attempt.as_deref(),
+                owner.as_deref(),
+                &paths,
+            ) {
+                eprintln!("stop receipt mismatch; purge refused");
+                return 1;
+            }
+            #[cfg(unix)]
+            let purge_target = purge_guard::PurgeTarget {
+                name: &name,
+                generation: &generation,
+                attempt: attempt.as_deref(),
+                owner: owner.as_deref(),
+                disk_id: disk_id.as_deref(),
+                flushed,
+            };
+            #[cfg(unix)]
+            let purge_stop = match purge_guard::snapshot_purge_stop(&paths.state_dir, &purge_target)
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    eprintln!("purge refused before cleanup: {error}");
+                    return 1;
+                }
+            };
+            #[cfg(target_os = "macos")]
+            if let Some(binding) = &modern_binding
+                && matches!(receipt_scope(&name, &paths), Ok(Some(_)))
+            {
+                return match purge_journal::execute(&paths.state_dir, binding, &purge_stop, flushed)
+                {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("transactional purge refused or incomplete: {error}");
+                        1
+                    }
+                };
+            }
+            #[cfg(unix)]
+            let lifecycle = match purge_guard::PurgeLifecycleLock::acquire(
+                &paths.state_dir,
+                &name,
+                &purge_stop,
+            ) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    eprintln!("cannot lock instance {name} for purge: {error}");
+                    return 1;
+                }
+            };
+            if !verify_ownership(
+                &name,
+                &OwnershipExpected {
+                    generation: Some(&generation),
+                    attempt_id: attempt.as_deref(),
+                    owner_run_id: owner.as_deref(),
+                    disk_id: disk_id.as_deref(),
+                },
+                &paths,
+            ) {
+                eprintln!(
+                    "{}; purge refused",
+                    ownership_refusal_reason(
+                        &name,
+                        &OwnershipExpected {
+                            generation: Some(&generation),
+                            attempt_id: attempt.as_deref(),
+                            owner_run_id: owner.as_deref(),
+                            disk_id: disk_id.as_deref()
+                        },
+                        &paths
+                    )
+                );
+                return 1;
+            }
+            #[cfg(unix)]
+            {
+                if !stop_receipt_matches(
+                    &name,
+                    &generation,
+                    attempt.as_deref(),
+                    owner.as_deref(),
+                    &paths,
+                ) {
+                    eprintln!("stop receipt changed under lifecycle lock; purge refused");
+                    return 1;
+                }
+                if let Err(error) =
+                    lifecycle.require_current(&paths.state_dir, &purge_target, &purge_stop)
+                {
+                    eprintln!("purge refused under lifecycle lock: {error}");
+                    return 1;
+                }
+            }
+            if let Err(error) = purge_instance_directory(&dir) {
+                eprintln!("purge refused or failed: {error}");
+                return 1;
+            }
+            release_reservation(&name, Some(&generation), &paths);
+            0
+        }
         Command::CopyIn { name, src, dst } => copy(&name, &src, &dst, &paths),
         Command::ExportDiff { name, out } => export(&name, &out, &paths),
         Command::Spawn => spawn(&paths),
+        Command::Image { command } => match command {
+            ImageCommand::Add { path, digest } => image_add(&path, digest.as_deref(), &paths),
+            ImageCommand::Resolve { digest } => image_resolve(&digest, &paths),
+        },
     }
+}
+
+/// Remove only artifacts the native provider and its project registry create. Inspect
+/// the complete directory before the first mutation; unknown entries,
+/// directories, and symlinks are preserved and make purge fail closed.
+fn purge_instance_directory(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if !dir.exists() {
+        return Ok(());
+    }
+    let dir_type = std::fs::symlink_metadata(dir)?.file_type();
+    if !dir_type.is_dir() || dir_type.is_symlink() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "instance path is not a real directory",
+        ));
+    }
+    // instance.conf is the vmcrate project registry in the same instance slot.
+    let allowed = ["instance.conf", "instance.json", "disk.json", "overlay.img"];
+    let mut entries = Vec::new();
+    let mut disk_proof = None;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !allowed.iter().any(|candidate| name == *candidate) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("unrecognized instance artifact: {}", name.to_string_lossy()),
+            ));
+        }
+        let kind = entry.file_type()?;
+        if !kind.is_file() || kind.is_symlink() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "instance artifact is not a regular file: {}",
+                    name.to_string_lossy()
+                ),
+            ));
+        }
+        if name == "disk.json" {
+            disk_proof = Some(entry.path());
+        } else {
+            entries.push(entry.path());
+        }
+    }
+    for entry in entries {
+        std::fs::remove_file(entry)?;
+    }
+    // Preserve the disk identity for retry if removal of any payload fails.
+    if let Some(disk_proof) = disk_proof {
+        std::fs::remove_file(disk_proof)?;
+    }
+    std::fs::remove_dir(dir)
+}
+
+fn validate_instance_directory(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    #[cfg(unix)]
+    use std::os::unix::fs::FileTypeExt;
+    if !dir.exists() {
+        return Ok(());
+    }
+    let dir_type = std::fs::symlink_metadata(dir)?.file_type();
+    if !dir_type.is_dir() || dir_type.is_symlink() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "instance path is not a real directory",
+        ));
+    }
+    let allowed = ["instance.conf", "instance.json", "disk.json", "overlay.img"];
+    let recorded_socket = std::fs::read(dir.join("instance.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value["socket_path"].as_str().map(PathBuf::from));
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !allowed.iter().any(|candidate| name == *candidate) {
+            if recorded_socket.as_ref() == Some(&entry.path()) && {
+                #[cfg(unix)]
+                {
+                    entry.file_type()?.is_socket()
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            } {
+                continue;
+            }
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("unrecognized instance artifact: {}", name.to_string_lossy()),
+            ));
+        }
+        let kind = entry.file_type()?;
+        if !kind.is_file() || kind.is_symlink() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "instance artifact is not a regular file: {}",
+                    name.to_string_lossy()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The state manifest that maps image digests to local bundles:
+/// `$STATE_DIR/images/manifest.json`.
+fn manifest_path(paths: &ResolvedPaths) -> PathBuf {
+    paths.state_dir.join("images").join("manifest.json")
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ImageManifest {
+    schema_version: u8,
+    images: Vec<ImageRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ImageRecord {
+    digest: String,
+    path: PathBuf,
+    added_unix: u64,
+}
+
+fn read_manifest(paths: &ResolvedPaths) -> Result<ImageManifest, String> {
+    let path = manifest_path(paths);
+    let source = match std::fs::read_to_string(&path) {
+        Ok(source) => source,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ImageManifest {
+                schema_version: 1,
+                images: Vec::new(),
+            });
+        }
+        Err(e) => return Err(format!("cannot read manifest {}: {e}", path.display())),
+    };
+    let manifest: ImageManifest = serde_json::from_str(&source)
+        .map_err(|e| format!("invalid manifest {}: {e}", path.display()))?;
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "manifest {} has unsupported schema_version {}",
+            path.display(),
+            manifest.schema_version
+        ));
+    }
+    Ok(manifest)
+}
+
+fn write_manifest(paths: &ResolvedPaths, manifest: &ImageManifest) -> Result<(), String> {
+    let path = manifest_path(paths);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let bytes =
+        serde_json::to_vec_pretty(manifest).map_err(|e| format!("cannot encode manifest: {e}"))?;
+    // Publish through a same-directory rename: a concurrent read-only
+    // resolve never sees a torn manifest, and a crashed add cannot leave
+    // half of a manifest behind.
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot publish {}: {e}", path.display()))
+}
+
+/// The content-addressed store object for a digest: the only location a
+/// manifest record may canonically point at.
+fn object_dir(paths: &ResolvedPaths, digest: &str) -> PathBuf {
+    let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
+    paths.state_dir.join("images").join("objects").join(hex)
+}
+
+/// A private staging directory for one import in flight.
+fn staging_dir(paths: &ResolvedPaths) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    paths
+        .state_dir
+        .join("images")
+        .join(format!("staging-{}-{nanos}", std::process::id()))
+}
+
+/// The bounded cross-process manifest lock: a create-exclusive lock file
+/// waited for with a deadline. Stale locks are never stolen — an
+/// administrator removes the file. The read-only resolve path takes no
+/// lock and creates no files.
+struct ManifestGuard(PathBuf);
+
+impl Drop for ManifestGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn lock_manifest(paths: &ResolvedPaths) -> Result<ManifestGuard, String> {
+    let path = paths.state_dir.join("images").join("manifest.lock");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(ManifestGuard(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "manifest lock {} is held by another process; if no image add is \
+                         running, remove the stale lock file",
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("cannot lock manifest {}: {e}", path.display())),
+        }
+    }
+}
+
+/// `vmicro image add` — publish a bundle into the content-addressed store
+/// under its canonical digest. The bytes are hashed while they are copied
+/// into a private staging directory, so the digest describes exactly the
+/// bytes that get published; the caller's path is never opened again after
+/// verification. A caller expectation that disagrees is a refuse, never an
+/// override.
+fn image_add(path: &std::path::Path, expected: Option<&str>, paths: &ResolvedPaths) -> u8 {
+    if !path.is_dir() {
+        eprintln!("image path {} is not a directory", path.display());
+        return 2;
+    }
+    for required in ["vmlinux", "rootfs.ext4"] {
+        if !path.join(required).is_file() {
+            eprintln!(
+                "image directory {} is missing required file: {required}",
+                path.display()
+            );
+            return 2;
+        }
+    }
+    let staging = staging_dir(paths);
+    if let Err(e) = std::fs::create_dir_all(&staging) {
+        eprintln!("cannot create staging dir {}: {e}", staging.display());
+        return 2;
+    }
+    let published = publish_bundle(path, expected, &staging, paths);
+    match published {
+        Ok(digest) => {
+            // One output for every success path — the digest.
+            println!("{digest}");
+            0
+        }
+        Err(message) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            eprintln!("{message}");
+            2
+        }
+    }
+}
+
+/// Hash + copy the bundle into `staging`, then publish the staging copy as
+/// the store object under the manifest lock and record it. Returns the
+/// digest. Every record written here points at the store object: relative
+/// or otherwise ad-hoc paths never become the canonical identity.
+fn publish_bundle(
+    source: &std::path::Path,
+    expected: Option<&str>,
+    staging: &std::path::Path,
+    paths: &ResolvedPaths,
+) -> Result<String, String> {
+    let digest = hash_bundle(source, Some(staging))?;
+    if let Some(expected) = expected.filter(|expected| *expected != digest) {
+        return Err(format!(
+            "digest mismatch for {}: expected {expected}, computed {digest}",
+            source.display()
+        ));
+    }
+    let object = object_dir(paths, &digest);
+    let _guard = lock_manifest(paths)?;
+    // Re-read under the lock: a concurrent add may have published anything.
+    let mut manifest = read_manifest(paths)?;
+    if object.is_dir() {
+        // A content-addressed path can still be corrupted after publication.
+        // Verify it before treating this import as a successful repeat.
+        match hash_bundle(&object, None) {
+            Ok(current) if current == digest => {}
+            Ok(current) => {
+                return Err(format!(
+                    "published object {} no longer holds its published bytes \
+                     (now {current}); re-import refused",
+                    object.display()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "published object {} no longer holds its published bytes \
+                     ({error}); re-import refused",
+                    object.display()
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(staging);
+    } else {
+        if let Some(parent) = object.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        std::fs::rename(staging, &object)
+            .map_err(|e| format!("cannot publish {}: {e}", object.display()))?;
+    }
+    if let Some(record) = manifest.images.iter_mut().find(|r| r.digest == digest) {
+        if record.path == object {
+            return Ok(digest); // idempotent re-add
+        }
+        // A legacy record points at an arbitrary user path: canonicalize it
+        // to the store object — the bytes are digest-identical by
+        // construction, so this replaces ambiguity, not content.
+        record.path = object.clone();
+        write_manifest(paths, &manifest)?;
+        return Ok(digest);
+    }
+    manifest.images.push(ImageRecord {
+        digest: digest.clone(),
+        path: object.clone(),
+        added_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    });
+    write_manifest(paths, &manifest)?;
+    Ok(digest)
+}
+
+/// `vmicro image resolve` — print the recorded store object for a digest
+/// after proving it still holds the published bytes. A legacy record
+/// (pointing at an arbitrary user path), a damaged object, or a missing
+/// file is a refusal, never a silently stale answer. Read-only: no locks,
+/// no copies, no files created.
+fn image_resolve(digest: &str, paths: &ResolvedPaths) -> u8 {
+    if !valid_digest(digest) {
+        eprintln!("image digest must use sha256:<64 hex>");
+        return 2;
+    }
+    let manifest = match read_manifest(paths) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let Some(record) = manifest.images.iter().find(|r| r.digest == digest) else {
+        eprintln!("no recorded image for {digest}");
+        return 1;
+    };
+    let object = object_dir(paths, digest);
+    if record.path != object {
+        eprintln!(
+            "recorded image for {digest} uses the legacy path {}; re-register it explicitly \
+             with `vmicro image add --path <bundle>`",
+            record.path.display()
+        );
+        return 1;
+    }
+    for required in ["vmlinux", "rootfs.ext4"] {
+        if !record.path.join(required).is_file() {
+            eprintln!(
+                "recorded image {} for {digest} is missing required file: {required}",
+                record.path.display()
+            );
+            return 1;
+        }
+    }
+    // Byte verification at use: re-hash the pinned object right now and
+    // compare it with the digest being resolved.
+    match hash_bundle(&object, None) {
+        Ok(current) if current == digest => {}
+        Ok(current) => {
+            eprintln!(
+                "recorded image {} for {digest} no longer holds its published bytes \
+                 (now {current}); refusing to resolve",
+                record.path.display()
+            );
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
+    println!("{}", record.path.display());
+    0
+}
+
+fn valid_digest(s: &str) -> bool {
+    let Some(hex) = s.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The read chunk size for image hashing and copying: peak memory is
+/// bounded by this buffer no matter how large the rootfs is.
+const IMAGE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// The canonical bundle digest (docs/contract.md): version-tagged,
+/// length-framed SHA-256 over `vmlinux` then `rootfs.ext4`, in that fixed
+/// order. Deterministic for the same bundle bytes. The bytes are streamed
+/// in bounded chunks; when `copy_to` is given, the same bytes are written
+/// there while they are hashed, so the published copy is exactly the
+/// hashed input. The declared length comes from the file metadata and is
+/// hashed ahead of the bytes; a stream that does not match the declared
+/// count (the file changed mid-read) aborts.
+fn hash_bundle(dir: &std::path::Path, copy_to: Option<&std::path::Path>) -> Result<String, String> {
+    let mut hash = Sha256State::new();
+    hash.update(b"vmicro-image-v1");
+    for name in ["vmlinux", "rootfs.ext4"] {
+        let source = dir.join(name);
+        let declared = std::fs::metadata(&source)
+            .map_err(|e| format!("cannot stat {}: {e}", source.display()))?
+            .len();
+        hash.update(&declared.to_le_bytes());
+        let mut input = std::fs::File::open(&source)
+            .map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+        let mut output = match copy_to {
+            Some(dest) => {
+                let target = dest.join(name);
+                Some(
+                    std::fs::File::create(&target)
+                        .map_err(|e| format!("cannot create {}: {e}", target.display()))?,
+                )
+            }
+            None => None,
+        };
+        let mut buffer = vec![0u8; IMAGE_CHUNK_BYTES];
+        let mut streamed = 0u64;
+        loop {
+            let read = input
+                .read(&mut buffer)
+                .map_err(|e| format!("cannot read {}: {e}", source.display()))?;
+            if read == 0 {
+                break;
+            }
+            hash.update(&buffer[..read]);
+            if let Some(output) = output.as_mut() {
+                output.write_all(&buffer[..read]).map_err(|e| {
+                    format!("cannot write the staged copy of {}: {e}", source.display())
+                })?;
+            }
+            streamed += read as u64;
+        }
+        if streamed != declared {
+            return Err(format!(
+                "{} changed while it was being read: declared {declared} bytes, read {streamed}",
+                source.display()
+            ));
+        }
+        if let Some(output) = output {
+            output.sync_all().map_err(|e| {
+                format!("cannot flush the staged copy of {}: {e}", source.display())
+            })?;
+        }
+    }
+    Ok(format!("sha256:{}", hash.finish_hex()))
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 struct SpawnInput {
+    #[serde(default = "default_spawn_intent")]
+    intent: String,
     name: String,
     image: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_digest: Option<String>,
     kernel: Option<PathBuf>,
     rootfs: Option<PathBuf>,
     initrd: Option<PathBuf>,
@@ -318,29 +1465,59 @@ struct SpawnInput {
     vsock_port_id: Option<u16>,
     #[serde(default)]
     owner_run_id: Option<String>,
+    /// The caller's generation binding for this spawn. Absent means the
+    /// runtime generates one; present-but-invalid refuses the spawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_id: Option<String>,
     #[serde(default)]
     forwards: Vec<ForwardSpec>,
 }
 
-#[derive(Debug, Serialize)]
-struct HelperSpawnSpec<'a> {
-    kernel: &'a std::path::Path,
-    initrd: &'a Option<PathBuf>,
-    rootfs: &'a std::path::Path,
-    cpu: u32,
-    memory_mb: u32,
-    name: &'a str,
-    overlay: &'a Option<PathBuf>,
-    vsock_socket: &'a str,
-    vsock_port_id: u16,
+fn default_spawn_intent() -> String {
+    "create".into()
 }
 
 fn resolve_spawn_spec(mut spec: SpawnInput) -> Result<(PathBuf, PathBuf, SpawnInput), String> {
     validate_name(&spec.name)?;
+    if !matches!(spec.intent.as_str(), "create" | "resume") {
+        return Err("intent must be create or resume".into());
+    }
+    if let Some(disk_id) = &spec.disk_id
+        && (disk_id.len() != 32
+            || !disk_id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    {
+        return Err("disk_id must be 32 lowercase hexadecimal characters".into());
+    }
+    if spec.intent == "resume" && spec.overlay.is_none() {
+        return Err("resume requires the previous disk".into());
+    }
     if let Some(owner) = &spec.owner_run_id {
         validate_name(owner).map_err(|_| "invalid owner_run_id".to_string())?;
     }
     validate_forwards(&spec.forwards)?;
+    if let Some(digest) = &spec.image_digest
+        && !valid_digest(digest)
+    {
+        return Err(
+            "invalid image_digest: expected sha256: followed by 64 lowercase hex characters".into(),
+        );
+    }
+    if let Some(generation) = &spec.generation
+        && !is_valid_generation(generation)
+    {
+        return Err("invalid generation: expected up to 64 hex digits".into());
+    }
+    if let Some(attempt) = &spec.attempt_id
+        && !is_valid_attempt_id(attempt)
+    {
+        return Err("invalid attempt_id: expected 32 hexadecimal characters".into());
+    }
     forwarded_cmdline(&spec.forwards)?;
     if spec.cpu == 0 {
         return Err("cpu must be positive".into());
@@ -366,12 +1543,50 @@ fn resolve_spawn_spec(mut spec: SpawnInput) -> Result<(PathBuf, PathBuf, SpawnIn
                     ));
                 }
             }
+            if let Some(expected) = &spec.image_digest {
+                let actual = hash_bundle(&image, None)?;
+                if &actual != expected {
+                    return Err("image bytes no longer match the pinned digest".into());
+                }
+            }
             (kernel, rootfs)
         }
-        (None, Some(kernel), Some(rootfs)) => (kernel, rootfs),
+        (None, Some(kernel), Some(rootfs)) => {
+            if spec.image_digest.is_some() {
+                return Err("digest pinning requires the image bundle form".into());
+            }
+            (kernel, rootfs)
+        }
         _ => return Err("specify image OR both kernel and rootfs".into()),
     };
     Ok((kernel, rootfs, spec))
+}
+
+/// Publish a pinned boot bundle from the exact bytes copied to the store.
+#[cfg(unix)]
+fn pin_spawn_bundle(
+    kernel: PathBuf,
+    rootfs: PathBuf,
+    spec: &SpawnInput,
+    paths: &ResolvedPaths,
+) -> Result<(PathBuf, PathBuf), String> {
+    let Some(digest) = spec.image_digest.as_deref() else {
+        return Ok((kernel, rootfs));
+    };
+    // resolve_spawn_spec has already validated the bundle form and
+    // consumes spec.image. The kernel path belongs to that bundle.
+    let source = kernel.parent().ok_or("pinned spawn requires a bundle")?;
+    if spec.initrd.is_some() {
+        return Err("pinned spawn cannot use an initrd outside the bundle digest".into());
+    }
+    let staging = staging_dir(paths);
+    std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
+    let published = publish_bundle(source, Some(digest), &staging, paths);
+    if published.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    let object = object_dir(paths, &published?);
+    Ok((object.join("vmlinux"), object.join("rootfs.ext4")))
 }
 
 fn validate_forwards(forwards: &[ForwardSpec]) -> Result<(), String> {
@@ -415,70 +1630,26 @@ fn forwarded_cmdline(forwards: &[ForwardSpec]) -> Result<String, String> {
     Ok(line)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn spawn(paths: &ResolvedPaths) -> u8 {
     #[cfg(target_os = "linux")]
     if std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some() {
         return spawn_firecracker(paths);
     }
-    if !cfg!(target_os = "macos") {
-        eprintln!("no platform runtime for this host yet");
-        return 2;
-    }
-    let mut input = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
-        eprintln!("spawn: stdin: {e}");
-        return 2;
-    }
-    let spec: SpawnInput = match serde_json::from_slice(&input) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("spawn: invalid spec: {e}");
-            return 2;
-        }
-    };
-    let (kernel, rootfs, spec) = match resolve_spawn_spec(spec) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("spawn: {e}");
-            return 2;
-        }
-    };
-    let helper_spec = HelperSpawnSpec {
-        kernel: &kernel,
-        initrd: &spec.initrd,
-        rootfs: &rootfs,
-        cpu: spec.cpu,
-        memory_mb: spec.memory_mb,
-        name: &spec.name,
-        overlay: &spec.overlay,
-        vsock_socket: &spec.vsock_socket,
-        vsock_port_id: spec.vsock_port_id.unwrap_or(1024),
-    };
-    let bytes = match serde_json::to_vec(&helper_spec) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("spawn: encode spec: {e}");
-            return 2;
-        }
-    };
-    let (helper, runtime_source) = match runtime_path(paths) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("spawn: {e}");
-            return 2;
-        }
-    };
-    append_log(
-        &paths.state_dir,
-        &format!(
-            "vmicro: runtime={} (source={runtime_source})",
-            helper.display()
-        ),
-    );
-    let error = exec_with_stdin(&helper, &bytes, &paths.state_dir);
-    eprintln!("spawn: failed to exec runtime: {error}");
+    let _ = paths;
+    eprintln!("no platform runtime for this host yet");
     2
+}
+
+/// Admit the provider's JSON before resolving image files or pinning a bundle.
+#[cfg(any(target_os = "linux", test))]
+fn decode_firecracker_spawn_spec(input: &[u8]) -> Result<SpawnInput, String> {
+    let spec: SpawnInput =
+        serde_json::from_slice(input).map_err(|error| format!("invalid spec: {error}"))?;
+    if !spec.forwards.is_empty() {
+        return Err("port forwards are not supported on the Firecracker provider".into());
+    }
+    Ok(spec)
 }
 
 #[cfg(target_os = "linux")]
@@ -488,10 +1659,10 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         eprintln!("spawn: stdin: {e}");
         return 2;
     }
-    let spec: SpawnInput = match serde_json::from_slice(&input) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("spawn: invalid spec: {e}");
+    let spec = match decode_firecracker_spawn_spec(&input) {
+        Ok(spec) => spec,
+        Err(error) => {
+            eprintln!("spawn: {error}");
             return 2;
         }
     };
@@ -499,6 +1670,30 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         Ok(v) => v,
         Err(e) => {
             eprintln!("spawn: {e}");
+            return 2;
+        }
+    };
+    if spec.intent == "resume"
+        && (spec.disk_id.is_none()
+            || !verify_resume_ownership(
+                &spec.name,
+                &OwnershipExpected {
+                    generation: spec.generation.as_deref(),
+                    attempt_id: None,
+                    owner_run_id: spec.owner_run_id.as_deref(),
+                    disk_id: spec.disk_id.as_deref(),
+                },
+                spec.attempt_id.as_deref(),
+                paths,
+            ))
+    {
+        eprintln!("spawn: resume ownership proof missing or mismatched");
+        return 2;
+    }
+    let (kernel, rootfs) = match pin_spawn_bundle(kernel, rootfs, &spec, paths) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            eprintln!("spawn: cannot pin boot bundle: {error}");
             return 2;
         }
     };
@@ -510,19 +1705,45 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         .map(PathBuf::from)
         .or_else(|| paths.config.fc_jailer.clone())
         .unwrap_or_else(|| "jailer".into());
+    let generation = match spawn_generation(spec.generation.as_deref()) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("spawn: {e}");
+            return 2;
+        }
+    };
+    let attempt_id = spec.attempt_id.clone().unwrap_or_else(|| {
+        format!(
+            "{:032x}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    });
+    let disk_id = spec.disk_id.clone().unwrap_or_else(|| attempt_id.clone());
+    let digest = spec.image_digest.clone().unwrap_or_else(|| {
+        hash_bundle(kernel.parent().unwrap_or(&kernel), None)
+            .unwrap_or_else(|_| "unverified-local-image".into())
+    });
     let result = firecracker::spawn(
         &firecracker::SpawnSpec {
             name: spec.name.clone(),
+            generation: generation.clone(),
             kernel: kernel.clone(),
             rootfs: rootfs.clone(),
             overlay: spec.overlay.clone(),
             cpu: spec.cpu,
             memory_mb: spec.memory_mb,
+            intent: spec.intent.clone(),
+            disk_id: disk_id.clone(),
+            digest,
+            attempt_id: attempt_id.clone(),
+            port: spec.vsock_port_id.unwrap_or(1024),
         },
         &paths.state_dir,
         &fc,
         &jailer,
-        &PathBuf::from("ip"),
         &PathBuf::from("mkfs.ext4"),
         paths.config.fc_uid.unwrap_or(1000),
         paths.config.fc_gid.unwrap_or(1000),
@@ -538,13 +1759,18 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
                 pid,
                 socket_path,
                 image: kernel.parent().unwrap_or(&kernel).display().to_string(),
-                created_unix: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                created_unix: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs(),
+                generation: Some(generation),
+                attempt_id: Some(attempt_id),
+                disk_id: Some(disk_id),
+                spawn_claim_id: None,
                 service_id: None,
                 hyperv_vmid: None,
                 owner_run_id: spec.owner_run_id.clone(),
+                proc_start: process_start_token(std::process::id()),
                 forwards: spec.forwards.clone(),
             };
             match serde_json::to_vec(&instance) {
@@ -583,6 +1809,18 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
         }
     };
     if let Err(e) = validate_name(&spec.name).and_then(|_| {
+        if let Some(attempt) = &spec.attempt_id { if !is_valid_attempt_id(attempt) { return Err("invalid attempt_id: expected 32 hexadecimal characters".into()); } }
+        if let Some(digest) = &spec.image_digest {
+            if !valid_digest(digest) {
+                return Err("invalid image_digest: expected sha256: followed by 64 lowercase hex characters".into());
+            }
+            return Err("digest pinning requires the image bundle form supported by this provider".into());
+        }
+        if let Some(generation) = &spec.generation
+            && !is_valid_generation(generation)
+        {
+            return Err("invalid generation: expected up to 64 hex digits".into());
+        }
         if spec.cpu == 0 {
             return Err("cpu must be positive".into());
         }
@@ -592,6 +1830,23 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
         Ok(())
     }) {
         eprintln!("spawn: {e}");
+        return 2;
+    }
+    if spec.intent == "resume"
+        && (spec.disk_id.is_none()
+            || !verify_resume_ownership(
+                &spec.name,
+                &OwnershipExpected {
+                    generation: spec.generation.as_deref(),
+                    attempt_id: None,
+                    owner_run_id: spec.owner_run_id.as_deref(),
+                    disk_id: spec.disk_id.as_deref(),
+                },
+                spec.attempt_id.as_deref(),
+                paths,
+            ))
+    {
+        eprintln!("spawn: resume ownership proof missing or mismatched");
         return 2;
     }
     let image = match (
@@ -636,18 +1891,30 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
         pid: std::process::id(),
         socket_path: hyperv::rpc_pipe(&spec.name),
         image: image.to_string_lossy().into_owned(),
-        created_unix: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        created_unix: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
+        generation: Some(match spawn_generation(spec.generation.as_deref()) {
+            Ok(generation) => generation,
+            Err(e) => {
+                eprintln!("spawn: {e}");
+                return 2;
+            }
+        }),
+        attempt_id: spec.attempt_id.clone(),
+        disk_id: spec.disk_id.clone(),
+        spawn_claim_id: None,
         service_id: Some(hyperv::format_guid(&hyperv::service_id(&spec.name))),
         hyperv_vmid: Some("00000000-0000-0000-0000-000000000000 (listener wildcard)".into()),
         owner_run_id: spec.owner_run_id.clone(),
+        proc_start: process_start_token(std::process::id()),
         forwards: spec.forwards.clone(),
     };
-    match serde_json::to_vec(&instance)
-        .and_then(|bytes| std::fs::write(dir.join("instance.json"), bytes).map_err(Into::into))
-    {
+    let write_result = serde_json::to_vec(&instance)
+        .map(|bytes| std::fs::write(dir.join("instance.json"), bytes))
+        .and_then(|io_result| io_result.map_err(serde_json::Error::io));
+    match write_result {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("spawn: write instance registry: {e}");
@@ -656,39 +1923,149 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
     }
 }
 
-#[cfg(unix)]
-fn exec_with_stdin(
-    helper: &std::path::Path,
-    bytes: &[u8],
-    state_dir: &std::path::Path,
-) -> std::io::Error {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
-        return std::io::Error::last_os_error();
+fn supports_delegated_spawn(paths: &ResolvedPaths) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok((helper, _)) = runtime_path(paths) else {
+            return false;
+        };
+        let Ok(result) = std::process::Command::new(helper)
+            .arg("capabilities")
+            .output()
+        else {
+            return false;
+        };
+        let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap_or_default();
+        result.status.success()
+            && payload
+                .get("schema_version")
+                .and_then(serde_json::Value::as_u64)
+                == Some(1)
+            && payload
+                .get("owner_generation")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
     }
-    let reader = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-    let writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
-    let child = unsafe { libc::fork() };
-    if child == -1 {
-        return std::io::Error::last_os_error();
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some()
     }
-    if child == 0 {
-        drop(reader);
-        let mut writer = writer;
-        let _ = writer.write_all(bytes);
-        unsafe { libc::_exit(0) }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = paths;
+        false
     }
-    drop(writer);
-    let stdin_fd = reader.as_raw_fd();
-    if unsafe { libc::dup2(stdin_fd, libc::STDIN_FILENO) } == -1 {
-        return std::io::Error::last_os_error();
+}
+
+fn helper_capability_fields(payload: &serde_json::Value) -> serde_json::Value {
+    let handshake_ok = payload
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        == Some(1)
+        && payload
+            .get("owner_generation")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    let advertised =
+        |name| handshake_ok && payload.get(name).and_then(serde_json::Value::as_bool) == Some(true);
+    serde_json::json!({
+        "process_identity": advertised("process_identity"),
+        "disk_id": advertised("disk_id"),
+        "intent": advertised("intent")
+    })
+}
+
+/// Probe the configured platform helper once for its v1 ownership handshake
+/// and forward only positively advertised helper capabilities. Failure,
+/// malformed JSON, and legacy helper output all fail closed to false fields.
+fn probe_helper_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
+    use std::process::Stdio;
+    let unavailable = || {
+        serde_json::json!({
+            "process_identity": false, "disk_id": false, "intent": false
+        })
+    };
+    let Ok((helper, _)) = runtime_path(paths) else {
+        return unavailable();
+    };
+    let Ok(mut child) = std::process::Command::new(helper)
+        .arg("capabilities")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return unavailable();
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let Ok(output) = child.wait_with_output() else {
+                    return unavailable();
+                };
+                let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                else {
+                    return unavailable();
+                };
+                return helper_capability_fields(&payload);
+            }
+            Ok(Some(_)) => return unavailable(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return unavailable();
+            }
+        }
     }
-    std::mem::forget(reader);
-    let mut command = std::process::Command::new(helper);
-    command.arg("spawn");
-    command.env("VMICRO_STATE_DIR", state_dir);
-    command.exec()
+}
+
+#[cfg(target_os = "macos")]
+fn supports_project_flush(paths: &ResolvedPaths) -> bool {
+    use std::process::Stdio;
+    let Ok((helper, _)) = runtime_path(paths) else {
+        return false;
+    };
+    let Ok(mut child) = std::process::Command::new(helper)
+        .arg("capabilities")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                let Ok(output) = child.wait_with_output() else {
+                    return false;
+                };
+                let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                else {
+                    return false;
+                };
+                return payload["schema_version"].as_u64() == Some(1)
+                    && payload["owner_generation"].as_bool() == Some(true);
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                return false;
+            }
+        }
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn supports_project_flush(_paths: &ResolvedPaths) -> bool {
+    false
 }
 
 fn runtime_path(paths: &ResolvedPaths) -> Result<(PathBuf, &'static str), String> {
@@ -722,6 +2099,12 @@ fn is_executable(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
+#[cfg(not(unix))]
+fn is_executable(path: &std::path::Path) -> bool {
+    // Executability is a unix permission facet; on this host a regular
+    // file is the whole check.
+    path.is_file()
+}
 #[cfg(target_os = "linux")]
 fn transfer_client(
     name: &str,
@@ -746,13 +2129,16 @@ fn transfer_client(
     let dialer = UnixSocketDialer::new(instance.socket_path).map_err(|e| e.to_string())?;
     Ok(SerialRpcClient::new(dialer))
 }
+/// The guest client for non-Linux hosts: the platform transport decides —
+/// unix socket on macOS, the Hyper-V named pipe on windows (review §6).
+/// Linux keeps its Firecracker-aware client above.
 #[cfg(not(target_os = "linux"))]
 fn transfer_client(
     name: &str,
     paths: &ResolvedPaths,
-) -> Result<SerialRpcClient<UnixSocketDialer>, String> {
+) -> Result<SerialRpcClient<DialerKind>, String> {
     let (_, instance) = read_instance(name, paths)?;
-    let dialer = UnixSocketDialer::new(instance.socket_path).map_err(|e| e.to_string())?;
+    let dialer = DialerKind::for_path(&instance.socket_path)?;
     Ok(SerialRpcClient::new(dialer))
 }
 
@@ -833,56 +2219,7 @@ fn copy(name: &str, src: &std::path::Path, dst: &std::path::Path, paths: &Resolv
         }
     }
 }
-#[cfg(target_os = "linux")]
-fn write_export_tar(
-    out: &std::path::Path,
-    entries: &[micro_rpc::TransferEntry],
-) -> Result<(), String> {
-    use std::io::Write;
-    let mut f = std::fs::File::create(out).map_err(|e| e.to_string())?;
-    for e in entries {
-        transfer::validate_path(std::path::Path::new(
-            std::str::from_utf8(&e.path).map_err(|x| x.to_string())?,
-        ))?;
-        let name = std::str::from_utf8(&e.path).map_err(|x| x.to_string())?;
-        if name.len() > 100 {
-            return Err(format!("ustar path too long: {name}"));
-        }
-        let mut h = [0u8; 512];
-        h[..name.len()].copy_from_slice(name.as_bytes());
-        tar_octal(&mut h[100..108], e.mode as u64);
-        tar_octal(&mut h[108..116], 0);
-        tar_octal(&mut h[116..124], 0);
-        tar_octal(&mut h[124..136], e.data.len() as u64);
-        tar_octal(&mut h[136..148], 0);
-        h[148..156].fill(b' ');
-        h[156] = b'0';
-        h[257..263].copy_from_slice(b"ustar\0");
-        h[263..265].copy_from_slice(b"00");
-        let sum: u64 = h.iter().map(|b| *b as u64).sum();
-        tar_octal(&mut h[148..156], sum);
-        f.write_all(&h)
-            .and_then(|_| f.write_all(&e.data))
-            .map_err(|e| e.to_string())?;
-        let pad = (512 - e.data.len() % 512) % 512;
-        f.write_all(&vec![0; pad]).map_err(|e| e.to_string())?;
-    }
-    f.write_all(&[0; 1024]).map_err(|e| e.to_string())
-}
-#[cfg(target_os = "linux")]
-fn tar_octal(field: &mut [u8], value: u64) {
-    let s = format!("{:0width$o}\0", value, width = field.len() - 1);
-    field.copy_from_slice(&s.as_bytes()[s.len() - field.len()..]);
-}
 fn export(name: &str, out: &std::path::Path, paths: &ResolvedPaths) -> u8 {
-    #[cfg(target_os = "linux")]
-    let result = transfer_client(name, paths).and_then(|client| {
-        let entries = client
-            .export_diff(Duration::from_secs(300))
-            .map_err(|e| e.to_string())?;
-        write_export_tar(out, &entries)
-    });
-    #[cfg(not(target_os = "linux"))]
     let result = transfer_client(name, paths).and_then(|client| transfer::export(&client, out));
     match result {
         Ok(()) => 0,
@@ -892,41 +2229,326 @@ fn export(name: &str, out: &std::path::Path, paths: &ResolvedPaths) -> u8 {
         }
     }
 }
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingSpawnReservation {
+    schema: u8,
+    claim_id: String,
+    binding: PendingSpawnBinding,
+    created_unix: u64,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingSpawnBinding {
+    name: String,
+    owner_run_id: String,
+    generation: String,
+    attempt_id: String,
+    disk_id: Option<String>,
+}
+
+/// A pending claim describes only an admitted start that has not handed off
+/// its name yet. It is not evidence of a running or absent instance.
+#[cfg(unix)]
+fn observe_pending_spawn(
+    name: &str,
+    paths: &ResolvedPaths,
+    marker: Option<&Instance>,
+) -> Option<PendingSpawnBinding> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX_RESERVATION_BYTES: usize = 4096;
+    let path = reservation_path(name, paths);
+    if !std::fs::symlink_metadata(path.parent()?).ok()?.is_dir() {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_RESERVATION_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_RESERVATION_BYTES {
+        return None;
+    }
+    let claim: PendingSpawnReservation = serde_json::from_slice(&bytes).ok()?;
+    let binding = &claim.binding;
+    if claim.schema != 2
+        || claim.created_unix == 0
+        || !is_valid_attempt_id(&claim.claim_id)
+        || binding.name != name
+        || validate_name(&binding.owner_run_id).is_err()
+        || !is_valid_generation(&binding.generation)
+        || !is_valid_attempt_id(&binding.attempt_id)
+        || binding
+            .disk_id
+            .as_deref()
+            .is_some_and(|disk| !is_valid_attempt_id(disk))
+    {
+        return None;
+    }
+    // ENOENT or an exact regular marker are the only supported handoff
+    // observations. A read failure or a non-regular marker is not one.
+    let marker_metadata =
+        std::fs::symlink_metadata(paths.state_dir.join(name).join("instance.json"));
+    match (marker, marker_metadata) {
+        (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+        (Some(marker), Ok(metadata))
+            if metadata.is_file()
+                && marker.spawn_claim_id.as_deref() == Some(claim.claim_id.as_str())
+                && marker.owner_run_id.as_deref() == Some(binding.owner_run_id.as_str())
+                && marker.generation.as_deref() == Some(binding.generation.as_str())
+                && marker.attempt_id.as_deref() == Some(binding.attempt_id.as_str())
+                && marker.disk_id == binding.disk_id => {}
+        _ => return None,
+    }
+    Some(claim.binding)
+}
+
 fn status(name: &str, paths: &ResolvedPaths) -> u8 {
-    let (pid, image, state) = match read_instance(name, paths) {
+    if let Err(error) = validate_name(name) {
+        eprintln!("{error}");
+        return 2;
+    }
+    let mut agent = serde_json::json!({"peer":"unknown","exec2":false,"flush":false});
+    let record = read_instance(name, paths);
+    #[cfg(unix)]
+    {
+        let pending = match &record {
+            Ok((_, marker)) => observe_pending_spawn(name, paths, Some(marker)),
+            Err(error) if error.starts_with("unknown instance:") => {
+                observe_pending_spawn(name, paths, None)
+            }
+            Err(_) => None,
+        };
+        if let Some(binding) = pending {
+            // Keep the top-level runtime identity unasserted so v2 clients
+            // that do not know this additive field still see Unknown.
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema_version": 2, "name": name, "state": "process_unknown",
+                    "pid": null, "image": null, "agent": agent,
+                    "pending_spawn": {
+                        "schema_version": 1,
+                        "name": binding.name,
+                        "owner_run_id": binding.owner_run_id,
+                        "generation": binding.generation,
+                        "attempt_id": binding.attempt_id,
+                        "disk_id": binding.disk_id,
+                    }
+                })
+            );
+            return 0;
+        }
+    }
+    let (pid, image, state, generation, owner, attempt, disk) = match record {
         Ok((_, i)) => {
-            let state = if !process_alive(i.pid) {
-                "stopped"
+            let mut state = if let Err(error) = validate_committed_vz_record(name, &i, paths) {
+                eprintln!("{error}");
+                "record_error"
+            } else if let Some(state) = non_running_process_state(i.pid) {
+                state
+            } else if i.proc_start.is_some() && process_start_token(i.pid) != i.proc_start {
+                "process_unknown"
             } else {
                 #[cfg(target_os = "linux")]
-                let rpc = client_for_instance(name, &i)
-                    .is_some_and(|client| client.probe(Duration::from_secs(1)).is_ok());
-                #[cfg(not(target_os = "linux"))]
-                let rpc = UnixSocketDialer::new(i.socket_path)
+                let negotiation = client_for_instance(name, &i)
+                    .map(|client| client.negotiate(Duration::from_secs(1)));
+                #[cfg(all(unix, not(target_os = "linux")))]
+                let negotiation = UnixSocketDialer::new(i.socket_path.clone())
                     .ok()
                     .map(SerialRpcClient::new)
-                    .is_some_and(|client| client.probe(Duration::from_secs(1)).is_ok());
-                if rpc { "running" } else { "unknown" }
+                    .map(|client| client.negotiate(Duration::from_secs(1)));
+                #[cfg(windows)]
+                let negotiation = DialerKind::named_pipe(i.socket_path.clone())
+                    .ok()
+                    .map(SerialRpcClient::new)
+                    .map(|client| client.negotiate(Duration::from_secs(1)));
+                match negotiation {
+                    Some(Ok(outcome)) => {
+                        let readiness = micro_rpc::GuestReadiness::from_negotiation(&outcome);
+                        agent = match outcome {
+                            micro_rpc::NegotiationOutcome::V1Peer => {
+                                serde_json::json!({"peer":"v1","exec2":false,"flush":false})
+                            }
+                            micro_rpc::NegotiationOutcome::V2 { features } => {
+                                serde_json::json!({"peer":"v2","features":format!("0x{features:02x}"),"exec2":readiness.exec2_ready,"flush":readiness.flush_ready})
+                            }
+                        };
+                        "running"
+                    }
+                    Some(Err(micro_rpc::NegotiationError::MalformedReply(_))) => {
+                        agent = serde_json::json!({"peer":"malformed","exec2":false,"flush":false});
+                        "running"
+                    }
+                    _ => "agent_unreachable",
+                }
             };
-            (Some(i.pid), Some(i.image), state)
+            // A provider observation never promotes an expected attempt from
+            // caller arguments or a different file. Check the same marker and
+            // process again after negotiation, without taking a write lock.
+            let binding_observed = matches!(state, "running" | "agent_unreachable")
+                && i.proc_start.is_some()
+                && i.proc_start == process_start_token(i.pid)
+                && read_instance(name, paths).is_ok_and(|(_, current)| current == i)
+                && validate_committed_vz_record(name, &i, paths).is_ok();
+            if matches!(state, "running" | "agent_unreachable")
+                && i.spawn_claim_id.is_some()
+                && !binding_observed
+            {
+                state = "process_unknown";
+                agent = serde_json::json!({"peer":"unknown","exec2":false,"flush":false});
+            }
+            (
+                Some(i.pid),
+                Some(i.image),
+                state,
+                i.generation,
+                i.owner_run_id,
+                i.attempt_id
+                    .filter(|attempt| binding_observed && is_valid_attempt_id(attempt)),
+                i.disk_id
+                    .filter(|_| binding_observed && i.spawn_claim_id.is_some()),
+            )
         }
         Err(e) if e.starts_with("invalid instance name") => {
             eprintln!("{e}");
             return 129;
         }
-        Err(_) => (None, None, "unknown"),
+        Err(e) if e.starts_with("unknown instance:") => {
+            let state = if reservation_provably_absent(name, paths)
+                && matches!(read_instance(name, paths), Err(error) if error.starts_with("unknown instance:"))
+            {
+                "absent"
+            } else {
+                "process_unknown"
+            };
+            (None, None, state, None, None, None, None)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            (None, None, "record_error", None, None, None, None)
+        }
+    };
+    let mut payload =
+        serde_json::json!({"schema_version":2,"name":name,"state":state,"pid":pid,"image":image});
+    payload["agent"] = agent;
+    if let Some(generation) = generation {
+        payload["generation"] = serde_json::Value::String(generation);
+    }
+    if let Some(owner) = owner {
+        payload["owner_run_id"] = serde_json::Value::String(owner);
+    }
+    if let Some(attempt) = attempt {
+        payload["attempt_id"] = serde_json::Value::String(attempt);
+    }
+    if let Some(disk) = disk {
+        payload["disk_id"] = serde_json::Value::String(disk);
+    }
+    #[cfg(target_os = "macos")]
+    if state == "absent"
+        && matches!(receipt_scope(name, paths), Ok(Some(_)))
+        && let Ok(binding) = purge_journal::recreation_evidence(&paths.state_dir, name, None)
+    {
+        payload["retired"] = serde_json::json!({"schema_version":1,"name":binding.name,"owner_run_id":binding.owner_run_id,
+            "generation":binding.generation,"attempt_id":binding.attempt_id,"disk_id":binding.disk_id});
+    }
+    println!("{payload}");
+    match state {
+        "absent" => 129,
+        "record_error" => 2,
+        _ => 0,
+    }
+}
+
+fn stats(name: &str, owner: Option<&str>, attempt: Option<&str>, paths: &ResolvedPaths) -> u8 {
+    if let Err(error) = validate_name(name) {
+        eprintln!("{error}");
+        return 2;
+    }
+    let (status, sample) = match read_instance(name, paths) {
+        Ok((_, instance)) => guest_stats_for_instance(name, &instance, owner, attempt, paths),
+        Err(error) if error.starts_with("unknown instance:") => ("absent", serde_json::Value::Null),
+        Err(_) => ("record_error", serde_json::Value::Null),
     };
     println!(
         "{}",
-        serde_json::json!({"name":name,"state":state,"pid":pid,"image":image})
+        serde_json::json!({"schema_version":1,"name":name,"source":"guest","status":status,"sample":sample})
     );
-    if state == "unknown" { 129 } else { 0 }
+    0
 }
-fn process_alive(pid: u32) -> bool {
-    unsafe {
-        libc::kill(pid as i32, 0) == 0
-            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+
+fn guest_stats_for_instance(
+    name: &str,
+    instance: &Instance,
+    owner: Option<&str>,
+    attempt: Option<&str>,
+    paths: &ResolvedPaths,
+) -> (&'static str, serde_json::Value) {
+    let Ok(_guard) = begin_bound_guest_operation(name, instance, owner, attempt, paths) else {
+        return ("record_error", serde_json::Value::Null);
+    };
+    if non_running_process_state(instance.pid).is_some() {
+        return ("unreachable", serde_json::Value::Null);
     }
+    #[cfg(target_os = "linux")]
+    let client = client_for_instance(name, instance);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let client = UnixSocketDialer::new(instance.socket_path.clone())
+        .ok()
+        .map(SerialRpcClient::new);
+    #[cfg(windows)]
+    let client = DialerKind::named_pipe(instance.socket_path.clone())
+        .ok()
+        .map(SerialRpcClient::new);
+    let result = client.map(|rpc| rpc.guest_stats(Duration::from_secs(1)));
+    if owner.is_some() && validate_bound_guest(name, instance, owner, attempt, paths).is_err() {
+        ("record_error", serde_json::Value::Null)
+    } else {
+        match result {
+            Some(Ok(Some(sample))) => (
+                "ok",
+                serde_json::json!({
+                    "cpu_total_ticks": sample.cpu_ticks.map(|ticks| ticks.0),
+                    "cpu_busy_ticks": sample.cpu_ticks.map(|ticks| ticks.1),
+                    "uptime_ms": sample.uptime_ms,
+                    "mem_total_bytes": sample.mem_total_bytes,
+                    "mem_available_bytes": sample.mem_available_bytes,
+                }),
+            ),
+            Some(Ok(None)) => ("unsupported", serde_json::Value::Null),
+            _ => ("unreachable", serde_json::Value::Null),
+        }
+    }
+}
+
+/// Return None only for a PID that exists (including a permission denial).
+#[cfg(unix)]
+fn non_running_process_state(pid: u32) -> Option<&'static str> {
+    if unsafe { libc::kill(pid as i32, 0) } == 0 {
+        return None;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EPERM) => None,
+        Some(libc::ESRCH) => Some("stopped"),
+        _ => Some("process_unknown"),
+    }
+}
+
+#[cfg(not(unix))]
+fn non_running_process_state(_pid: u32) -> Option<&'static str> {
+    // No process liveness probe on this host yet: the state stays honest
+    // instead of guessing "stopped" from an unreadable signal.
+    Some("process_unknown")
 }
 #[cfg(target_os = "linux")]
 fn client_for_instance(name: &str, i: &Instance) -> Option<SerialRpcClient<HostDialer>> {
@@ -945,50 +2567,1111 @@ fn client_for_instance(name: &str, i: &Instance) -> Option<SerialRpcClient<HostD
     };
     Some(SerialRpcClient::new(d))
 }
+fn flush_bound_guest(
+    name: &str,
+    generation: Option<&str>,
+    attempt: Option<&str>,
+    owner: Option<&str>,
+    paths: &ResolvedPaths,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _lifecycle = lock_instance_lifecycle(&paths.state_dir, name)
+            .map_err(|error| format!("cannot lock the instance for flush: {error}"))?;
+        let (_, record) = read_instance(name, paths)?;
+        validate_committed_vz_record(name, &record, paths)?;
+        if !verify_process_identity(name, record.pid as i32, &record)? {
+            return Err("guest process is no longer running".into());
+        }
+        if generation.is_some_and(|g| record.generation.as_deref() != Some(g))
+            || attempt.is_some_and(|a| record.attempt_id.as_deref() != Some(a))
+            || owner.is_some_and(|o| record.owner_run_id.as_deref() != Some(o))
+            || generation.is_none() && attempt.is_none()
+            || record.spawn_claim_id.is_some()
+                && record.owner_run_id.is_some()
+                && (generation.is_none() || attempt.is_none() || owner.is_none())
+        {
+            return Err("runtime ownership does not match".into());
+        }
+        let client = SerialRpcClient::new(
+            UnixSocketDialer::new(record.socket_path).map_err(|error| error.to_string())?,
+        );
+        client
+            .flush_root(Duration::from_secs(4))
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (name, generation, attempt, owner, paths);
+        Err("guest flush is only supported on the macOS VZ path".into())
+    }
+}
+
 /// Stop an instance, treating successful SIGKILL delivery as termination.
 /// A process owned by an external parent may remain as a zombie until that
 /// parent reaps it; vmicro cannot observe or act on that residual state.
-fn stop(name: &str, paths: &ResolvedPaths) -> u8 {
+fn stop(
+    name: &str,
+    generation: Option<&str>,
+    attempt_id: Option<&str>,
+    owner_run_id: Option<&str>,
+    flush: bool,
+    retain_reservation: bool,
+    paths: &ResolvedPaths,
+) -> u8 {
     let (dir, instance) = match read_instance(name, paths) {
         Ok(v) => v,
-        Err(e) if e.starts_with("unknown instance") => return 0,
+        Err(e) if e.starts_with("unknown instance") => {
+            if let Some(attempt) = attempt_id {
+                return stop_absent_attempt(
+                    name,
+                    attempt,
+                    generation,
+                    owner_run_id,
+                    flush,
+                    !retain_reservation,
+                    paths,
+                );
+            }
+            if let Some(generation) = generation {
+                return stop_absent_reservation(name, generation, !retain_reservation, paths);
+            }
+            if !reservation_provably_absent(name, paths) {
+                eprintln!(
+                    "instance {name}: pending or unknown spawn reservation; no stop confirmed"
+                );
+                return 1;
+            }
+            return 0;
+        }
         Err(e) => {
             eprintln!("{e}");
             return 2;
         }
     };
-    let pid = instance.pid as i32;
-    let signal = |target, sig| unsafe { libc::kill(target, sig) };
-    // Group signalling covers helpers, while direct signalling handles relays
-    // that deliberately run in their own session (and group-kill EPERM).
-    let _ = signal(-pid, libc::SIGTERM);
-    let _ = signal(pid, libc::SIGTERM);
-    let alive = || unsafe {
-        if libc::kill(pid, 0) == 0 {
-            Ok(true)
-        } else {
-            match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::ESRCH) => Ok(false),
-                Some(libc::EPERM) => Err(()),
-                _ => Err(()),
-            }
+    // A stop bound to a generation is only allowed to tear down exactly
+    // that generation: a stale or foreign binding refuses before any
+    // signal or cleanup, and the record stays for reconciliation.
+    if let Some(expected) = generation
+        && instance.generation.as_deref() != Some(expected)
+    {
+        eprintln!("generation mismatch for instance {name}; stop refused");
+        return 1;
+    }
+    if attempt_id.is_some_and(|v| instance.attempt_id.as_deref() != Some(v)) {
+        eprintln!("attempt mismatch for instance {name}; stop refused");
+        return 1;
+    }
+    if owner_run_id.is_some_and(|v| instance.owner_run_id.as_deref() != Some(v)) {
+        eprintln!("owner mismatch for instance {name}; stop refused");
+        return 1;
+    }
+    if instance.spawn_claim_id.is_some()
+        && instance.owner_run_id.is_some()
+        && (generation.is_none() || attempt_id.is_none() || owner_run_id.is_none())
+    {
+        eprintln!("owned VZ stop requires generation, attempt and owner");
+        return 1;
+    }
+    #[cfg(unix)]
+    {
+        stop_unix(
+            name,
+            &dir,
+            &instance,
+            generation,
+            flush,
+            retain_reservation,
+            paths,
+        )
+    }
+    #[cfg(windows)]
+    {
+        stop_windows(name, &dir, &instance, flush, retain_reservation, paths)
+    }
+}
+
+fn reservation_path(name: &str, paths: &ResolvedPaths) -> PathBuf {
+    paths
+        .state_dir
+        .join("reservations")
+        .join(format!("{name}.json"))
+}
+fn reservation_provably_absent(name: &str, paths: &ResolvedPaths) -> bool {
+    matches!(
+        std::fs::symlink_metadata(reservation_path(name, paths)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn stop_absent_reservation(
+    name: &str,
+    generation: &str,
+    release: bool,
+    paths: &ResolvedPaths,
+) -> u8 {
+    #[cfg(unix)]
+    let _lock = match lock_instance_lifecycle(&paths.state_dir, name) {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("cannot lock {name} for stop acknowledgement: {error}");
+            return 1;
         }
     };
-    let mut dead = false;
-    for _ in 0..20 {
-        match alive() {
-            Ok(false) => {
-                dead = true;
-                break;
-            }
-            Err(()) => break,
-            Ok(true) => std::thread::sleep(Duration::from_millis(100)),
+    if !matches!(read_instance(name, paths), Err(error) if error.starts_with("unknown instance:")) {
+        eprintln!("instance {name}: runtime changed before stop acknowledgement");
+        return 1;
+    }
+    if !matches!(receipt_scope(name, paths), Ok(None)) {
+        eprintln!("attempt-bound stop evidence requires --attempt; preserving reservation");
+        return 1;
+    }
+    let Ok(receipt) = evidence_path(&paths.state_dir, "receipts", name, None) else {
+        return 1;
+    };
+    let Ok(Some(bytes)) = evidence_bytes(&receipt) else {
+        eprintln!("no matching stop receipt for absent instance {name}; preserving reservation");
+        return 1;
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("stop receipt unreadable; preserving reservation");
+            return 1;
+        }
+    };
+    if value["name"].as_str() != Some(name)
+        || value["generation"].as_str() != Some(generation)
+        || value["attempt_id"]
+            .as_str()
+            .is_some_and(|attempt| !attempt.is_empty())
+    {
+        eprintln!("stop receipt generation mismatch; preserving reservation");
+        return 1;
+    }
+    if value.get("schema").is_none() {
+        eprintln!("legacy stop receipt acknowledged by generation only for {name}");
+    }
+    let path = reservation_path(name, paths);
+    let bytes = match evidence_bytes(&path) {
+        Ok(None) => return 0,
+        Ok(Some(bytes)) => bytes,
+        Err(error) => {
+            eprintln!("reservation for {name} is unknown; refusing to stop: {error}");
+            return 1;
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("reservation for {name} is unreadable; refusing to stop");
+            return 1;
+        }
+    };
+    if value.get("schema").is_some() || value["generation"].as_str() != Some(generation) {
+        eprintln!("reservation generation mismatch for {name}; preserving reservation");
+        return 1;
+    }
+    if !release {
+        return 0;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            eprintln!("cannot release reservation for {name}: {e}");
+            1
         }
     }
-    if !dead {
-        if signal(pid, libc::SIGKILL) == 0 {
-            dead = true;
+}
+
+fn stop_absent_attempt(
+    name: &str,
+    attempt: &str,
+    generation: Option<&str>,
+    owner: Option<&str>,
+    flush: bool,
+    release: bool,
+    paths: &ResolvedPaths,
+) -> u8 {
+    // Decode the observed receipt without borrowing identifiers from it to
+    // construct the caller's expected binding.
+    let receipt = read_exact_receipt(name, attempt, paths);
+    let observed = match &receipt {
+        Err(_) => ReceiptState::Invalid,
+        Ok(None) => ReceiptState::Missing,
+        Ok(Some(receipt)) if !matches!(receipt.flush.as_str(), "confirmed" | "skipped") => {
+            ReceiptState::Invalid
+        }
+        Ok(Some(receipt)) => ReceiptState::Present(StopReceiptProof {
+            binding: StopBinding {
+                owner: receipt.owner_run_id.as_deref(),
+                generation: receipt.generation.as_deref(),
+                disk_id: receipt.disk_id.as_deref(),
+                attempt_id: receipt.attempt_id.as_deref().unwrap_or_default(),
+            },
+            provider_confirmed_stop: true,
+            flush: if receipt.flush == "confirmed" {
+                StopFlush::Confirmed
+            } else {
+                StopFlush::Skipped
+            },
+        }),
+    };
+    let expected = StopBinding {
+        owner,
+        generation,
+        disk_id: None,
+        attempt_id: attempt,
+    };
+    match acknowledge_absent_stop(expected, observed, flush) {
+        StopAction::AlreadyStopped => {
+            if release && !matches!(evidence_bytes(&reservation_path(name, paths)), Ok(None)) {
+                eprintln!(
+                    "stop receipt acknowledged for {name}; reservation retained for reconciliation"
+                );
+                return 1;
+            }
+            0
+        }
+        StopAction::Refuse(reason) => {
+            eprintln!("bound stop refused ({reason}); preserving reservation");
+            1
+        }
+        _ => unreachable!("historical acknowledgement never authorizes cleanup"),
+    }
+}
+
+fn evidence_path(
+    root: &std::path::Path,
+    namespace: &str,
+    name: &str,
+    attempt: Option<&str>,
+) -> Result<PathBuf, String> {
+    validate_name(name)?;
+    let base = root.join(namespace);
+    if let Some(attempt) = attempt {
+        if !is_valid_attempt_id(attempt) {
+            return Err("invalid attempt_id in lifecycle evidence".into());
+        }
+        Ok(base.join(name).join(format!("{attempt}.json")))
+    } else {
+        Ok(base.join(format!("{name}.json")))
+    }
+}
+
+/// Missing is distinct from an unreadable/non-regular evidence file.
+fn evidence_bytes(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
+    use std::io::ErrorKind::NotFound;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => std::fs::read(path)
+            .map(Some)
+            .map_err(|error| format!("cannot read lifecycle evidence: {error}")),
+        Ok(_) => Err("lifecycle evidence is not a regular file".into()),
+        Err(error) if error.kind() == NotFound => Ok(None),
+        Err(error) => Err(format!("cannot inspect lifecycle evidence: {error}")),
+    }
+}
+
+fn receipt_scope(name: &str, paths: &ResolvedPaths) -> Result<Option<PathBuf>, String> {
+    validate_name(name)?;
+    let dir = paths.state_dir.join("receipts").join(name);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(Some(dir)),
+        Ok(_) => Err("stop receipt scope is not a directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot inspect stop receipt scope: {error}")),
+    }
+}
+
+fn decode_receipt(bytes: &[u8]) -> Result<StopReceipt, String> {
+    let receipt: StopReceipt =
+        serde_json::from_slice(bytes).map_err(|_| "stop receipt unreadable".to_owned())?;
+    if receipt.schema != 1
+        || receipt.stopped_unix == 0
+        || !matches!(
+            receipt.flush.as_str(),
+            "confirmed" | "skipped" | "failed" | "none"
+        )
+    {
+        return Err("stop receipt metadata is invalid".into());
+    }
+    Ok(receipt)
+}
+
+fn read_exact_receipt(
+    name: &str,
+    attempt: &str,
+    paths: &ResolvedPaths,
+) -> Result<Option<StopReceipt>, String> {
+    let exact = evidence_path(&paths.state_dir, "receipts", name, Some(attempt))?;
+    if receipt_scope(name, paths)?.is_some()
+        && let Some(bytes) = evidence_bytes(&exact)?
+    {
+        let receipt = decode_receipt(&bytes)?;
+        if receipt.name != name || receipt.attempt_id.as_deref() != Some(attempt) {
+            return Err("stop receipt attempt identity mismatch".into());
+        }
+        return Ok(Some(receipt));
+    }
+    // Read old flat receipts only as evidence of the exact ID they recorded.
+    // They are never moved, overwritten, or used to fill in a missing attempt.
+    let legacy = evidence_path(&paths.state_dir, "receipts", name, None)?;
+    let Some(bytes) = evidence_bytes(&legacy)? else {
+        return Ok(None);
+    };
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "legacy stop receipt unreadable".to_owned())?;
+    if value["name"].as_str() != Some(name) || value["attempt_id"].as_str() != Some(attempt) {
+        return Ok(None);
+    }
+    decode_receipt(&bytes).map(Some)
+}
+
+/// The completed attempt pointer is historical evidence for disk resume only.
+/// Exact stop/purge readers never consult it. No date-based guessing or scan.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ResumeReceiptRef {
+    attempt_id: String,
+}
+
+fn read_resume_receipt_ref(
+    name: &str,
+    dir: &std::path::Path,
+    paths: &ResolvedPaths,
+) -> Result<Option<StopReceipt>, String> {
+    let Some(bytes) = evidence_bytes(&dir.join("resume.json"))? else {
+        return Ok(None);
+    };
+    let index: ResumeReceiptRef = serde_json::from_slice(&bytes)
+        .map_err(|_| "resume receipt reference unreadable".to_owned())?;
+    let path = evidence_path(&paths.state_dir, "receipts", name, Some(&index.attempt_id))?;
+    let bytes = evidence_bytes(&path)?.ok_or("resume receipt reference is dangling")?;
+    let receipt = decode_receipt(&bytes)?;
+    if receipt.name != name || receipt.attempt_id.as_deref() != Some(&index.attempt_id) {
+        return Err("resume receipt reference identity mismatch".into());
+    }
+    Ok(Some(receipt))
+}
+
+fn read_resume_receipt(name: &str, paths: &ResolvedPaths) -> Result<Option<StopReceipt>, String> {
+    if let Some(dir) = receipt_scope(name, paths)? {
+        // A partial modern publication must not silently fall back to history.
+        return read_resume_receipt_ref(name, &dir, paths);
+    }
+    let legacy = evidence_path(&paths.state_dir, "receipts", name, None)?;
+    evidence_bytes(&legacy)?
+        .map(|bytes| decode_receipt(&bytes))
+        .transpose()
+}
+
+fn stop_receipt_matches(
+    name: &str,
+    generation: &str,
+    attempt: Option<&str>,
+    owner: Option<&str>,
+    paths: &ResolvedPaths,
+) -> bool {
+    if let Some(attempt) = attempt {
+        // Its own receipt is necessary but not sufficient once a newer stop
+        // exists. The resume reference can veto an older purge, never grant it.
+        match receipt_scope(name, paths) {
+            Ok(Some(dir)) => {
+                if !read_resume_receipt_ref(name, &dir, paths).is_ok_and(|receipt| {
+                    receipt.is_some_and(|r| r.attempt_id.as_deref() == Some(attempt))
+                }) {
+                    return false;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        return read_exact_receipt(name, attempt, paths)
+            .ok()
+            .flatten()
+            .is_some_and(|receipt| {
+                receipt.generation.as_deref() == Some(generation)
+                    && owner.is_none_or(|value| receipt.owner_run_id.as_deref() == Some(value))
+                    && matches!(receipt.flush.as_str(), "confirmed" | "skipped")
+            });
+    }
+    let Ok(None) = receipt_scope(name, paths) else {
+        return false;
+    };
+    let Ok(path) = evidence_path(&paths.state_dir, "receipts", name, None) else {
+        return false;
+    };
+    let Ok(Some(bytes)) = evidence_bytes(&path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value["name"].as_str() == Some(name)
+        && value["generation"].as_str() == Some(generation)
+        && owner.is_none_or(|value_| value["owner_run_id"].as_str() == Some(value_))
+}
+
+struct OwnershipExpected<'a> {
+    generation: Option<&'a str>,
+    attempt_id: Option<&'a str>,
+    owner_run_id: Option<&'a str>,
+    disk_id: Option<&'a str>,
+}
+fn verify_ownership(name: &str, e: &OwnershipExpected<'_>, p: &ResolvedPaths) -> bool {
+    let dir = p.state_dir.join(name);
+    if dir.exists() && e.disk_id.is_some() {
+        let Ok(v) = std::fs::read_to_string(dir.join("disk.json")) else {
+            return false;
+        };
+        let Ok(j) = serde_json::from_str::<serde_json::Value>(&v) else {
+            return false;
+        };
+        if j["disk_id"].as_str() != e.disk_id {
+            return false;
+        }
+    }
+    match read_instance(name, p) {
+        Ok((_, i)) => {
+            let proof = RunProof {
+                name,
+                owner_run_id: e.owner_run_id,
+                generation: e.generation,
+                attempt_id: e.attempt_id,
+                disk_id: e.disk_id,
+            };
+            let disk = if dir.exists() {
+                std::fs::read_to_string(dir.join("disk.json"))
+                    .ok()
+                    .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
+                    .and_then(|v| v["disk_id"].as_str().map(str::to_owned))
+            } else {
+                None
+            };
+            return validate_run_proof(&proof, Some(&i), None, disk.as_deref())
+                == ProofVerdict::Valid
+                && classify_lifecycle(
+                    LifecycleAction::Stop,
+                    true,
+                    false,
+                    disk.is_some(),
+                    ProofVerdict::Valid,
+                ) == lifecycle::LifecycleDecision::Proceed(LifecycleAction::Stop);
+        }
+        Err(error) if !error.starts_with("unknown instance:") => return false,
+        Err(_) => {}
+    }
+    let receipt = if let Some(attempt) = e.attempt_id {
+        // After the marker is gone, a generation-only reservation might
+        // belong to the next attempt. A modern older receipt cannot clear it.
+        match receipt_scope(name, p) {
+            Ok(Some(_)) if !matches!(evidence_bytes(&reservation_path(name, p)), Ok(None)) => {
+                return false;
+            }
+            Err(_) => return false,
+            _ => {}
+        }
+        read_exact_receipt(name, attempt, p)
+    } else {
+        match receipt_scope(name, p) {
+            Ok(None) => Ok(None),
+            _ => return false,
+        }
+    };
+    match receipt {
+        Ok(Some(receipt)) => {
+            let expected = RunProof {
+                name,
+                owner_run_id: e.owner_run_id,
+                generation: e.generation,
+                attempt_id: e.attempt_id,
+                disk_id: e.disk_id,
+            };
+            return matches!(receipt.flush.as_str(), "confirmed" | "skipped")
+                && validate_run_proof(&expected, None, Some(&receipt), e.disk_id)
+                    == ProofVerdict::Valid;
+        }
+        Err(_) => return false,
+        Ok(None) if e.attempt_id.is_some() => return false,
+        Ok(None) => {}
+    }
+    // Legacy receipts are acknowledgement proof only for their generation;
+    // they cannot prove an attempt or a disk identity they never recorded.
+    let Ok(value) = std::fs::read(p.state_dir.join("receipts").join(format!("{name}.json"))) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&value) else {
+        return false;
+    };
+    e.attempt_id.is_none()
+        && e.disk_id
+            .is_none_or(|expected| v["disk_id"].as_str() == Some(expected))
+        && e.generation
+            .is_none_or(|expected| v["generation"].as_str() == Some(expected))
+        && e.owner_run_id
+            .is_none_or(|expected| v["owner_run_id"].as_str() == Some(expected))
+        && v["name"].as_str() == Some(name)
+}
+
+fn verify_resume_ownership(
+    name: &str,
+    expected: &OwnershipExpected<'_>,
+    next_attempt: Option<&str>,
+    paths: &ResolvedPaths,
+) -> bool {
+    let (Some(disk_id), Some(next_attempt)) = (expected.disk_id, next_attempt) else {
+        return false;
+    };
+    if !is_valid_attempt_id(next_attempt)
+        || (expected.owner_run_id.is_some() && expected.generation.is_none())
+        || !reservation_provably_absent(name, paths)
+        || !matches!(read_instance(name, paths), Err(error) if error.starts_with("unknown instance:"))
+        || !matches!(read_exact_receipt(name, next_attempt, paths), Ok(None))
+    {
+        return false;
+    }
+    let Ok(Some(receipt)) = read_resume_receipt(name, paths) else {
+        return false;
+    };
+    let Some(previous_attempt) = receipt.attempt_id.as_deref() else {
+        return false;
+    };
+    if !is_valid_attempt_id(previous_attempt)
+        || previous_attempt.eq_ignore_ascii_case(next_attempt)
+        || receipt.owner_run_id.as_deref() != expected.owner_run_id
+        || !receipt
+            .generation
+            .as_deref()
+            .is_some_and(is_valid_generation)
+        || !matches!(receipt.flush.as_str(), "confirmed" | "skipped")
+    {
+        return false;
+    }
+    let Ok(Some(bytes)) = evidence_bytes(&paths.state_dir.join(name).join("disk.json")) else {
+        return false;
+    };
+    let Ok(disk) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let proof = RunProof {
+        name,
+        owner_run_id: expected.owner_run_id,
+        generation: expected.generation,
+        attempt_id: Some(previous_attempt),
+        disk_id: Some(disk_id),
+    };
+    disk["disk_id"].as_str() == Some(disk_id)
+        && validate_run_proof(&proof, None, Some(&receipt), Some(disk_id)) == ProofVerdict::Valid
+}
+
+fn ownership_refusal_reason(
+    name: &str,
+    e: &OwnershipExpected<'_>,
+    p: &ResolvedPaths,
+) -> &'static str {
+    let path = p.state_dir.join(name).join("instance.json");
+    if let Ok(bytes) = std::fs::read(path)
+        && let Ok(record) = serde_json::from_slice::<Instance>(&bytes)
+    {
+        if e.generation
+            .is_some_and(|v| record.generation.as_deref() != Some(v))
+        {
+            return "generation mismatch";
+        }
+        if e.owner_run_id
+            .is_some_and(|v| record.owner_run_id.as_deref() != Some(v))
+        {
+            return "owner mismatch";
+        }
+        if e.attempt_id
+            .is_some_and(|v| record.attempt_id.as_deref() != Some(v))
+        {
+            return "attempt mismatch";
+        }
+        if e.disk_id
+            .is_some_and(|v| record.disk_id.as_deref() != Some(v))
+        {
+            return "record disk identity mismatch";
+        }
+        if let Some(expected) = e.disk_id {
+            let disk = p.state_dir.join(name).join("disk.json");
+            let Ok(bytes) = std::fs::read(disk) else {
+                return "disk proof missing";
+            };
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return "disk proof unknown";
+            };
+            if value["disk_id"].as_str() != Some(expected) {
+                return "disk identity mismatch";
+            }
+        }
+    }
+    if e.attempt_id.is_some() {
+        return "attempt mismatch";
+    }
+    if e.owner_run_id.is_some() {
+        return "owner mismatch";
+    }
+    if e.disk_id.is_some() {
+        return "disk identity mismatch";
+    }
+    if e.generation.is_some() {
+        return "generation mismatch";
+    }
+    "ownership proof missing or unknown"
+}
+fn release_reservation(name: &str, generation: Option<&str>, paths: &ResolvedPaths) {
+    let path = reservation_path(name, paths);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let held = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .filter(|claim| claim.get("schema").is_none())
+        .and_then(|v| v["generation"].as_str().map(str::to_owned));
+    if generation.is_some() && held.as_deref() == generation {
+        let _ = std::fs::remove_file(path);
+    } else {
+        eprintln!("reservation retained for reconciliation");
+    }
+}
+
+/// Optional VZ-specific evidence, distinct from an ordinary confirmed-flush
+/// receipt. It never authorizes purging or reuse just by being present.
+#[derive(Serialize)]
+struct VzRetirementProofWrite<'a> {
+    schema: u8,
+    spawn_claim_id: &'a str,
+    terminal_sha256: &'a str,
+    helper_pid: u32,
+    helper_proc_start: u64,
+}
+
+#[derive(Serialize)]
+struct StopReceiptWrite<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk_id: Option<&'a str>,
+    attempt_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_run_id: Option<&'a str>,
+    stopped_unix: u64,
+    flush: &'a str,
+    schema: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vz_retirement_proof: Option<VzRetirementProofWrite<'a>>,
+}
+
+/// A versioned helper marker records the disk it attached. A present pending
+/// claim is not a committed runtime, and a substituted or unknown disk is
+/// never filled in from the caller or used to authorize stop.
+fn validate_committed_vz_record(
+    name: &str,
+    instance: &Instance,
+    paths: &ResolvedPaths,
+) -> Result<(), String> {
+    let Some(claim_id) = instance.spawn_claim_id.as_deref() else {
+        return Ok(());
+    };
+    if !is_valid_attempt_id(claim_id)
+        || !instance
+            .generation
+            .as_deref()
+            .is_some_and(is_valid_generation)
+        || instance.proc_start.is_none_or(|birth| birth == 0)
+        || instance
+            .attempt_id
+            .as_deref()
+            .is_some_and(|attempt| !is_valid_attempt_id(attempt))
+    {
+        return Err(format!("instance {name}: VZ spawn binding is invalid"));
+    }
+    if evidence_bytes(&reservation_path(name, paths))?.is_some() {
+        return Err(format!(
+            "instance {name}: spawn reservation handoff is incomplete"
+        ));
+    }
+    let disk_path = paths.state_dir.join(name).join("disk.json");
+    let disk = evidence_bytes(&disk_path)?
+        .map(|bytes| {
+            let record: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| format!("instance {name}: VZ disk record is unreadable"))?;
+            record["disk_id"]
+                .as_str()
+                .filter(|value| is_valid_attempt_id(value))
+                .map(str::to_owned)
+                .ok_or_else(|| format!("instance {name}: VZ disk identity is invalid"))
+        })
+        .transpose()?;
+    if disk != instance.disk_id {
+        return Err(format!(
+            "instance {name}: observed VZ disk differs from the marker"
+        ));
+    }
+    Ok(())
+}
+
+fn provider_disk_id(name: &str, paths: &ResolvedPaths) -> Option<String> {
+    std::fs::read(paths.state_dir.join(name).join("disk.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|disk| {
+            disk.get("disk_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+}
+
+fn write_stop_receipt(
+    name: &str,
+    instance: &Instance,
+    flush: bool,
+    paths: &ResolvedPaths,
+) -> Result<(), String> {
+    let attempt = instance.attempt_id.as_deref();
+    let path = evidence_path(&paths.state_dir, "receipts", name, attempt)?;
+    let parent = path.parent().ok_or("stop receipt directory missing")?;
+    let scoped = receipt_scope(name, paths)?;
+    if attempt.is_none() && scoped.is_some() {
+        return Err("generation-only receipt cannot replace attempt-bound evidence".into());
+    }
+    let store = ReceiptStore::open(&paths.state_dir, &paths.state_dir.join("receipts"), parent)
+        .map_err(|error| error.to_string())?;
+
+    validate_committed_vz_record(name, instance, paths)?;
+    let disk_id = if instance.spawn_claim_id.is_some() {
+        instance.disk_id.clone()
+    } else {
+        provider_disk_id(name, paths)
+    };
+    let existing = if let Some(attempt) = attempt {
+        read_exact_receipt(name, attempt, paths)?
+    } else {
+        evidence_bytes(&path)?
+            .map(|bytes| decode_receipt(&bytes))
+            .transpose()?
+    };
+    if let Some(existing) = existing.as_ref()
+        && (existing.name != name
+            || existing.attempt_id.as_deref().filter(|v| !v.is_empty()) != attempt
+            || existing.generation != instance.generation
+            || existing.owner_run_id != instance.owner_run_id
+            || existing.disk_id != disk_id)
+    {
+        return Err("existing stop receipt has a different binding; preserving it".into());
+    }
+    let previous = scoped
+        .as_deref()
+        .map(|directory| read_resume_receipt_ref(name, directory, paths))
+        .transpose()?
+        .flatten();
+    if let Some(previous) = previous.as_ref()
+        && (previous.generation != instance.generation
+            || previous.owner_run_id != instance.owner_run_id
+            || previous.disk_id != disk_id)
+    {
+        return Err("resume receipt belongs to another machine binding; preserving it".into());
+    }
+    let stronger = existing
+        .as_ref()
+        .is_some_and(|value| value.flush == "confirmed");
+    // Older flat receipts are kept. If they prove this exact attempt, carry
+    // forward confirmed flush while creating the scoped receipt.
+    if evidence_bytes(&path)?.is_none()
+        || (flush && !stronger)
+        || existing
+            .as_ref()
+            .is_some_and(|value| !matches!(value.flush.as_str(), "confirmed" | "skipped"))
+    {
+        let receipt = StopReceiptWrite {
+            name,
+            generation: instance.generation.as_deref(),
+            disk_id: disk_id.as_deref(),
+            attempt_id: attempt.unwrap_or(""),
+            owner_run_id: instance.owner_run_id.as_deref(),
+            stopped_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            flush: if flush || stronger {
+                "confirmed"
+            } else {
+                "skipped"
+            },
+            schema: 1,
+            // Legacy or boolean-only flush remains valid for ordinary stop;
+            // never backfill proof via this replace-capable writer. A future
+            // producer must publish the first exact scoped receipt with a
+            // no-overwrite operation under the same verified lifecycle lock.
+            vz_retirement_proof: None,
+        };
+        let bytes = serde_json::to_vec(&receipt)
+            .map_err(|error| format!("cannot encode stop receipt: {error}"))?;
+        store
+            .publish(ReceiptArtifact::Stop, &path, &bytes)
+            .map_err(|error| error.to_string())?;
+    } else {
+        store
+            .sync_existing(ReceiptArtifact::Stop, &path)
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some(attempt) = attempt {
+        // Only reference an exact receipt after its payload and its
+        // directory entries have been synchronized. The pointer never
+        // proves an attempt for stop/purge on its own.
+        let reference_path = parent.join("resume.json");
+        if previous
+            .as_ref()
+            .is_some_and(|value| value.attempt_id.as_deref() == Some(attempt))
+        {
+            store
+                .sync_existing(ReceiptArtifact::ResumeReference, &reference_path)
+                .map_err(|error| error.to_string())?;
         } else {
+            let index = serde_json::to_vec(&ResumeReceiptRef {
+                attempt_id: attempt.to_owned(),
+            })
+            .map_err(|error| format!("cannot encode resume receipt reference: {error}"))?;
+            store
+                .publish(ReceiptArtifact::ResumeReference, &reference_path, &index)
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct VzTerminalEvent {
+    schema: u8,
+    name: String,
+    generation: Option<String>,
+    attempt_id: Option<String>,
+    monotonic_ns: u64,
+    stop_reason: String,
+    spawn_claim_id: Option<String>,
+    flush_outcome: String,
+}
+
+fn validate_vz_terminal_event(
+    name: &str,
+    instance: &Instance,
+    paths: &ResolvedPaths,
+) -> Result<bool, String> {
+    let path = evidence_path(
+        &paths.state_dir,
+        "terminals",
+        name,
+        instance.attempt_id.as_deref(),
+    )?;
+    let event: VzTerminalEvent = match evidence_bytes(&path)? {
+        Some(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| format!("invalid helper terminal proof: {error}"))?,
+        None if instance.attempt_id.is_some() => {
+            let legacy = evidence_path(&paths.state_dir, "terminals", name, None)?;
+            let Some(bytes) = evidence_bytes(&legacy)? else {
+                return Ok(false);
+            };
+            let legacy: VzTerminalEvent = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("invalid legacy helper terminal proof: {error}"))?;
+            if legacy.attempt_id != instance.attempt_id {
+                return Ok(false);
+            }
+            legacy
+        }
+        None => return Ok(false),
+    };
+    if event.schema != 1
+        || event.name != name
+        || event.monotonic_ns == 0
+        || event.attempt_id != instance.attempt_id
+        || event.generation != instance.generation
+        || event.spawn_claim_id != instance.spawn_claim_id
+        || event.stop_reason.is_empty()
+        || !["unknown", "confirmed", "skipped"].contains(&event.flush_outcome.as_str())
+    {
+        return Err("helper terminal proof identity or fields mismatch".into());
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn stop_windows(
+    name: &str,
+    dir: &std::path::Path,
+    instance: &Instance,
+    flush: bool,
+    retain_reservation: bool,
+    paths: &ResolvedPaths,
+) -> u8 {
+    // No POSIX process group exists to signal: Hyper-V instances stop
+    // through their provider, anything else refuses before any effect
+    // until the native lifecycle lands (review §6).
+    if instance.hyperv_vmid.is_none() {
+        eprintln!(
+            "stopping instance {name} is not supported on this host yet: the record has no \
+             Hyper-V binding; nothing was changed"
+        );
+        return 2;
+    }
+    let powershell = std::env::var_os("VMCRATE_HYPERV_POWERSHELL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("powershell"));
+    if let Err(e) = hyperv::stop_hyper_v(name, &paths.state_dir, &powershell) {
+        eprintln!("failed to stop instance {name}: {e}");
+        return 1;
+    }
+    if let Err(error) = write_stop_receipt(name, instance, flush, paths) {
+        eprintln!("instance {name}: stop checkpoint not committed: {error}; no runner cleanup");
+        return 1;
+    }
+    let _ = std::fs::remove_file(&instance.socket_path);
+    if let Err(error) = std::fs::remove_file(dir.join("instance.json")) {
+        eprintln!("instance {name}: failed to remove marker: {error}");
+        return 1;
+    }
+    if !retain_reservation {
+        release_reservation(name, instance.generation.as_deref(), paths);
+    }
+    0
+}
+
+#[cfg(unix)]
+fn lock_instance_lifecycle(
+    state_dir: &std::path::Path,
+    name: &str,
+) -> std::io::Result<std::fs::File> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let lock_dir = state_dir.join("locks");
+    std::fs::create_dir_all(&lock_dir)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_dir.join(format!("{name}.lifecycle")))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn stop_unix(
+    name: &str,
+    dir: &std::path::Path,
+    instance: &Instance,
+    generation: Option<&str>,
+    flush: bool,
+    retain_reservation: bool,
+    paths: &ResolvedPaths,
+) -> u8 {
+    let pid = instance.pid as i32;
+    let signal = |target, sig| unsafe { libc::kill(target, sig) };
+    let expected = generation.or(instance.generation.as_deref());
+    let matches_instance = |current: &Instance| {
+        current.generation.as_deref() == expected
+            && current.pid == instance.pid
+            && current.socket_path == instance.socket_path
+            && current.proc_start == instance.proc_start
+            && current.attempt_id == instance.attempt_id
+            && current.owner_run_id == instance.owner_run_id
+            && current.disk_id == instance.disk_id
+            && current.spawn_claim_id == instance.spawn_claim_id
+    };
+    {
+        let _lock = match lock_instance_lifecycle(&paths.state_dir, name) {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!("cannot lock instance {name}: {error}");
+                return 1;
+            }
+        };
+        match read_instance(name, paths) {
+            Ok((_, current)) if matches_instance(&current) => {
+                if let Err(error) = validate_committed_vz_record(name, &current, paths) {
+                    eprintln!("{error}; stop refused");
+                    return 1;
+                }
+                match verify_process_identity(name, pid, &current) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return finish_confirmed_dead(
+                            name,
+                            dir,
+                            &current,
+                            flush,
+                            retain_reservation,
+                            paths,
+                        );
+                    }
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return 1;
+                    }
+                }
+            }
+            Err(error) if error.starts_with("unknown instance:") && process_confirmed_dead(pid) => {
+                if let Some(attempt) = instance.attempt_id.as_deref() {
+                    return stop_absent_attempt(
+                        name,
+                        attempt,
+                        instance.generation.as_deref(),
+                        instance.owner_run_id.as_deref(),
+                        flush,
+                        !retain_reservation,
+                        paths,
+                    );
+                }
+                return 0;
+            }
+            _ => {
+                eprintln!("instance identity is no longer confirmed for {name}; stop refused");
+                return 1;
+            }
+        }
+        // The helper can use the same lock during graceful exit, so release
+        // it before waiting. The exact identity is checked again to clean up.
+        let _ = signal(-pid, libc::SIGTERM);
+        let _ = signal(pid, libc::SIGTERM);
+    }
+    let mut dead = false;
+    for _ in 0..20 {
+        if process_confirmed_dead(pid) {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !dead {
+        let alive = match verify_process_identity(name, pid, instance) {
+            Ok(false) => {
+                dead = true;
+                false
+            }
+            Err(msg) => {
+                eprintln!("{msg}");
+                return 1;
+            }
+            Ok(true) => true,
+        };
+        if let Some(kill_result) = signal_after_recheck(alive, || signal(pid, libc::SIGKILL))
+            && kill_result == 0
+        {
+            // Signal delivery is not death: wait it out within a bounded
+            // window before declaring the teardown confirmed.
+            for _ in 0..20 {
+                if process_confirmed_dead(pid) {
+                    dead = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        } else if alive {
             match std::io::Error::last_os_error().raw_os_error() {
                 Some(libc::ESRCH) => dead = true,
                 Some(libc::EPERM) => {
@@ -1003,26 +3686,367 @@ fn stop(name: &str, paths: &ResolvedPaths) -> u8 {
         }
     }
     if !dead {
-        eprintln!("failed to stop instance {name}: process is still alive or inaccessible");
+        // An unconfirmed teardown preserves the record: the next stop (or a
+        // human) reconciles instead of this call pretending the instance is
+        // gone.
+        eprintln!(
+            "failed to stop instance {name}: teardown unconfirmed; instance metadata preserved"
+        );
         return 1;
     }
-    let _ = std::fs::remove_file(&instance.socket_path);
-    #[cfg(target_os = "linux")]
-    if instance
-        .socket_path
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().starts_with("fc-vsock-"))
-    {
-        let ip = PathBuf::from("ip");
-        let _ = std::process::Command::new(ip)
-            .args(["netns", "del", &format!("vmicro-{name}")])
-            .status();
+    let _lock = match lock_instance_lifecycle(&paths.state_dir, name) {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("cannot lock instance {name}: {error}");
+            return 1;
+        }
+    };
+    match read_instance(name, paths) {
+        Ok((_, current)) if matches_instance(&current) => {
+            match verify_process_identity(name, pid, &current) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return finish_confirmed_dead(
+                        name,
+                        dir,
+                        &current,
+                        flush,
+                        retain_reservation,
+                        paths,
+                    );
+                }
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return 1;
+                }
+            }
+        }
+        Err(error) if error.starts_with("unknown instance:") => {
+            // The helper may have completed cleanup. The process identity was
+            // checked before signaling and death is now confirmed.
+            return finish_confirmed_dead(name, dir, instance, flush, retain_reservation, paths);
+        }
+        _ => {
+            eprintln!("instance identity changed for {name}; cleanup refused");
+            return 1;
+        }
     }
-    let _ = std::fs::remove_file(dir.join("instance.json"));
+    if let Err(error) = write_stop_receipt(name, instance, flush, paths) {
+        eprintln!("instance {name}: stop checkpoint not committed: {error}; no runner cleanup");
+        return 1;
+    }
+    if let Err(error) = std::fs::remove_file(&instance.socket_path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("instance {name}: failed to remove socket: {error}");
+        return 1;
+    }
+    // A Firecracker instance record does not own a host network namespace.
+    // Leave any namespaces from older builds untouched.
+    match std::fs::remove_file(dir.join("instance.json")) {
+        Ok(()) => {
+            if !retain_reservation {
+                release_reservation(name, instance.generation.as_deref(), paths);
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!("instance {name}: failed to remove marker: {error}");
+            1
+        }
+    }
+}
+#[cfg(unix)]
+fn verify_process_identity(name: &str, pid: i32, instance: &Instance) -> Result<bool, String> {
+    if process_confirmed_dead(pid) {
+        return Ok(false);
+    }
+    let Some(expected) = instance.proc_start else {
+        return Err(format!(
+            "record predates process-identity binding; reconcile it manually (instance {name})"
+        ));
+    };
+    match process_start_token(pid as u32) {
+        None => Err(format!(
+            "cannot read process identity for {name}; stop refused"
+        )),
+        Some(actual) if actual != expected => {
+            Err("process identity does not match the record".into())
+        }
+        Some(_) => Ok(true),
+    }
+}
+#[cfg(unix)]
+fn finish_confirmed_dead(
+    name: &str,
+    dir: &std::path::Path,
+    instance: &Instance,
+    flush: bool,
+    retain_reservation: bool,
+    paths: &ResolvedPaths,
+) -> u8 {
+    // The helper checkpoint corroborates the same published spawn.
+    // A distinct runner receipt below, not a manufactured copy of the
+    // expected binding, is the only source of confirmed guest flush.
+    if let Err(error) = validate_committed_vz_record(name, instance, paths)
+        .and_then(|()| validate_vz_terminal_event(name, instance, paths).map(|_| ()))
+    {
+        eprintln!("{error}; preserving marker and reservation");
+        return 1;
+    }
+    // A failed payload or namespace sync must not advance runner cleanup.
+    if let Err(error) = write_stop_receipt(name, instance, flush, paths) {
+        eprintln!("instance {name}: stop checkpoint not committed: {error}; no runner cleanup");
+        return 1;
+    }
+    let receipt = if let Some(attempt) = instance.attempt_id.as_deref() {
+        read_exact_receipt(name, attempt, paths)
+    } else {
+        evidence_path(&paths.state_dir, "receipts", name, None)
+            .and_then(|path| evidence_bytes(&path))
+            .and_then(|bytes| bytes.map(|bytes| decode_receipt(&bytes)).transpose())
+    };
+    let Ok(Some(receipt)) = receipt else {
+        eprintln!("stop receipt missing after write; preserving marker and reservation");
+        return 1;
+    };
+    let expected_disk_id = if instance.spawn_claim_id.is_some() {
+        instance.disk_id.clone()
+    } else {
+        provider_disk_id(name, paths)
+    };
+    let expected = StopBinding {
+        owner: instance.owner_run_id.as_deref(),
+        generation: instance.generation.as_deref(),
+        disk_id: expected_disk_id.as_deref(),
+        attempt_id: instance.attempt_id.as_deref().unwrap_or_default(),
+    };
+    let receipt_binding = StopBinding {
+        owner: receipt.owner_run_id.as_deref(),
+        generation: receipt.generation.as_deref(),
+        disk_id: receipt.disk_id.as_deref(),
+        attempt_id: receipt.attempt_id.as_deref().unwrap_or_default(),
+    };
+    if plan_stop(
+        expected,
+        StopRuntime::Dead,
+        ReceiptState::Present(StopReceiptProof {
+            binding: receipt_binding,
+            provider_confirmed_stop: true,
+            flush: if receipt.flush == "confirmed" {
+                StopFlush::Confirmed
+            } else {
+                StopFlush::Skipped
+            },
+        }),
+        flush,
+    ) != StopAction::FinishMarkerCleanup
+    {
+        eprintln!("stop receipt binding or flush is invalid; preserving marker and reservation");
+        return 1;
+    }
+    if let Err(error) = std::fs::remove_file(&instance.socket_path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cannot remove socket: {error}");
+        return 1;
+    }
+    if let Err(error) = std::fs::remove_file(dir.join("instance.json"))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("cannot remove instance record: {error}");
+        return 1;
+    }
+    if !retain_reservation {
+        release_reservation(name, instance.generation.as_deref(), paths);
+    }
     0
 }
+// A terminal is not a data stream for non-interactive EXEC. Preserve
+// pipes/files for compatibility, without allocating beyond a single frame.
+fn exec_input(timeout_ms: u64) -> std::io::Result<(Vec<u8>, Option<Duration>)> {
+    let budget = Duration::from_millis(timeout_ms);
+    let stdin = std::io::stdin();
+    #[cfg(unix)]
+    {
+        let deadline = std::time::Instant::now()
+            .checked_add(budget)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "exec timeout is out of range",
+                )
+            })?;
+        let input = if stdin.is_terminal() {
+            Vec::new()
+        } else {
+            read_exec_input(DeadlineStdin { deadline }, micro_rpc::MAX_FRAME_BYTES)?
+        };
+        Ok((input, Some(input_time_remaining(deadline)?)))
+    }
+    #[cfg(not(unix))]
+    {
+        let input = if stdin.is_terminal() {
+            Vec::new()
+        } else {
+            read_exec_input(stdin.lock(), micro_rpc::MAX_FRAME_BYTES)?
+        };
+        Ok((input, Some(budget)))
+    }
+}
+
+#[cfg(unix)]
+fn input_time_remaining(deadline: std::time::Instant) -> std::io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "exec timed out waiting for stdin",
+        ));
+    }
+    Ok(remaining)
+}
+
+#[cfg(unix)]
+struct DeadlineStdin {
+    deadline: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl Read for DeadlineStdin {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = input_time_remaining(self.deadline)?;
+        let rounded_ms = remaining.as_nanos().div_ceil(1_000_000);
+        let poll_ms = i32::try_from(rounded_ms).unwrap_or(i32::MAX);
+        let mut pollfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // This process is the sole consumer of its input; do not modify
+        // stdin fd flags or mix raw reads with a std buffered stdin reader.
+        // SAFETY: pollfd and buf both live and are writable for their lengths.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, poll_ms) };
+        if ready < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if ready == 0 {
+            input_time_remaining(self.deadline)?;
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        if pollfd.revents & libc::POLLNVAL != 0 {
+            // std::io::stdin treats a closed stdin descriptor as EOF.
+            return Ok(0);
+        }
+        input_time_remaining(self.deadline)?;
+        // POLLHUP may accompany pending bytes; read returns EOF only after draining.
+        let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::EBADF) {
+                Ok(0)
+            } else if error.kind() == std::io::ErrorKind::WouldBlock {
+                Err(std::io::ErrorKind::Interrupted.into())
+            } else {
+                Err(error)
+            };
+        }
+        Ok(n as usize)
+    }
+}
+
+fn stdin_exit(error: std::io::Error) -> u8 {
+    eprintln!("stdin: {error}");
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        128
+    } else {
+        126
+    }
+}
+
+fn exec_timeout_error(message: &str) -> bool {
+    message.contains("timed out") || message.contains("deadline exceeded")
+}
+
+fn exec_client<D: micro_rpc::ByteStreamDialer>(
+    client: SerialRpcClient<D>,
+    argv: &[std::ffi::OsString],
+    input: &[u8],
+    timeout: Option<Duration>,
+    require_exec2: bool,
+) -> Result<micro_rpc::ExecOutcome, String> {
+    let started = std::time::Instant::now();
+    let budget = timeout.unwrap_or(Duration::from_secs(5));
+    let probe_budget = timeout
+        .map(|remaining| remaining.min(Duration::from_secs(5)))
+        .unwrap_or(budget);
+    let negotiation = client
+        .negotiate(probe_budget)
+        .map_err(|error| format!("connect to agent negotiation failed: {error:?}"))?;
+    let remaining = budget.saturating_sub(started.elapsed());
+    if matches!(negotiation, micro_rpc::NegotiationOutcome::V2 { features } if features & micro_rpc::OP_FEATURE_EXEC2 != 0)
+    {
+        let deadline = SystemTime::now()
+            .checked_add(remaining)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        // EXEC2 carries a Unix epoch deadline. Host/guest clock skew can
+        // shorten or extend the guest's effective runtime by that skew.
+        client
+            .exec2_with_budget(argv, Some(input), deadline, remaining)
+            .map_err(|error| error.to_string())
+    } else if require_exec2 || matches!(negotiation, micro_rpc::NegotiationOutcome::V2 { .. }) {
+        Err("agent does not advertise EXEC2; refusing v2 exec".into())
+    } else {
+        let limits = ExecLimits {
+            timeout: remaining,
+            max_stdin_bytes: micro_rpc::MAX_FRAME_BYTES,
+            max_stdout_bytes: micro_rpc::MAX_FRAME_BYTES,
+            max_stderr_bytes: micro_rpc::MAX_FRAME_BYTES,
+        };
+        client
+            .exec(argv, Some(input), limits)
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn read_exec_input(mut reader: impl Read, cap: usize) -> std::io::Result<Vec<u8>> {
+    let mut input = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let remaining = cap - input.len();
+        // Read at most one byte beyond the cap, without storing that byte.
+        let count = buffer.len().min(remaining.saturating_add(1));
+        let n = match reader.read(&mut buffer[..count]) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            return Ok(input);
+        }
+        if n > remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("guest stdin exceeds the {cap}-byte protocol ceiling"),
+            ));
+        }
+        let next = input.len() + n;
+        if next > input.capacity() {
+            let planned = next.max(input.capacity().saturating_mul(2)).min(cap);
+            input.reserve_exact(planned - input.len());
+        }
+        input.extend_from_slice(&buffer[..n]);
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn exec(name: &str, timeout_ms: u64, argv: Vec<std::ffi::OsString>, paths: &ResolvedPaths) -> u8 {
+fn exec(
+    name: &str,
+    owner: Option<&str>,
+    attempt: Option<&str>,
+    timeout_ms: u64,
+    argv: Vec<std::ffi::OsString>,
+    paths: &ResolvedPaths,
+) -> u8 {
     let (_, instance) = match read_instance(name, paths) {
         Ok(v) => v,
         Err(e) if e.starts_with("unknown instance") => {
@@ -1031,6 +4055,21 @@ fn exec(name: &str, timeout_ms: u64, argv: Vec<std::ffi::OsString>, paths: &Reso
         }
         Err(e) => {
             eprintln!("{e}");
+            return 126;
+        }
+    };
+    if let Err(reason) = validate_bound_guest(name, &instance, owner, attempt, paths) {
+        eprintln!("exec: {reason} for instance {name}; exec refused");
+        return 126;
+    }
+    let (input, timeout) = match exec_input(timeout_ms) {
+        Ok(result) => result,
+        Err(error) => return stdin_exit(error),
+    };
+    let _guard = match begin_bound_guest_operation(name, &instance, owner, attempt, paths) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            eprintln!("exec: {reason} for instance {name}; exec refused");
             return 126;
         }
     };
@@ -1038,10 +4077,17 @@ fn exec(name: &str, timeout_ms: u64, argv: Vec<std::ffi::OsString>, paths: &Reso
         eprintln!("RPC dialer setup failed");
         return 126;
     };
-    exec_with_client(client, timeout_ms, argv)
+    exec_with_client(client, timeout, argv, &input, owner.is_some())
 }
 #[cfg(not(target_os = "linux"))]
-fn exec(name: &str, timeout_ms: u64, argv: Vec<std::ffi::OsString>, paths: &ResolvedPaths) -> u8 {
+fn exec(
+    name: &str,
+    owner: Option<&str>,
+    attempt: Option<&str>,
+    timeout_ms: u64,
+    argv: Vec<std::ffi::OsString>,
+    paths: &ResolvedPaths,
+) -> u8 {
     let (_, instance) = match read_instance(name, paths) {
         Ok(v) => v,
         Err(e) if e.starts_with("unknown instance") => {
@@ -1053,27 +4099,32 @@ fn exec(name: &str, timeout_ms: u64, argv: Vec<std::ffi::OsString>, paths: &Reso
             return 126;
         }
     };
-    let dialer = match UnixSocketDialer::new(instance.socket_path) {
+    if let Err(reason) = validate_bound_guest(name, &instance, owner, attempt, paths) {
+        eprintln!("exec: {reason} for instance {name}; exec refused");
+        return 126;
+    }
+    // The platform transport decides: unix socket on macOS, the Hyper-V
+    // named pipe on windows (review §6: shared exec stays parametric).
+    let dialer = match DialerKind::for_path_owned(instance.socket_path.clone()) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{e}");
-            return 126;
+            return 127;
         }
     };
     let client = SerialRpcClient::new(dialer);
-    let mut input = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
-        eprintln!("stdin: {e}");
-        return 126;
-    }
-    let timeout = Duration::from_millis(timeout_ms);
-    let limits = ExecLimits {
-        timeout,
-        max_stdin_bytes: micro_rpc::MAX_FRAME_BYTES,
-        max_stdout_bytes: micro_rpc::MAX_FRAME_BYTES,
-        max_stderr_bytes: micro_rpc::MAX_FRAME_BYTES,
+    let (input, timeout) = match exec_input(timeout_ms) {
+        Ok(result) => result,
+        Err(error) => return stdin_exit(error),
     };
-    match client.exec(&argv, Some(&input), limits) {
+    let _guard = match begin_bound_guest_operation(name, &instance, owner, attempt, paths) {
+        Ok(guard) => guard,
+        Err(reason) => {
+            eprintln!("exec: {reason} for instance {name}; exec refused");
+            return 126;
+        }
+    };
+    match exec_client(client, &argv, &input, timeout, owner.is_some()) {
         Ok(out) => {
             let _ = std::io::stdout().write_all(&out.stdout);
             let _ = std::io::stderr().write_all(&out.stderr);
@@ -1082,7 +4133,7 @@ fn exec(name: &str, timeout_ms: u64, argv: Vec<std::ffi::OsString>, paths: &Reso
         Err(e) => {
             let message = e.to_string();
             eprintln!("exec: {message}");
-            if message.contains("timed out") || message.contains("deadline exceeded") {
+            if exec_timeout_error(&message) {
                 128
             } else if message.contains("cannot stat")
                 || message.contains("connect to")
@@ -1103,24 +4154,87 @@ fn exec(name: &str, timeout_ms: u64, argv: Vec<std::ffi::OsString>, paths: &Reso
         }
     }
 }
+
+fn exec_binding_mismatch(
+    instance: &Instance,
+    owner: Option<&str>,
+    attempt: Option<&str>,
+) -> Option<&'static str> {
+    if owner.is_some() != attempt.is_some() {
+        return Some("owner and attempt must be supplied together");
+    }
+    if attempt.is_some_and(|value| !is_valid_attempt_id(value)) {
+        return Some("invalid attempt_id");
+    }
+    if owner.is_some_and(|value| instance.owner_run_id.as_deref() != Some(value)) {
+        return Some("owner mismatch");
+    }
+    if attempt.is_some_and(|value| instance.attempt_id.as_deref() != Some(value)) {
+        return Some("attempt mismatch");
+    }
+    None
+}
+
+fn validate_bound_guest(
+    name: &str,
+    instance: &Instance,
+    owner: Option<&str>,
+    attempt: Option<&str>,
+    paths: &ResolvedPaths,
+) -> Result<(), String> {
+    if let Some(reason) = exec_binding_mismatch(instance, owner, attempt) {
+        return Err(reason.into());
+    }
+    if owner.is_none() {
+        return Ok(());
+    }
+    if instance.proc_start.is_none()
+        || process_start_token(instance.pid) != instance.proc_start
+        || non_running_process_state(instance.pid).is_some()
+        || !read_instance(name, paths).is_ok_and(|(_, current)| current == *instance)
+    {
+        return Err("runtime process or marker identity is unconfirmed".into());
+    }
+    validate_committed_vz_record(name, instance, paths)
+}
+
+struct BoundGuestGuard {
+    #[cfg(target_os = "macos")]
+    _lifecycle: Option<purge_history::ExistingExclusiveLifecycleGuard>,
+}
+
+fn begin_bound_guest_operation(
+    name: &str,
+    instance: &Instance,
+    owner: Option<&str>,
+    attempt: Option<&str>,
+    paths: &ResolvedPaths,
+) -> Result<BoundGuestGuard, String> {
+    #[cfg(target_os = "macos")]
+    let lifecycle = if owner.is_some() && instance.spawn_claim_id.is_some() {
+        let guard = purge_history::ExistingExclusiveLifecycleGuard::acquire(&paths.state_dir, name)
+            .map_err(|error| format!("cannot hold existing lifecycle lock: {error}"))?;
+        purge_history::require_no_pending_purge(&paths.state_dir, name, false)
+            .map_err(|error| format!("guest operation blocked by lifecycle state: {error}"))?;
+        Some(guard)
+    } else {
+        None
+    };
+    validate_bound_guest(name, instance, owner, attempt, paths)?;
+    Ok(BoundGuestGuard {
+        #[cfg(target_os = "macos")]
+        _lifecycle: lifecycle,
+    })
+}
 #[cfg(target_os = "linux")]
 fn exec_with_client<D: micro_rpc::ByteStreamDialer>(
     client: SerialRpcClient<D>,
-    timeout_ms: u64,
+    timeout: Option<Duration>,
     argv: Vec<std::ffi::OsString>,
+    input: &[u8],
+    require_exec2: bool,
 ) -> u8 {
-    let mut input = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
-        eprintln!("stdin: {e}");
-        return 126;
-    }
-    let limits = ExecLimits {
-        timeout: Duration::from_millis(timeout_ms),
-        max_stdin_bytes: micro_rpc::MAX_FRAME_BYTES,
-        max_stdout_bytes: micro_rpc::MAX_FRAME_BYTES,
-        max_stderr_bytes: micro_rpc::MAX_FRAME_BYTES,
-    };
-    match client.exec(&argv, Some(&input), limits) {
+    match exec_client(client, &argv, input, timeout, require_exec2) {
         Ok(out) => {
             let _ = std::io::stdout().write_all(&out.stdout);
             let _ = std::io::stderr().write_all(&out.stderr);
@@ -1128,7 +4242,7 @@ fn exec_with_client<D: micro_rpc::ByteStreamDialer>(
         }
         Err(e) => {
             eprintln!("exec: {e}");
-            if e.to_string().contains("timed out") {
+            if exec_timeout_error(&e.to_string()) {
                 128
             } else {
                 126
@@ -1139,7 +4253,78 @@ fn exec_with_client<D: micro_rpc::ByteStreamDialer>(
 
 // Small std-only SHA-256 implementation so --version hashes the executable
 // without adding a runtime dependency.
-fn sha256_hex(input: &[u8]) -> String {
+/// Incremental SHA-256: images are hashed while they stream through
+/// bounded chunks, so peak memory never scales with the bundle size.
+struct Sha256State {
+    h: [u32; 8],
+    len_bytes: u64,
+    tail: [u8; 64],
+    tail_len: usize,
+}
+
+impl Sha256State {
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667u32,
+                0xbb67ae85,
+                0x3c6ef372,
+                0xa54ff53a,
+                0x510e527f,
+                0x9b05688c,
+                0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            len_bytes: 0,
+            tail: [0; 64],
+            tail_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.len_bytes = self.len_bytes.wrapping_add(data.len() as u64);
+        if self.tail_len > 0 {
+            let take = (64 - self.tail_len).min(data.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&data[..take]);
+            self.tail_len += take;
+            data = &data[take..];
+            if self.tail_len == 64 {
+                let block = self.tail;
+                sha256_compress(&mut self.h, &block);
+                self.tail_len = 0;
+            }
+        }
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
+            sha256_compress(&mut self.h, block);
+        }
+        if !rest.is_empty() {
+            self.tail[..rest.len()].copy_from_slice(rest);
+            self.tail_len = rest.len();
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        let bit_len = self.len_bytes.wrapping_mul(8);
+        let rem = (self.tail_len + 1) % 64;
+        let zeros = (56 + 64 - rem) % 64;
+        let mut block = [0u8; 128];
+        block[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+        let mut i = self.tail_len;
+        block[i] = 0x80;
+        i += 1;
+        i += zeros; // the padding bytes are already zero
+        block[i..i + 8].copy_from_slice(&bit_len.to_be_bytes());
+        i += 8;
+        debug_assert_eq!(i % 64, 0);
+        for chunk in block[..i].as_chunks::<64>().0 {
+            sha256_compress(&mut self.h, chunk);
+        }
+        self.h.iter().map(|word| format!("{word:08x}")).collect()
+    }
+}
+
+fn sha256_compress(h: &mut [u32; 8], block: &[u8; 64]) {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -1152,70 +4337,84 @@ fn sha256_hex(input: &[u8]) -> String {
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
     ];
-    let mut h = [
-        0x6a09e667u32,
-        0xbb67ae85,
-        0x3c6ef372,
-        0xa54ff53a,
-        0x510e527f,
-        0x9b05688c,
-        0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut data = input.to_vec();
-    data.push(0x80);
-    while data.len() % 64 != 56 {
-        data.push(0);
+    let mut w = [0u32; 64];
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*chunk);
     }
-    data.extend_from_slice(&bit_len.to_be_bytes());
-    for block in data.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*chunk);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (state, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *state = state.wrapping_add(value);
-        }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
     }
-    h.iter().map(|word| format!("{word:08x}")).collect()
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    for (state, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        *state = state.wrapping_add(value);
+    }
+}
+
+/// One-shot SHA-256 over an in-memory slice.
+fn sha256_hex(input: &[u8]) -> String {
+    let mut state = Sha256State::new();
+    state.update(input);
+    state.finish_hex()
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::signal_after_recheck;
     use super::{
-        ForwardSpec, SpawnInput, forwarded_cmdline, resolve_spawn_spec, sha256_hex,
-        validate_forwards, version_line,
+        Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput, forwarded_cmdline,
+        helper_capability_fields, resolve_spawn_spec, sha256_hex, validate_forwards, version_line,
+        write_stop_receipt,
     };
+
+    #[test]
+    fn firecracker_spawn_input_refuses_unsupported_forwards() {
+        let mut input = serde_json::json!({
+            "name": "fixture", "cpu": 1, "memory_mb": 128,
+            "image": "/unused/fixture-image", "vsock_socket": "/unused/fixture.sock"
+        });
+        let decode = |value: &serde_json::Value| {
+            super::decode_firecracker_spawn_spec(&serde_json::to_vec(value).unwrap())
+        };
+        assert!(decode(&input).unwrap().forwards.is_empty());
+        input["forwards"] = serde_json::json!([]);
+        assert!(decode(&input).unwrap().forwards.is_empty());
+        input["forwards"] = serde_json::json!([{"port": 4096, "guest_socket": "/fixture.sock"}]);
+        assert_eq!(
+            decode(&input).unwrap_err(),
+            "port forwards are not supported on the Firecracker provider"
+        );
+        assert!(
+            super::decode_firecracker_spawn_spec(b"{")
+                .unwrap_err()
+                .starts_with("invalid spec:")
+        );
+    }
 
     #[test]
     fn sha256_matches_standard_vector() {
@@ -1223,6 +4422,79 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn stop_receipt_records_successful_flush_flag() {
+        let state = std::env::temp_dir().join(format!("vmicro-receipt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir(&state).unwrap();
+        let paths = ResolvedPaths {
+            config_path: state.join("config.toml"),
+            config: Config::default(),
+            state_dir: state.clone(),
+        };
+        let instance = Instance {
+            pid: 1,
+            socket_path: state.join("socket"),
+            image: "image".into(),
+            created_unix: 1,
+            generation: Some("aaaa1111bbbb".into()),
+            attempt_id: Some("0123456789abcdef0123456789abcdef".into()),
+            disk_id: None,
+            spawn_claim_id: None,
+            service_id: None,
+            hyperv_vmid: None,
+            owner_run_id: Some("run-1".into()),
+            proc_start: Some(1),
+            forwards: Vec::new(),
+        };
+        write_stop_receipt("demo", &instance, true, &paths).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(state.join("receipts/demo/0123456789abcdef0123456789abcdef.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["name"], "demo");
+        assert_eq!(value["generation"], "aaaa1111bbbb");
+        assert_eq!(value["owner_run_id"], "run-1");
+        assert_eq!(value["flush"], "confirmed");
+        assert_eq!(value["schema"], 1);
+        assert_eq!(value["attempt_id"], "0123456789abcdef0123456789abcdef");
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigkill_recheck_skips_signal_when_relay_dies_between_checks() {
+        let mut signaled = false;
+        let result = signal_after_recheck(false, || {
+            signaled = true;
+        });
+        assert!(result.is_none());
+        assert!(
+            !signaled,
+            "a relay that died after the liveness check must not receive SIGKILL"
+        );
+    }
+
+    /// The streaming hasher must produce byte-identical digests to the
+    /// one-shot wrapper across chunk boundaries — image imports stream, the
+    /// delegation allowlist pins the digest.
+    #[test]
+    fn streaming_sha256_matches_the_one_shot_digest() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut streamed = Sha256State::new();
+        for chunk in data.chunks(1000) {
+            streamed.update(chunk);
+        }
+        assert_eq!(streamed.finish_hex(), sha256_hex(&data));
+        for size in [0usize, 1, 63, 64, 65, 127, 128, 129] {
+            let piece = vec![7u8; size];
+            let mut state = Sha256State::new();
+            state.update(&piece);
+            assert_eq!(state.finish_hex(), sha256_hex(&piece), "size {size}");
+        }
     }
 
     #[test]
@@ -1241,11 +4513,47 @@ mod tests {
     }
 
     #[test]
+    fn helper_capabilities_forward_only_true_fields_after_ownership_handshake() {
+        let payload = serde_json::json!({
+            "schema_version": 1, "owner_generation": true,
+            "process_identity": true, "disk_id": false, "intent": true
+        });
+        assert_eq!(
+            helper_capability_fields(&payload),
+            serde_json::json!({
+                "process_identity": true, "disk_id": false, "intent": true
+            })
+        );
+        let legacy = serde_json::json!({ "schema_version": 1, "owner_generation": true });
+        assert_eq!(
+            helper_capability_fields(&legacy),
+            serde_json::json!({
+                "process_identity": false, "disk_id": false, "intent": false
+            })
+        );
+        let wrong_handshake = serde_json::json!({
+            "schema_version": 2, "owner_generation": false,
+            "process_identity": true, "disk_id": true, "intent": true
+        });
+        assert_eq!(
+            helper_capability_fields(&wrong_handshake),
+            serde_json::json!({
+                "process_identity": false, "disk_id": false, "intent": false
+            })
+        );
+    }
+
+    #[test]
     fn spawn_image_resolution_and_validation() {
         let root = std::env::temp_dir().join(format!("vmicro-spec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let input = |image: &std::path::Path| SpawnInput {
+            intent: "create".into(),
+            disk_id: None,
+            image_digest: None,
+            generation: None,
+            attempt_id: None,
             name: "demo".into(),
             image: Some(image.to_path_buf()),
             kernel: None,
@@ -1286,6 +4594,23 @@ mod tests {
         let mut bad = input(&root);
         bad.memory_mb = 0;
         assert!(resolve_spawn_spec(bad).unwrap_err().contains("memory_mb"));
+        let mut bad = input(&root);
+        bad.attempt_id = Some("bad".into());
+        assert!(resolve_spawn_spec(bad).unwrap_err().contains("attempt_id"));
+        let mut bad = input(&root);
+        bad.intent = "replace".into();
+        assert!(
+            resolve_spawn_spec(bad)
+                .unwrap_err()
+                .contains("intent must be create or resume")
+        );
+        let mut bad = input(&root);
+        bad.intent = "resume".into();
+        assert!(
+            resolve_spawn_spec(bad)
+                .unwrap_err()
+                .contains("resume requires the previous disk")
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

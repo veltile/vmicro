@@ -1,0 +1,600 @@
+//! Transactional preparation and cleanup under the existing lifecycle lock.
+
+use super::*;
+use crate::{purge_guard, purge_history};
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+
+const MAX_BYTES: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StageSync {
+    PendingPayload,
+    Locks,
+    PendingRoot,
+    PreparedPayload,
+    ReceiptScope,
+    ReceiptNamespace,
+    PreparedRoot,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingFence {
+    schema: u8,
+    kind: String,
+    context: purge_history::JournalScope,
+    stamp: PurgeStamp,
+    before: purge_guard::PurgeStopSnapshot,
+    leaves: Vec<cleanup::LeafSnapshot>,
+    flushed: bool,
+}
+
+struct PreparedPurge<'guard> {
+    _guard: &'guard LockedPurgeJournal,
+    slot: Option<File>,
+    pending: File,
+    prepared: File,
+    before: purge_guard::PurgeStopSnapshot,
+    owned_leaves: cleanup::OwnedLeaves,
+    stamp: PurgeStamp,
+    leaf_snapshots: Vec<cleanup::LeafSnapshot>,
+    flushed: bool,
+}
+
+impl LockedPurgeJournal {
+    #[cfg(test)]
+    fn prepare_transaction<'guard>(
+        &'guard self,
+        state_dir: &Path,
+        binding: &PurgeBinding,
+        before: &'guard purge_guard::PurgeStopSnapshot,
+    ) -> io::Result<PreparedPurge<'guard>> {
+        self.prepare_transaction_with(state_dir, binding, before, |file, _| file.sync_all())
+    }
+
+    #[cfg(test)]
+    fn prepare_transaction_with<'guard>(
+        &'guard self,
+        state_dir: &Path,
+        binding: &PurgeBinding,
+        before: &'guard purge_guard::PurgeStopSnapshot,
+        sync: impl FnMut(&File, StageSync) -> io::Result<()>,
+    ) -> io::Result<PreparedPurge<'guard>> {
+        self.prepare_transaction_with_flush(state_dir, binding, before, true, sync)
+    }
+
+    fn prepare_transaction_with_flush<'guard>(
+        &'guard self,
+        state_dir: &Path,
+        binding: &PurgeBinding,
+        before: &purge_guard::PurgeStopSnapshot,
+        flushed: bool,
+        mut sync: impl FnMut(&File, StageSync) -> io::Result<()>,
+    ) -> io::Result<PreparedPurge<'guard>> {
+        let scope = &self.0;
+        let name = scope.name.to_str().map_err(io::Error::other)?;
+        binding.validate(name, &binding.generation)?;
+        let slot_id =
+            purge_guard::verified_scoped_slot(state_dir, binding, before, &scope._guard, flushed)?;
+        let slot = open_directory_at(&scope.state_root, &scope.name)?;
+        let context = scope.context;
+        if purge_history::private_directory(&slot)? != slot_id
+            || slot_id.device != context.root.device
+            || [
+                context.root,
+                context.receipts,
+                context.machine,
+                context.locks,
+                context.guard,
+            ]
+            .contains(&slot_id)
+        {
+            return Err(invalid_journal(
+                "purge slot identity is not exact and distinct",
+            ));
+        }
+        verify_namespace_paths(state_dir, scope)?;
+        let owned_leaves = cleanup::OwnedLeaves::inspect(&slot, slot_id.device)?;
+        let leaf_snapshots = owned_leaves.snapshots();
+        scope.require_no_singleton()?;
+        for phase in [PurgePhase::Prepared, PurgePhase::Completed] {
+            if scope
+                .read_checkpoint(phase, name, &binding.generation)?
+                .is_some()
+            {
+                return Err(invalid_journal(
+                    "prior purge checkpoint already exists; preserve evidence",
+                ));
+            }
+        }
+
+        let stamp = PurgeStamp {
+            binding: binding.clone(),
+            state_root: context.root,
+            directory: slot_id,
+        };
+        let pending_bytes = bounded_json(&PendingFence {
+            schema: 2,
+            kind: "pending_purge".into(),
+            context,
+            stamp: stamp.clone(),
+            before: before.clone(),
+            leaves: leaf_snapshots.clone(),
+            flushed,
+        })?;
+        let prepared_bytes = bounded_json(&JournalRecord {
+            schema: SCHEMA,
+            phase: PurgePhase::Prepared,
+            context,
+            stamp: stamp.clone(),
+        })?;
+        let pending_name =
+            CString::new(format!("{name}.purge-pending")).map_err(io::Error::other)?;
+        let prepared_name = PurgePhase::Prepared.file_name(&binding.generation)?;
+
+        // Publish the blocking name first. After O_EXCL success the name is
+        // never removed, even if a later write or sync fails.
+        let mut pending = new_file(&scope.locks, &pending_name)?;
+        pending.write_all(&pending_bytes)?;
+        sync(&pending, StageSync::PendingPayload)?;
+        verify_named(&scope.locks, &pending_name, &pending, &pending_bytes)?;
+        sync(&scope.locks, StageSync::Locks)?;
+        sync(&scope.state_root, StageSync::PendingRoot)?;
+
+        let prepared = publish_prepared(scope, &prepared_name, &prepared_bytes, &mut sync)?;
+        verify_named(&scope.locks, &pending_name, &pending, &pending_bytes)?;
+        verify_named(&scope.scope, &prepared_name, &prepared, &prepared_bytes)?;
+
+        verify_namespace_paths(state_dir, scope)?;
+        if purge_history::private_directory(&open_directory_at(&scope.state_root, &scope.name)?)?
+            != slot_id
+        {
+            return Err(invalid_journal(
+                "purge slot identity changed during preparation",
+            ));
+        }
+
+        Ok(PreparedPurge {
+            _guard: self,
+            slot: Some(slot),
+            pending,
+            prepared,
+            before: before.clone(),
+            owned_leaves,
+            stamp,
+            leaf_snapshots,
+            flushed,
+        })
+    }
+
+    fn read_pending(
+        &self,
+        state_dir: &Path,
+        binding: &PurgeBinding,
+    ) -> io::Result<(File, PendingFence, Vec<u8>)> {
+        let scope = &self.0;
+        verify_namespace_paths(state_dir, scope)?;
+        scope.require_no_singleton()?;
+        let name = scope.name.to_str().map_err(io::Error::other)?;
+        binding.validate(name, &binding.generation)?;
+        let leaf = CString::new(format!("{name}.purge-pending")).map_err(io::Error::other)?;
+        let file = open_at(&scope.locks, &leaf, libc::O_RDONLY, 0)?;
+        purge_history::private_file(&file)?;
+        let mut bytes = Vec::new();
+        (&file)
+            .take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(invalid_journal("pending purge record exceeds byte limit"));
+        }
+        let fence: PendingFence = serde_json::from_slice(&bytes).map_err(invalid_journal)?;
+        if fence.schema != 2
+            || fence.kind != "pending_purge"
+            || fence.context != scope.context
+            || &fence.stamp.binding != binding
+            || fence.stamp.state_root != scope.context.root
+            || !purge_guard::snapshot_matches_stamp(&fence.before, &fence.stamp)
+            || bounded_json(&fence)? != bytes
+        {
+            return Err(invalid_journal("pending purge scope or binding mismatch"));
+        }
+        cleanup::OwnedLeaves::validate_plan(fence.stamp.directory.device, &fence.leaves)?;
+        verify_named(&scope.locks, &leaf, &file, &bytes)?;
+        Ok((file, fence, bytes))
+    }
+
+    fn continue_pending(
+        &self,
+        state_dir: &Path,
+        binding: &PurgeBinding,
+        flushed: bool,
+    ) -> io::Result<()> {
+        let scope = &self.0;
+        let (pending, fence, pending_bytes) = self.read_pending(state_dir, binding)?;
+        if flushed && !fence.flushed {
+            return Err(invalid_journal(
+                "purge retry cannot change its flush requirement",
+            ));
+        }
+        let name = scope.name.to_str().map_err(io::Error::other)?;
+        let pending_name =
+            CString::new(format!("{name}.purge-pending")).map_err(io::Error::other)?;
+        let prepared_name = PurgePhase::Prepared.file_name(&binding.generation)?;
+        let prepared_bytes = bounded_json(&JournalRecord {
+            schema: SCHEMA,
+            phase: PurgePhase::Prepared,
+            context: scope.context,
+            stamp: fence.stamp.clone(),
+        })?;
+        let prepared = scope.read_checkpoint(PurgePhase::Prepared, name, &binding.generation)?;
+        let completed = scope.read_checkpoint(PurgePhase::Completed, name, &binding.generation)?;
+        if completed.is_some() {
+            return self.release_completed(state_dir, binding);
+        }
+        let slot = match open_directory_at(&scope.state_root, &scope.name) {
+            Ok(slot) => {
+                if purge_history::private_directory(&slot)? != fence.stamp.directory {
+                    return Err(invalid_journal("retained purge slot identity changed"));
+                }
+                Some(slot)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let owned_leaves = match &slot {
+            Some(slot) => cleanup::OwnedLeaves::reopen_remaining(
+                slot,
+                fence.stamp.directory.device,
+                &fence.leaves,
+            )?,
+            None => cleanup::OwnedLeaves::empty(),
+        };
+        let expected_slot = if slot.is_none() {
+            purge_guard::ExpectedPurgeSlot::Absent
+        } else if owned_leaves.len() == 0 {
+            purge_guard::ExpectedPurgeSlot::Empty
+        } else {
+            purge_guard::ExpectedPurgeSlot::Present
+        };
+        purge_guard::recheck_owned_purge_stop(
+            state_dir,
+            binding,
+            &fence.before,
+            &scope._guard,
+            expected_slot,
+            fence.flushed,
+            |locks| verify_named(locks, &pending_name, &pending, &pending_bytes),
+        )?;
+        pending.sync_all()?;
+        scope.locks.sync_all()?;
+        scope.state_root.sync_all()?;
+        let prepared = match prepared {
+            Some(prepared) if prepared.record.stamp == fence.stamp => {
+                verify_named(
+                    &scope.scope,
+                    &prepared_name,
+                    &prepared.file,
+                    &prepared_bytes,
+                )?;
+                prepared.file.sync_all()?;
+                scope.scope.sync_all()?;
+                scope.receipts.sync_all()?;
+                scope.state_root.sync_all()?;
+                prepared.file
+            }
+            Some(_) => return Err(invalid_journal("prepared purge differs from pending fence")),
+            None if owned_leaves.len() == fence.leaves.len() && slot.is_some() => {
+                publish_prepared(scope, &prepared_name, &prepared_bytes, &mut |file, _| {
+                    file.sync_all()
+                })?
+            }
+            None => {
+                return Err(invalid_journal(
+                    "purge payload changed before durable preparation",
+                ));
+            }
+        };
+        let proof = PreparedPurge {
+            _guard: self,
+            slot,
+            pending,
+            prepared,
+            before: fence.before,
+            owned_leaves,
+            stamp: fence.stamp,
+            leaf_snapshots: fence.leaves,
+            flushed: fence.flushed,
+        };
+        proof.complete(state_dir)?;
+        self.release_completed(state_dir, binding)
+    }
+
+    fn release_completed(&self, state_dir: &Path, binding: &PurgeBinding) -> io::Result<()> {
+        let scope = &self.0;
+        let (pending, fence, pending_bytes) = self.read_pending(state_dir, binding)?;
+        let name = scope.name.to_str().map_err(io::Error::other)?;
+        let pending_name =
+            CString::new(format!("{name}.purge-pending")).map_err(io::Error::other)?;
+        for phase in [PurgePhase::Prepared, PurgePhase::Completed] {
+            let checkpoint = scope
+                .read_checkpoint(phase, name, &binding.generation)?
+                .ok_or_else(|| invalid_journal("durable purge checkpoint missing"))?;
+            if checkpoint.record.stamp != fence.stamp {
+                return Err(invalid_journal("purge completion binding mismatch"));
+            }
+            checkpoint.file.sync_all()?;
+        }
+        scope.scope.sync_all()?;
+        scope.receipts.sync_all()?;
+        scope.state_root.sync_all()?;
+        verify_namespace_paths(state_dir, scope)?;
+        purge_guard::recheck_owned_purge_stop(
+            state_dir,
+            binding,
+            &fence.before,
+            &scope._guard,
+            purge_guard::ExpectedPurgeSlot::Absent,
+            fence.flushed,
+            |locks| verify_named(locks, &pending_name, &pending, &pending_bytes),
+        )?;
+        if unsafe { libc::unlinkat(scope.locks.as_raw_fd(), pending_name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        scope.locks.sync_all()?;
+        scope.state_root.sync_all()
+    }
+}
+
+pub(crate) fn execute(
+    state_dir: &Path,
+    binding: &PurgeBinding,
+    before: &purge_guard::PurgeStopSnapshot,
+    flushed: bool,
+) -> io::Result<()> {
+    let journal = LockedPurgeJournal::lock(state_dir, &binding.name)?;
+    journal
+        .prepare_transaction_with_flush(state_dir, binding, before, flushed, |file, _| {
+            file.sync_all()
+        })?
+        .complete(state_dir)?;
+    journal.release_completed(state_dir, binding)
+}
+
+pub(crate) fn retry(state_dir: &Path, binding: &PurgeBinding, flushed: bool) -> io::Result<()> {
+    LockedPurgeJournal::lock(state_dir, &binding.name)?
+        .continue_pending(state_dir, binding, flushed)
+}
+
+pub(crate) fn acknowledge_completed(
+    state_dir: &Path,
+    binding: &PurgeBinding,
+    flushed: bool,
+) -> io::Result<bool> {
+    let journal = LockedPurgeJournal::lock(state_dir, &binding.name)?;
+    let scope = &journal.0;
+    verify_namespace_paths(state_dir, scope)?;
+    scope.require_no_singleton()?;
+    let Some(completed) =
+        scope.read_checkpoint(PurgePhase::Completed, &binding.name, &binding.generation)?
+    else {
+        return Ok(false);
+    };
+    let prepared = scope
+        .read_checkpoint(PurgePhase::Prepared, &binding.name, &binding.generation)?
+        .ok_or_else(|| invalid_journal("completed purge has no preparation"))?;
+    if &completed.record.stamp.binding != binding || completed.record.stamp != prepared.record.stamp
+    {
+        return Err(invalid_journal(
+            "completed purge differs from requested binding",
+        ));
+    }
+    purge_guard::verify_completed_slot(state_dir, &completed.record.stamp, &scope._guard, flushed)?;
+    prepared.file.sync_all()?;
+    completed.file.sync_all()?;
+    scope.scope.sync_all()?;
+    scope.receipts.sync_all()?;
+    scope.state_root.sync_all()?;
+    Ok(true)
+}
+
+pub(crate) fn recreation_evidence(
+    state_dir: &Path,
+    name: &str,
+    new_binding: Option<(&str, &str, &str)>,
+) -> io::Result<PurgeBinding> {
+    let scope = HistoryScope::open(state_dir, name, libc::LOCK_SH)?;
+    verify_namespace_paths(state_dir, &scope)?;
+    scope.require_no_singleton()?;
+    let read_proof = |leaf: &std::ffi::CStr| -> io::Result<Vec<u8>> {
+        let file = open_at(&scope.scope, leaf, libc::O_RDONLY, 0)?;
+        let id = purge_history::private_file(&file)?;
+        if id.device != scope.context.root.device {
+            return Err(invalid_journal(
+                "retained receipt is not on the state filesystem",
+            ));
+        }
+        let mut bytes = Vec::new();
+        (&file).take(4097).read_to_end(&mut bytes)?;
+        if bytes.len() > 4096 {
+            return Err(invalid_journal("retained receipt exceeds byte limit"));
+        }
+        verify_named(&scope.scope, leaf, &file, &bytes)?;
+        Ok(bytes)
+    };
+    let index: crate::ResumeReceiptRef =
+        serde_json::from_slice(&read_proof(c"resume.json")?).map_err(invalid_journal)?;
+    if !crate::is_valid_attempt_id(&index.attempt_id) {
+        return Err(invalid_journal("retirement attempt is malformed"));
+    }
+    let leaf = CString::new(format!("{}.json", index.attempt_id)).map_err(io::Error::other)?;
+    let receipt = crate::decode_receipt(&read_proof(&leaf)?).map_err(invalid_journal)?;
+    if receipt.name != name
+        || receipt.attempt_id.as_deref() != Some(index.attempt_id.as_str())
+        || !matches!(receipt.flush.as_str(), "confirmed" | "skipped")
+    {
+        return Err(invalid_journal(
+            "retained stop receipt does not identify a completed attempt",
+        ));
+    }
+    let binding = PurgeBinding {
+        name: name.into(),
+        owner_run_id: receipt
+            .owner_run_id
+            .ok_or_else(|| invalid_journal("retained retirement owner missing"))?,
+        generation: receipt
+            .generation
+            .ok_or_else(|| invalid_journal("retained retirement generation missing"))?,
+        attempt_id: index.attempt_id,
+        disk_id: receipt
+            .disk_id
+            .ok_or_else(|| invalid_journal("retained retirement disk missing"))?,
+    };
+    binding.validate(name, &binding.generation)?;
+    let prepared = scope
+        .read_checkpoint(PurgePhase::Prepared, name, &binding.generation)?
+        .ok_or_else(|| invalid_journal("retained purge preparation missing"))?;
+    let completed = scope
+        .read_checkpoint(PurgePhase::Completed, name, &binding.generation)?
+        .ok_or_else(|| invalid_journal("retained purge completion missing"))?;
+    if prepared.record.stamp != completed.record.stamp || completed.record.stamp.binding != binding
+    {
+        return Err(invalid_journal(
+            "retained purge proof differs from last stop",
+        ));
+    }
+    if let Some((owner, generation, attempt)) = new_binding
+        && (owner != binding.owner_run_id
+            || generation == binding.generation
+            || attempt.eq_ignore_ascii_case(&binding.attempt_id)
+            || scope
+                .read_checkpoint(PurgePhase::Prepared, name, generation)?
+                .is_some()
+            || scope
+                .read_checkpoint(PurgePhase::Completed, name, generation)?
+                .is_some())
+    {
+        return Err(invalid_journal(
+            "new create binding conflicts with retained retirement",
+        ));
+    }
+    purge_guard::verify_recreation_slot(
+        state_dir,
+        &completed.record.stamp,
+        &scope._guard,
+        false,
+        new_binding.is_some(),
+    )?;
+    verify_namespace_paths(state_dir, &scope)?;
+    Ok(binding)
+}
+
+fn publish_prepared(
+    scope: &HistoryScope,
+    prepared_name: &std::ffi::CStr,
+    prepared_bytes: &[u8],
+    sync: &mut impl FnMut(&File, StageSync) -> io::Result<()>,
+) -> io::Result<File> {
+    let stage_name = CString::new(format!(
+        ".purge-stage-{}-{}",
+        std::process::id(),
+        NEXT_STAGE.fetch_add(1, Ordering::Relaxed),
+    ))
+    .map_err(io::Error::other)?;
+    let mut prepared = new_file(&scope.scope, &stage_name)?;
+    prepared.write_all(prepared_bytes)?;
+    sync(&prepared, StageSync::PreparedPayload)?;
+    verify_named(&scope.scope, &stage_name, &prepared, prepared_bytes)?;
+    let parent = scope.scope.as_raw_fd();
+    if unsafe {
+        libc::renameatx_np(
+            parent,
+            stage_name.as_ptr(),
+            parent,
+            prepared_name.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    verify_named(&scope.scope, prepared_name, &prepared, prepared_bytes)?;
+    sync(&scope.scope, StageSync::ReceiptScope)?;
+    sync(&scope.receipts, StageSync::ReceiptNamespace)?;
+    sync(&scope.state_root, StageSync::PreparedRoot)?;
+    Ok(prepared)
+}
+
+fn verify_namespace_paths(state_dir: &Path, scope: &HistoryScope) -> io::Result<()> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(state_dir)?;
+    let locks = open_directory_at(&root, c"locks")?;
+    let receipts = open_directory_at(&root, c"receipts")?;
+    let machine = open_directory_at(&receipts, &scope.name)?;
+    let lock = CString::new(format!(
+        "{}.lifecycle",
+        scope.name.to_str().map_err(io::Error::other)?
+    ))
+    .map_err(io::Error::other)?;
+    let lock = open_at(&locks, &lock, libc::O_RDONLY, 0)?;
+    let expected = scope.context;
+    if purge_history::private_directory(&root)? != expected.root
+        || purge_history::owned_lock_directory(&locks)? != expected.locks
+        || purge_history::private_directory(&receipts)? != expected.receipts
+        || purge_history::private_directory(&machine)? != expected.machine
+        || purge_history::private_file(&lock)? != expected.guard
+    {
+        return Err(invalid_journal("purge namespace or lifecycle lock changed"));
+    }
+    Ok(())
+}
+
+fn bounded_json(value: &impl serde::Serialize) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(value).map_err(invalid_journal)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(invalid_journal("purge journal record exceeds byte limit"));
+    }
+    Ok(bytes)
+}
+
+fn new_file(parent: &File, name: &std::ffi::CStr) -> io::Result<File> {
+    open_at(
+        parent,
+        name,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )
+}
+
+fn verify_named(
+    parent: &File,
+    name: &std::ffi::CStr,
+    expected: &File,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let observed = open_at(parent, name, libc::O_RDONLY, 0)?;
+    let identity = purge_history::private_file(expected)?;
+    if purge_history::private_file(&observed)? != identity
+        || DirectoryIdentity::from_handle(parent)?.device != identity.device
+    {
+        return Err(invalid_journal(
+            "published purge evidence changed filesystem identity",
+        ));
+    }
+    let mut actual = Vec::new();
+    observed
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut actual)?;
+    if actual != bytes {
+        return Err(invalid_journal("published purge evidence bytes differ"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
+
+mod cleanup;

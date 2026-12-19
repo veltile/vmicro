@@ -16,9 +16,10 @@ from the image).
 
 ## Framing
 
-All integers are big-endian. One request per connection: the host dials the
-per-VM endpoint once, sends exactly one framed request, reads exactly one
-framed reply, and the server closes the connection after exactly one reply.
+All integers are big-endian. For ordinary one-shot requests, the host dials
+the per-VM endpoint, sends one framed request, and reads one framed reply.
+The v2 STATS and FLUSH_ROOT exchanges keep their feature probe and
+negotiated request on one connection.
 
     frame = u32 length + payload, length <= MAX_FRAME_BYTES (8388608 = 8 MiB)
 
@@ -69,7 +70,10 @@ serving after a refused request.
   clean console.
 - v1 carries no deadline field. There is no relay-side timeout; the host
   bounds every exchange against a wall-clock budget and fails closed on
-  silence. (A per-exec deadline field is a planned v2 addition.)
+  silence. When the agent advertises EXEC2, the host forwards the remaining
+  exec budget as an absolute Unix epoch deadline; otherwise it bounds the v1
+  exchange by that remainder. Absolute deadlines assume reasonably aligned
+  host and guest clocks, and clock skew can alter the effective guest runtime.
 - v1 has no bulk design: single frames are capped at 8 MiB, and bulk
   transfers do not belong on the control channel (v2 adds COPY_IN /
   EXPORT_DIFF).
@@ -79,9 +83,8 @@ serving after a refused request.
 ## Channel discipline
 
 The relay serves frames sequentially (read one frame, write one reply) over
-its console stdio. The "one request per connection" rule is host-side dial
-discipline; on a raw console there are no connections, only back-to-back
-frames.
+its console stdio. On a raw console there are no connections, only
+back-to-back frames.
 
 ## v2 additions
 
@@ -97,13 +100,14 @@ protocol errors. Unknown feature bits are reserved and ignored.
 | `STREAM` | `0x53` (`S`) | `u32 stream_id`, `u32 purpose_tag`, remaining bytes optional initial data | Opens a persistent duplex stream; subsequent stream traffic uses that stream id. Broker bridge carrier. |
 | `CANCEL` | `0x58` (`X`) | `u32 id` | Kills the process group identified by its process-group id. |
 | `EXEC2` | `0x65` (`e`) | v1 EXEC fields followed by `u64 deadline_ms` | EXEC with an absolute Unix epoch deadline in milliseconds. Reply uses the EXEC reply body with opcode `0x65`. |
+| `FLUSH_ROOT` | `0x46` (`F`) | none | Flush root filesystem and acknowledge only after completion. |
 
 Feature bits: `0x01` v2 framing/features, `0x02` STREAM, `0x04` CANCEL,
-`0x08` EXEC2. The v2 feature byte itself is present only when the peer
-supports v2; bit `0x01` must be set in that case. STREAM is the one exception
-to the v1 one-request-per-connection exchange discipline: after the framed
-STREAM open, its connection remains open for duplex stream frames until
-cancelled or closed. All frames still use the same cap and length prefix.
+`0x08` EXEC2, `0x10` Linux STATS, `0x20` FLUSH_ROOT. The v2 feature byte itself is present only when the peer
+supports v2; bit `0x01` must be set in that case. After the framed STREAM
+open, its connection remains open for duplex stream frames until cancelled
+or closed. STATS and FLUSH_ROOT instead use a bounded PING followed by one
+negotiated operation. Frames still use the same length prefix and outer cap.
 
 Malformed or truncated v2 payloads fail closed; parsers reject trailing
 bytes where the opcode has a fixed shape. `EXEC` remains available and
@@ -121,8 +125,11 @@ ERROR `stream op not supported
 by relay v2.0`; no partial stream behavior is implemented.
 
 For vmagent (crates/guest-agent), the v2.0 semantics above are replicated
-byte-for-byte: the feature mask is advertised by both peers identically
-(`0x50 0x02` -> `0x50 0x0D`), EXEC2 deadlines kill the child process group
+byte-for-byte: Linux advertises mask `0x3D` (v2, CANCEL, EXEC2, STATS, and
+FLUSH_ROOT); other platforms advertise `0x0D` (v2, CANCEL, and EXEC2).
+Versioned PING (`0x50 0x02`) returns `0x50` followed by that platform mask.
+The Linux handler implements FLUSH_ROOT with `syncfs` on `/`; the opcode is
+not advertised on other platforms. EXEC2 deadlines kill the child process group
 and refuse with ERROR `EXEC2 deadline exceeded; child process group
 killed`, and CANCEL acknowledgement bytes are identical. vmagent's AF_UNIX
 `--listen` mode serves one thread per connection, so a CANCEL can reach a
@@ -136,6 +143,37 @@ allow-hidden flag byte, so both peers refuse hidden path components
 components); its EXPORT_DIFF snapshot reply is capped at
 `MAX_FRAME_BYTES - 13` exactly like the relay's.
 
+Flush readiness requires negotiated `0x20` FLUSH_ROOT together with v2; a
+plain PING never proves that a flush can be performed. The two-byte feature
+reply and `FLUSH_ROOT` request and acknowledgment use one connection and
+one deadline; on error or timeout the client does not reconnect to retry.
+This exchange does not authenticate the host-side provider or prove that
+the VM has stopped.
+
+### Optional Linux guest stats
+
+A Linux vmagent can advertise capability bit `0x10` in its versioned PING
+reply. Without both v2 and this capability the host sends no STATS. When
+advertised, the host sends STATS on the same connection under the same
+deadline; it does not reconnect to retry. STATS is a read-only request with
+payload `0x54` (`T`), no body. The reply is
+exactly 43 bytes: opcode `0x54`, schema byte `1`, then a presence mask and
+five big-endian `u64` fields in this order:
+
+1. Uptime in milliseconds.
+2. MemTotal in bytes.
+3. MemAvailable in bytes.
+4. Total CPU ticks across guest CPUs.
+5. Busy CPU ticks across guest CPUs.
+
+Mask bits 0–4 correspond to fields in order; bits 5–7 are reserved and
+must be zero. Absent fields encode zero and are not reported as measured
+values. Both CPU fields are present or both absent. CPU ticks use Linux
+USER_HZ, with busy derived by subtracting idle and I/O wait from the
+total, and guest tick fields excluded from double-counting. These are
+guest counters, not host usage or trusted policy measurements. The
+client bounds both the overall deadline and STATS reply allocation.
+
 ## v2 bulk transfer opcodes
 
 `COPY_IN` (`0x49`, `I`) request payload is `I` + `u32 file_count` + entries.
@@ -146,3 +184,21 @@ data_len` + data. Other kinds are protocol errors. Each blob is at most
 6 MiB and complete frames remain subject to the 8 MiB limit. v1 export is a
 full-tree `/workspace` snapshot; true change-based diffing is deferred. An
 oversized snapshot is refused with `diff too large; narrow the workspace`.
+
+### Host CLI projection
+
+`vmicro stats --name NAME` emits one JSON object with `schema_version: 1`,
+`name`, `source: "guest"`, `status`, and `sample`. Status `ok` contains
+a sample with nullable `cpu_total_ticks`, `cpu_busy_ticks`, `uptime_ms`,
+`mem_total_bytes`, and `mem_available_bytes`. Statuses `unsupported`,
+`unreachable`, `absent`, and `record_error` have a null sample and exit
+zero; these are observations, not successful collection. The command
+does not cache old measurements. Invalid usage exits nonzero.
+
+Non-interactive `vmicro exec` supplies empty stdin when run from a
+terminal. A pipe or redirected file still supplies binary stdin up to
+the framed protocol's limit (argv and frame fields occupy part of it).
+On Unix, redirected input and the RPC share one monotonic host timeout;
+a pipe that does not reach EOF in time exits 128. A timed-out host exchange
+does not prove guest-process cancellation. OP_STREAM remains unsupported by
+the agent and is refused.

@@ -23,6 +23,37 @@ pub enum DialerKind {
 }
 
 impl DialerKind {
+    /// Construct the Unix-socket transport. Other platforms refuse it.
+    #[cfg(unix)]
+    pub fn unix_socket(path: impl Into<std::path::PathBuf>) -> Result<Self, String> {
+        crate::unix::UnixSocketDialer::new(path)
+            .map_err(|error| error.to_string())
+            .map(Self::Unix)
+    }
+
+    /// Construct this platform's default transport for a control-socket
+    /// path: the unix socket on unix hosts, the named pipe on windows.
+    pub fn for_path(path: &std::path::Path) -> Result<Self, String> {
+        Self::for_path_owned(path.to_path_buf())
+    }
+
+    /// The owned-path variant of [`DialerKind::for_path`].
+    pub fn for_path_owned(path: std::path::PathBuf) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            Self::unix_socket(path)
+        }
+        #[cfg(windows)]
+        {
+            Self::named_pipe(path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Err("no transport for this host".into())
+        }
+    }
+
     /// Construct the Windows named-pipe transport. Other platforms refuse it.
     pub fn named_pipe(path: impl Into<std::path::PathBuf>) -> Result<Self, String> {
         #[cfg(windows)]
@@ -35,6 +66,31 @@ impl DialerKind {
         {
             let _ = path;
             Err("named-pipe dialer is windows-only".into())
+        }
+    }
+}
+
+impl ByteStream for Box<dyn ByteStream> {
+    fn set_deadline(&mut self, deadline: Instant) -> io::Result<()> {
+        (**self).set_deadline(deadline)
+    }
+}
+
+impl ByteStreamDialer for DialerKind {
+    /// The platform streams differ, so the shared host code sees one boxed
+    /// stream (review §6: transfer/exec stay parametric over the transport).
+    type Stream = Box<dyn ByteStream>;
+
+    fn dial(&self, deadline: Instant) -> io::Result<Self::Stream> {
+        match self {
+            #[cfg(unix)]
+            DialerKind::Unix(dialer) => dialer
+                .dial(deadline)
+                .map(|stream| Box::new(stream) as Box<dyn ByteStream>),
+            #[cfg(windows)]
+            DialerKind::NamedPipe(dialer) => dialer
+                .dial(deadline)
+                .map(|stream| Box::new(stream) as Box<dyn ByteStream>),
         }
     }
 }

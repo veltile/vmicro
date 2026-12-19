@@ -207,7 +207,8 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
 
     // Bridge pairing state (guarded by stateLock).
     private var activePair: BridgePair?
-    private var pendingClientFd: Int32 = -1
+    private static let maxWaitingClients = 8
+    private var waitingClients: [Int32] = []
     private var pendingConnection: VZVirtioSocketConnection?
 
     public init(resolved: ResolvedSpawn, listenerFd: Int32, onReady: @escaping () -> Void) {
@@ -293,7 +294,7 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     /// the agent can retry.
     func offerGuestConnection(_ connection: VZVirtioSocketConnection) -> Bool {
         stateLock.lock()
-        let busy = activePair != nil || pendingConnection != nil
+        let busy = finished || activePair != nil || pendingConnection != nil
         if !busy { pendingConnection = connection }
         stateLock.unlock()
         if busy {
@@ -304,14 +305,17 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         return true
     }
 
-    /// Accept-side callback for the AF_UNIX listener.
+    /// Preserve the order of bounded local requests. The next request can
+    /// arrive after its predecessor got a reply but before both relay halves
+    /// have closed. Dropping it here loses a legitimate exec or flush; it
+    /// must wait, not be retried by the caller.
     private func registerClient(_ fd: Int32) {
         stateLock.lock()
-        let busy = activePair != nil || pendingClientFd != -1
-        if !busy { pendingClientFd = fd }
+        let accept = !finished && waitingClients.count < Self.maxWaitingClients
+        if accept { waitingClients.append(fd) }
         stateLock.unlock()
-        if busy {
-            Self.log("rejected extra bridge client: bridge busy (one client at a time in v1)")
+        if !accept {
+            Self.log("rejected bridge client: queue full or shutting down")
             shutdown(fd, SHUT_RDWR)
             close(fd)
             return
@@ -321,12 +325,12 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
 
     private func tryPair() {
         stateLock.lock()
-        guard pendingClientFd != -1, let connection = pendingConnection else {
+        guard !finished, activePair == nil, !waitingClients.isEmpty,
+              let connection = pendingConnection else {
             stateLock.unlock()
             return
         }
-        let clientFd = pendingClientFd
-        pendingClientFd = -1
+        let clientFd = waitingClients.removeFirst()
         pendingConnection = nil
         let pair = BridgePair(clientFd: clientFd, connection: connection) { [weak self] in
             self?.pairFinished()
@@ -342,6 +346,7 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         activePair = nil
         stateLock.unlock()
         Self.log("bridge pair closed; accepting the next client")
+        tryPair()
     }
 
     private func armAcceptSource() {
@@ -420,6 +425,9 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         case .restoring: Self.log("vm state: restoring")
         case .running: Self.log("vm state: running")
         case .paused: Self.log("vm state: paused")
+        case .pausing: Self.log("vm state: pausing")
+        case .resuming: Self.log("vm state: resuming")
+        case .saving: Self.log("vm state: saving")
         case .error: Self.log("vm state: error")
         case .stopping: Self.log("vm state: stopping")
         case .stopped: Self.log("vm state: stopped")
@@ -462,8 +470,8 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     }
 
     /// The single exit path. Idempotent: later callers park (the first one
-    /// is about to exit the process). Always removes the bridge socket file
-    /// and the instance registry entry.
+    /// is about to exit the process). Removes the bridge socket file and
+    /// instance registry entry only after the terminal checkpoint succeeds.
     public func finish(_ code: Int32, message: String?) -> Never {
         stateLock.lock()
         if finished {
@@ -479,20 +487,48 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         acceptSource?.cancel() // closes listenerFd via the cancel handler
         observation?.invalidate()
         dropPendingPairState()
-        StateStore.cleanupInstance(
-            dir: URL(fileURLWithPath: resolved.instanceDir, isDirectory: true),
-            socketPath: resolved.socketPath
+        let terminal = TerminalEvent(
+            schema: 1,
+            name: resolved.name,
+            generation: resolved.generation,
+            attempt_id: resolved.spec.attempt_id,
+            monotonic_ns: DispatchTime.now().uptimeNanoseconds,
+            stop_reason: intentionalStop ? .requested : (code == ExitCode.ok ? .stopped : .helperExit),
+            spawn_claim_id: resolved.reservation.claim_id,
+            flush_outcome: .unknown
         )
+        do {
+            try StateStore.writeTerminalEvent(terminal, root: StateStore.stateRoot())
+        } catch {
+            Self.log("terminal proof could not be saved; preserving marker and socket: \(error)")
+            exit(ExitCode.generic)
+        }
+        let cleanup = StateStore.cleanupInstance(
+            dir: URL(fileURLWithPath: resolved.instanceDir, isDirectory: true),
+            socketPath: resolved.socketPath,
+            generation: resolved.generation,
+            attemptID: resolved.spec.attempt_id,
+            reservation: resolved.reservation
+        )
+        switch cleanup {
+        case .confirmed: break
+        case .generationMismatch: Self.log("instance cleanup skipped: generation mismatch")
+        case .recordUnreadable: Self.log("instance cleanup skipped: record unreadable")
+        case .recordAbsent: Self.log("instance cleanup skipped: record absent")
+        case .cleanupFailed:
+            Self.log("instance cleanup could not be confirmed; reconciliation required")
+            exit(ExitCode.generic)
+        }
         exit(code)
     }
 
     private func dropPendingPairState() {
         stateLock.lock()
-        if pendingClientFd != -1 {
-            shutdown(pendingClientFd, SHUT_RDWR)
-            close(pendingClientFd)
-            pendingClientFd = -1
+        for fd in waitingClients {
+            shutdown(fd, SHUT_RDWR)
+            close(fd)
         }
+        waitingClients.removeAll()
         pendingConnection?.close()
         pendingConnection = nil
         stateLock.unlock()

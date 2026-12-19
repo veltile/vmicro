@@ -33,29 +33,110 @@
 //! "bulk transfers stay off the control channel" stance), and a per-exec
 //! deadline field inside EXEC2 (v1 carries no deadline; the host
 //! bounds every exchange). The v1 framing stays byte-identical in v2: same
-//! length prefix, same cap, same one-request-per-connection rule, and v1
+//! length prefix, same cap, and v1
 //! `PING`/`EXEC`/`ERROR` keep their exact semantics — v2 only grows the
 //! opcode space. The client exposes versioned feature probing, EXEC2 and
 //! CANCEL; relay execution semantics are negotiated by the PING feature byte.
+//! STATS and FLUSH_ROOT keep their versioned PING and negotiated operation
+//! on one connection; ordinary one-shot requests are unchanged.
 
 pub mod dial;
 pub mod framing;
+pub mod stats;
 
 #[cfg(unix)]
 pub mod unix;
 
-pub use dial::{ByteStream, ByteStreamDialer};
+pub use dial::{ByteStream, ByteStreamDialer, DialerKind};
 pub use framing::{
     ExecOutcome, MAX_FRAME_BYTES, MAX_TRANSFER_BLOB_BYTES, OP_CANCEL, OP_COPY_IN, OP_ERROR,
     OP_EXEC, OP_EXEC2, OP_EXPORT_DIFF, OP_FEATURE_CANCEL, OP_FEATURE_EXEC2, OP_FEATURE_STREAM,
     OP_FEATURE_V2, OP_PING, OP_STREAM, TransferEntry,
 };
+pub use framing::{OP_FEATURE_FLUSH_ROOT, OP_FLUSH_ROOT};
 #[cfg(unix)]
 pub use unix::UnixSocketDialer;
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::OsString;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// Result of probing whether a peer supports protocol v2.
+pub enum NegotiationOutcome {
+    /// The peer replied to versioned PING using the v1 one-byte reply.
+    V1Peer,
+    /// The peer supports v2 and returned its feature bitmask.
+    V2 {
+        /// Feature bitmask returned by the peer's versioned PING.
+        features: u8,
+    },
+}
+#[derive(Debug)]
+/// Failure while negotiating protocol features with a peer.
+pub enum NegotiationError {
+    /// The endpoint could not be dialed.
+    Dial(anyhow::Error),
+    /// The negotiation budget expired or could not be represented.
+    Deadline(anyhow::Error),
+    /// The peer returned neither a valid v1 nor v2 PING reply.
+    MalformedReply(Vec<u8>),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Readiness derived from the capabilities advertised by a peer.
+pub struct GuestReadiness {
+    /// The peer advertises v2 and the FLUSH_ROOT capability.
+    pub flush_ready: bool,
+    /// The peer advertises v2 and the EXEC2 capability.
+    pub exec2_ready: bool,
+}
+impl GuestReadiness {
+    /// Build readiness flags from a successful feature negotiation.
+    pub fn from_negotiation(outcome: &NegotiationOutcome) -> Self {
+        let bits = match outcome {
+            NegotiationOutcome::V1Peer => 0,
+            NegotiationOutcome::V2 { features } => *features,
+        };
+        Self {
+            flush_ready: bits & (OP_FEATURE_V2 | OP_FEATURE_FLUSH_ROOT)
+                == (OP_FEATURE_V2 | OP_FEATURE_FLUSH_ROOT),
+            exec2_ready: bits & (OP_FEATURE_V2 | OP_FEATURE_EXEC2)
+                == (OP_FEATURE_V2 | OP_FEATURE_EXEC2),
+        }
+    }
+}
+#[derive(Debug)]
+/// Typed outcomes for a bounded FLUSH_ROOT request.
+pub enum FlushRootError {
+    /// The peer did not advertise v2 and FLUSH_ROOT support.
+    UnsupportedFeature,
+    /// The endpoint or protocol exchange failed before the deadline.
+    Transport(anyhow::Error),
+    /// The total operation budget expired.
+    Deadline,
+    /// The peer returned a reply other than the one-byte FLUSH_ROOT ack.
+    WrongReply(Vec<u8>),
+}
+
+impl std::fmt::Display for FlushRootError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedFeature => formatter.write_str("peer does not support FLUSH_ROOT"),
+            Self::Transport(error) => write!(formatter, "FLUSH_ROOT transport error: {error}"),
+            Self::Deadline => formatter.write_str("FLUSH_ROOT deadline exceeded"),
+            Self::WrongReply(reply) => write!(formatter, "unexpected FLUSH_ROOT reply: {reply:?}"),
+        }
+    }
+}
+
+impl std::error::Error for FlushRootError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// Bounded exec/probe budgets, mirroring vmcrate's `ExecLimits` so the
 /// fail-closed verdicts stay identical on both sides of the wire.
@@ -69,6 +150,50 @@ pub struct ExecLimits {
     pub max_stdout_bytes: usize,
     /// Cap on returned stderr; larger replies fail closed.
     pub max_stderr_bytes: usize,
+}
+
+/// Negotiate and acknowledge guest root flush on this already-connected
+/// stream under the given absolute deadline. No reconnect, fallback, or
+/// identity check is performed. Callers that require peer authentication
+/// must bracket this call with their own observations of the same stream.
+pub fn flush_root_on_stream<S: ByteStream>(
+    stream: &mut S,
+    deadline: Instant,
+) -> std::result::Result<(), FlushRootError> {
+    let features = framing::write_frame(stream, &[OP_PING, 2], deadline)
+        .and_then(|()| framing::read_frame_bounded(stream, deadline, 2))
+        .map_err(|e| {
+            if Instant::now() >= deadline {
+                FlushRootError::Deadline
+            } else {
+                FlushRootError::Transport(e)
+            }
+        })?;
+    if features.len() != 2
+        || features[0] != OP_PING
+        || features[1] & (OP_FEATURE_V2 | OP_FEATURE_FLUSH_ROOT)
+            != (OP_FEATURE_V2 | OP_FEATURE_FLUSH_ROOT)
+    {
+        return Err(FlushRootError::UnsupportedFeature);
+    }
+    framing::write_frame(stream, &[OP_FLUSH_ROOT], deadline).map_err(|e| {
+        if Instant::now() >= deadline {
+            FlushRootError::Deadline
+        } else {
+            FlushRootError::Transport(e)
+        }
+    })?;
+    let reply = framing::read_frame_bounded(stream, deadline, 1024).map_err(|e| {
+        if Instant::now() >= deadline {
+            FlushRootError::Deadline
+        } else {
+            FlushRootError::Transport(e)
+        }
+    })?;
+    if reply != [OP_FLUSH_ROOT] {
+        return Err(FlushRootError::WrongReply(reply));
+    }
+    Ok(())
 }
 
 /// Bounded guest exec/probe channel speaking protocol v1 over any
@@ -102,6 +227,35 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
             "unexpected serial RPC reply opcode 0x{:02X} for ping",
             response.first().copied().unwrap_or(0)
         );
+    }
+
+    /// Probe the endpoint and distinguish v1 peers from v2 peers with features.
+    pub fn negotiate(
+        &self,
+        budget: Duration,
+    ) -> std::result::Result<NegotiationOutcome, NegotiationError> {
+        let deadline = deadline_after(budget, "serial RPC probe budget is out of range")
+            .map_err(NegotiationError::Deadline)?;
+        let mut stream = self
+            .dialer
+            .dial(deadline)
+            .map_err(|e| NegotiationError::Dial(e.into()))?;
+        let response = exchange(&mut stream, &[OP_PING, 2], deadline).map_err(|e| {
+            if Instant::now() >= deadline {
+                NegotiationError::Deadline(e)
+            } else {
+                NegotiationError::Dial(e)
+            }
+        })?;
+        if response == [OP_PING] {
+            return Ok(NegotiationOutcome::V1Peer);
+        }
+        if response.len() == 2 && response[0] == OP_PING && response[1] & OP_FEATURE_V2 != 0 {
+            return Ok(NegotiationOutcome::V2 {
+                features: response[1],
+            });
+        }
+        Err(NegotiationError::MalformedReply(response))
     }
 
     /// Bounded guest exec: argv and optional stdin in, exit status plus
@@ -144,6 +298,38 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
         Ok(response[1])
     }
 
+    /// Collect optional Linux guest counters, sharing one budget for the
+    /// feature probe and request on one connection. Older peers are not sent STATS.
+    pub fn guest_stats(&self, budget: Duration) -> Result<Option<stats::GuestStats>> {
+        let deadline = deadline_after(budget, "guest stats timeout is out of range")?;
+        let mut stream = self.dialer.dial(deadline)?;
+        framing::write_frame(&mut stream, &[OP_PING, 2], deadline)?;
+        let response = framing::read_frame_bounded(&mut stream, deadline, 2)?;
+        if response == [OP_PING] {
+            return Ok(None);
+        }
+        if response.len() != 2 || response[0] != OP_PING || response[1] & OP_FEATURE_V2 == 0 {
+            bail!("malformed versioned serial RPC PING reply");
+        }
+        if response[1] & stats::FEATURE_STATS == 0 {
+            return Ok(None);
+        }
+        framing::write_frame(&mut stream, &[stats::OP_STATS], deadline)?;
+        let response = framing::read_frame_bounded(&mut stream, deadline, stats::REPLY_LEN)?;
+        stats::GuestStats::decode(&response).map(Some)
+    }
+
+    /// Negotiate and acknowledge guest root flush on one connection and budget.
+    pub fn flush_root(&self, budget: Duration) -> std::result::Result<(), FlushRootError> {
+        let deadline = deadline_after(budget, "guest flush timeout is out of range")
+            .map_err(FlushRootError::Transport)?;
+        let mut stream = self
+            .dialer
+            .dial(deadline)
+            .map_err(|e| FlushRootError::Transport(e.into()))?;
+        flush_root_on_stream(&mut stream, deadline)
+    }
+
     /// Run EXEC2. `deadline` is an absolute Unix wall-clock deadline used by
     /// the guest; the host exchange remains bounded to one day.
     pub fn exec2(
@@ -151,6 +337,20 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
         argv: &[OsString],
         stdin: Option<&[u8]>,
         deadline: SystemTime,
+    ) -> Result<ExecOutcome> {
+        self.exec2_with_budget(argv, stdin, deadline, Duration::from_secs(86400))
+    }
+
+    /// Run EXEC2 with a separate host-side exchange budget.
+    ///
+    /// `deadline` is sent to the guest as an absolute Unix epoch deadline;
+    /// `budget` bounds the host's dial and exchange, capped at one day.
+    pub fn exec2_with_budget(
+        &self,
+        argv: &[OsString],
+        stdin: Option<&[u8]>,
+        deadline: SystemTime,
+        budget: Duration,
     ) -> Result<ExecOutcome> {
         if argv.is_empty() {
             bail!("guest command argv must not be empty");
@@ -163,7 +363,7 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
             .map_err(|_| anyhow!("EXEC2 deadline is out of range"))?;
         let request = framing::build_exec2_request(argv, stdin.unwrap_or(&[]), deadline_ms)?;
         let host_deadline = deadline_after(
-            Duration::from_secs(86400),
+            budget.min(Duration::from_secs(86400)),
             "serial RPC timeout is out of range",
         )?;
         let mut stream = self.dialer.dial(host_deadline)?;

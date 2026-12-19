@@ -136,7 +136,10 @@ fn deadline_ms(from_now: Duration) -> u64 {
 fn native_agent_answers_ping_v1_and_v2_identically_to_the_relay() {
     let mut agent = VmAgent::start();
     assert_eq!(agent.exchange(&[OP_PING]), vec![OP_PING]);
-    assert_eq!(agent.exchange(&[OP_PING, 2]), vec![OP_PING, 0x0D]);
+    assert_eq!(
+        agent.exchange(&[OP_PING, 2]),
+        vec![OP_PING, guest_agent::OP_FEATURES]
+    );
     // PING with a body is refused, and the loop keeps serving.
     let error = agent.exchange(&[OP_PING, 3]);
     assert_eq!(error[0], OP_ERROR);

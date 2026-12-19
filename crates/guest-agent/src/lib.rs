@@ -33,7 +33,7 @@
 //!
 //! # Semantics (mirroring relay v2.0)
 //!
-//! - `PING` `0x50` -> `0x50`; versioned PING `0x50 0x02` -> `0x50 0x0D`
+//! - `PING` `0x50` -> `0x50`; versioned PING `0x50 0x02` -> `0x50 <features>`
 //!   (feature mask: base v2 | CANCEL | EXEC2; STREAM is not advertised) —
 //!   identical to the relay, so the feature mask is advertised by both
 //!   peers.
@@ -88,6 +88,8 @@ pub mod forward;
 #[cfg(unix)]
 pub mod hypervsock;
 pub mod pid1;
+#[cfg(any(target_os = "linux", test))]
+mod stats;
 pub mod transfer;
 pub mod vsock;
 
@@ -100,9 +102,15 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 
-/// The versioned-PING feature bitmask advertised by this agent — identical
-/// to relay v2.0 (`0x0D`: base v2, CANCEL, EXEC2; STREAM is not advertised).
-pub const OP_FEATURES: u8 = OP_FEATURE_V2 | OP_FEATURE_CANCEL | OP_FEATURE_EXEC2;
+/// The versioned-PING feature mask. Linux adds optional guest stats.
+pub const OP_FEATURES: u8 = OP_FEATURE_V2
+    | OP_FEATURE_CANCEL
+    | OP_FEATURE_EXEC2
+    | if cfg!(target_os = "linux") {
+        micro_rpc::stats::FEATURE_STATS | framing::OP_FEATURE_FLUSH_ROOT
+    } else {
+        0
+    };
 /// EXEC reply overhead (opcode byte + three u32 fields); child output and
 /// the EXPORT_DIFF snapshot reply are capped so one reply always fits a
 /// single frame (`cap + overhead <= MAX_FRAME_BYTES`).
@@ -175,6 +183,26 @@ impl Agent {
                 } else {
                     Err(Rejection::Refused("PING carries a body".into()))
                 }
+            }
+            #[cfg(target_os = "linux")]
+            micro_rpc::stats::OP_STATS => {
+                if payload.len() != 1 {
+                    return Err(Rejection::Refused("STATS carries a body".into()));
+                }
+                Ok(stats::collect().encode())
+            }
+            #[cfg(target_os = "linux")]
+            framing::OP_FLUSH_ROOT => {
+                use std::os::fd::AsRawFd as _;
+                if payload.len() != 1 {
+                    return Err(Rejection::Refused("FLUSH_ROOT carries a body".into()));
+                }
+                let root = std::fs::File::open("/").map_err(refused)?;
+                // SAFETY: the open descriptor remains valid through syncfs.
+                if unsafe { libc::syncfs(root.as_raw_fd()) } != 0 {
+                    return Err(refused(io::Error::last_os_error()));
+                }
+                Ok(vec![framing::OP_FLUSH_ROOT])
             }
             OP_EXEC => {
                 let (argv, stdin_bytes) = framing::parse_exec_body(payload).map_err(refused)?;

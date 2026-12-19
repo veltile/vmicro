@@ -8,9 +8,10 @@
 - vmcrate does **not** depend on vmicro as a Rust crate. It consumes a
   pinned external `vmicro` binary through a thin `backends/micro.rs`
   adapter, which invokes it for each operation.
-- vmcrate pins the binary by checksum via a `MICRO_BIN` config key (the
-  pattern of the removed `OPENVMM_BIN`). A missing/mismatched binary or an
-  unexpected exit code fails closed.
+- `MICRO_BIN` selects the runtime. When `VMCRATE_MICRO_SHA256` is configured,
+  vmcrate checks a trusted expected SHA-256 against the resolved file before
+  invocation. The runtime's own version response is not proof of integrity.
+  With no configured expectation, local developer invocation is unverified.
 - All session policy (run tokens, secret providers, wall-clock run budget,
   egress gating) stays host-side in vmcrate; vmicro never receives or
   proxies credentials.
@@ -29,14 +30,63 @@ per verb.
 | Verb | Signature (draft) | Effect | Stdout (draft) |
 |---|---|---|---|
 | `spawn` | `vmicro spawn` (JSON spec on stdin) | Boot a microVM from a spec (image, resources, per-VM control socket path, guest agent asset) | VM id + control socket path (one line) |
-| `exec` | `vmicro exec --name <name> [--timeout-ms N] -- <argv...>` | Run one command in the guest over the serial control channel (protocol v1 EXEC) | guest stdout as raw bytes; guest stderr goes to vmicro's stderr |
+| `exec` | `vmicro exec --name <name> [--owner ID --attempt <32-hex>] [--timeout-ms N] -- <argv...>` | Run one command in the guest over the serial control channel. A bound exec requires confirmed runtime identity and v2 EXEC2 | guest stdout as raw bytes; guest stderr goes to vmicro's stderr |
+| `stats` | `vmicro stats --name <name> [--owner ID --attempt <32-hex>]` | Read optional guest metrics; a bound sample is discarded if runtime identity is unconfirmed or changes during the request | JSON schema v1 with status and optional sample |
 | `copy-in` | `vmicro copy-in --name <name> --src DIR --dst /workspace` | Copy regular files into guest `/workspace` after host path policy checks; dotfiles are refused unconditionally by both peers in v1 | none |
 | `export-diff` | `vmicro export-diff --name <name> --out FILE.tar` | Export a full `/workspace` snapshot as ustar (v1; true diff later) | none |
-| `stop` | `vmicro stop --name <name>` | Terminate the instance process group, then remove its metadata and socket | nothing |
-| `status` | `vmicro status --name <name>` | Report instance liveness | JSON `{name,state,pid,image}` |
+| `stop` | `vmicro stop --name <name> [--generation <hex>] [--attempt <32-hex>] [--owner ID] [--flush-guest]` | Confirm ownership, stop, and publish a stop receipt before the runner removes the runtime marker | nothing |
+| `purge` | `vmicro purge --name <name> --generation <hex> [--attempt <32-hex>] [--owner ID] [--disk-id ID] [--flush-guest]` | Confirm ownership, stop, and recheck ownership under the lifecycle lock before removing the instance directory | nothing |
+| `status` | `vmicro status --name <name> [--read-only]` | Report instance liveness and negotiated agent capabilities | JSON `{schema_version,name,state,pid,image,agent[,generation]}` |
+| `image add` | `vmicro image add --path DIR [--digest sha256:<hex>]` | Publish a local bundle (`vmlinux` + `rootfs.ext4`) as the content-addressed store object `$STATE_DIR/images/objects/<hex>` and record it in `$STATE_DIR/images/manifest.json` under its canonical digest; the bytes are hashed while they stream into a private staging copy, and a disagreeing `--digest` expectation is refused, never overridden. Re-adding identical bytes is idempotent and prints the same digest; before success, an existing store object is re-hashed. If it no longer matches its published digest, add refuses with exit `2` and changes nothing: the previous bytes are preserved, with no overwrite or rebind | the canonical digest (one line) |
+| `image resolve` | `vmicro image resolve --digest sha256:<hex>` | Print the recorded store object for a digest after re-hashing it: the object must still hold the published bytes. A legacy record pointing at an arbitrary user path is refused with a re-registration pointer | the store object path (one line) |
+
+`image resolve` never creates the state directory, takes a lock, or appends
+`vmicro.log`. An unknown digest exits `1`; malformed input, an unreadable
+manifest, or a refused `image add` exits `2`.
+
+The canonical bundle digest is content-addressed: `sha256:` hex of
+`"vmicro-image-v1"` followed by, in this fixed order, `vmlinux` then
+`rootfs.ext4`, each length-framed as `u64 little-endian byte count` plus the
+raw file bytes. Identical bundle bytes at different paths map to one digest
+and one store object; a digest is never re-pointed at an ad-hoc user path,
+and manifest writes go through a bounded cross-process lock plus an atomic
+same-directory rename (a stale lock file is removed by an administrator,
+never stolen).
 
 All verbs are idempotent where the semantics allow it (`stop` on a stopped
 VM succeeds; `status` on an unknown id fails).
+
+During `exec` negotiation, the host distinguishes an unreachable agent from an
+old peer: an unreachable agent is a failure, while an old peer falls back to
+v1 exec. Exit codes are unchanged.
+
+Stats and `status --read-only` resolve configuration without creating the state
+directory or appending `vmicro.log`. Plain `status` retains the original logging
+behavior for compatibility.
+
+Status schema v2 reports `running` after successful protocol negotiation, and
+`stopped` only when the recorded PID does not exist. An existing PID with
+no guest response yields `agent_unreachable`; an indeterminate process
+probe yields `process_unknown`. These observations have exit code 0 but
+do not indicate readiness. Only a missing record returns the structured
+`absent` state (exit 129). Other read or validation failures return
+`record_error` (exit 2). A legacy unstructured or ambiguous 129 is
+not evidence of absence or a safe reason to spawn a replacement.
+
+The status `agent` object reports the negotiated peer and capabilities. A v1
+peer is reported as `{"peer":"v1","exec2":false,"flush":false}`. A v2
+peer includes its feature byte as lowercase hex in `features`, plus boolean
+`exec2` and `flush` readiness derived from the advertised EXEC2 and FLUSH_ROOT
+bits. A reachable malformed peer is reported as `peer:"malformed"` with both
+capabilities false. A PING alone never implies either capability. The object
+is additive within schema v2 so older consumers can ignore it.
+
+`exec --timeout-ms` is one monotonic host budget covering negotiation and the
+subsequent v1 or v2 exchange. Negotiation consumes the first part; only its
+remaining time is passed to the command exchange. V2 EXEC2 also carries the
+corresponding guest deadline, while a host-side exchange bound remains in
+force. A v1 peer falls back to v1 EXEC. A v2 peer that omits EXEC2 is refused.
+
 
 ## Instance registry and socket layout
 
@@ -48,7 +98,27 @@ VM succeeds; `status` on an unknown id fails).
 bridge socket path). Specify exactly one of `image` or the pair `kernel` and
 `rootfs`. `image` is a directory containing `vmlinux` and `rootfs.ext4`; both
 files must exist. `initrd` and `overlay` are optional paths. `vsock_port_id`
-is optional and defaults to 1024.
+is optional and defaults to 1024. `generation` is optional: up to 64 hex
+digits binding this spawn to a caller-held identity. Absent means the
+runtime generates one; present but invalid refuses the spawn.
+`attempt_id` is optional and must be exactly 32 hex characters when present.
+vmcrate mints one for every start attempt, including resume; it distinguishes
+runs that reuse the same generation and is persisted in the runtime record.
+`image_digest` is optional and must be `sha256:` followed by exactly 64
+lowercase hexadecimal characters. With the `image` bundle form, vmicro
+rehashes `vmlinux` and `rootfs.ext4` using the canonical `vmicro-image-v1`
+recipe and verifies the digest before any provider side effect. A mismatch
+refuses with an image-bytes error. Pinning with explicit `kernel` and
+`rootfs` paths is refused because they do not identify a canonical bundle.
+Omitting the digest preserves trusted local path behavior. `generation` and
+`owner_run_id` are also passed through to the VZ helper. `intent` is `create`
+or `resume` (default `create`). `create` may materialize a new overlay.
+`resume` requires an existing nonempty overlay and its `disk.json`; it never
+clones a replacement. Optional `disk_id` binds resume to a 32-character
+lowercase hex disk identifier. The VZ helper records `disk_id` and
+`image_digest` in `<root>/<name>/disk.json`.
+vmcrate must pass `--generation` when stopping an instance whose lifecycle
+is bound to a generation.
 
 Example:
 
@@ -61,14 +131,13 @@ Example:
 `{ "port": 2375, "guest_socket": "/run/service.sock" }` entries.
 Forward ports must be 1025–65535, unique, and guest socket paths absolute;
 port 1024 is reserved for the control channel. Invalid entries fail closed.
-Both fields are retained in `instance.json`. Guest forwarding is performed
-by vmagent after its control channel starts; it listens on each vsock port
-and bridges to the in-guest Unix socket. Each listener supports up to eight
-simultaneous connections; excess connections are closed. Local socket dial
-failures close only that connection. The VZ Swift helper spec remains
-unchanged. Firecracker and Hyper-V currently retain the metadata but do not
-translate forwards into their boot command lines, so forwarding is
-implemented in vmagent but is not yet activated by those providers.
+`owner_run_id` is retained in `instance.json`. Firecracker refuses a non-empty
+`forwards` list before resolving or pinning the image. VZ refuses non-empty
+lists before launching its helper. Hyper-V retains forward metadata but does
+not activate forwarding. The guest agent implements bridges from vsock to
+guest Unix sockets after the control channel starts. Each listener supports up
+to eight simultaneous connections; excess connections are closed. Local socket
+dial failures close only that connection.
 
 On macOS, vmicro resolves image paths and exec-replaces itself with the
 configured `vz-micro` runtime. Config discovery checks `VMICRO_CONFIG`, then
@@ -97,13 +166,26 @@ changes command success or output behavior.
 On Linux, `spawn` selects Firecracker when `fc_bin` is configured in
 `config.toml` or `VMICRO_FC_BIN` is set. `fc_jailer` / `VMICRO_FC_JAILER`
 select the jailer; absent values use `firecracker` and `jailer` from PATH.
-`ip` and `mkfs.ext4` must also be available on PATH. `fc_uid` and `fc_gid`
-select the jailer identity (default 1000). The jailer default seccomp filter
-remains enabled. The provider creates/reuses `vmicro-<name>` as a separate
-network namespace, a 2 GiB ext4 writable workspace disk, and boots the
-configured `vmlinux` with a read-only rootfs and writable workspace virtio
-drives plus virtio-vsock. The guest PID-1 mounts `/dev/vdb` at `/workspace`
-when present; failure is logged and boot continues.
+`mkfs.ext4` must also be available on PATH. `fc_uid` and `fc_gid` select the
+jailer identity (default 1000). The jailer default seccomp filter remains
+enabled. The provider does not configure a NIC or create or join a host
+network namespace. It creates a 2 GiB ext4 writable workspace disk and boots
+`vmlinux` with a read-only rootfs, a writable workspace virtio drive and
+virtio-vsock. The guest PID-1 mounts `/dev/vdb` at `/workspace` when present;
+failure is logged and boot continues.
+
+Linux also accepts the existing optional `attempt_id`, `disk_id`,
+`image_digest`, and `vsock_port_id` spawn fields; they remain optional for
+backward compatibility. Each attempt uses a jail under
+`<state_dir>/firecracker/<attempt_id>/root`; vmicro generates an attempt ID
+when omitted. Create refuses an existing workspace and formats the new disk
+once, publishing `{disk_id,digest}` to `<state_dir>/<name>/disk.json`. Resume
+requires that disk and metadata, verifies both identity values before provider
+side effects, and opens the disk without truncating or formatting it. If
+`disk_id` is omitted on create, vmicro binds it to the generated attempt ID.
+The recorded digest is `image_digest` when supplied, otherwise the locally
+computed bundle digest (or `unverified-local-image` for explicit unpinned
+kernel/rootfs paths).
 
 The registry socket path is the Firecracker host-side vsock UDS
 `<state_dir>/fc-vsock-<name>`. Per the **firecracker vsock protocol
@@ -114,8 +196,9 @@ REQUEST and RESPONSE carry a 24-byte little-endian
 `{src_cid:u64,dst_cid:u64,src_port:u32,dst_port:u32}` payload; after RESPONSE,
 RW payloads form the byte stream and may be split across packets. This framing
 has unit coverage against an equivalent fake peer, but is **implemented**
-only; it is not live-verified on a Firecracker host. Stop terminates the
-jailer process and removes the network namespace.
+only; it is not live-verified on a Firecracker host. Stop does not manage
+host network namespaces. Any namespace left by an older build is neither
+adopted nor removed.
 
 ### Windows Hyper-V provider
 
@@ -161,8 +244,114 @@ exhaustion, falls back to console stdio serving instead of exiting — as
 PID 1 it never dies on a dial failure.
 
 The registry root is `$VMICRO_STATE_DIR` when set, otherwise `/tmp/vmicro`.
+The VZ helper claims the name at `<root>/reservations/<name>.json` before disk
+or socket setup. Schema 2 stores a unique `claim_id` and a nested binding
+containing name, generation, owner_run_id, attempt_id and disk_id where
+applicable. Create allocates its disk_id before cloning; resume reserves the
+expected disk_id and the attached disk must match it. Claim inspection, marker
+publication and claim release use the shared per-name lifecycle lock. Only
+the creator's exact claim can be released; an interrupted or uncertain create
+retains its evidence. Flat generation-only claims are not upgraded or
+released by the VZ helper. Linux/Windows provider reservation adoption is
+separate work.
+
+The VZ instance marker records the disk and the spawn_claim_id independently
+from the caller; a bound stop checks the committed marker, disk and process
+birth before acting. A schema-v2 status can include observed `attempt_id` and
+`disk_id` after rechecking the same process and marker. Missing fields never
+prove that an expected attempt was observed. With a pending claim and no
+marker the runtime remains `process_unknown`, not `absent`. For an independently
+validated schema-2 reservation, status can add `pending_spawn` v1 with
+`name`, `owner_run_id`, `generation`, `attempt_id`, and nullable `disk_id`.
+An already-visible marker must match that reservation, including its claim ID.
+The top-level state remains `process_unknown`, with exit 0 and no asserted
+runtime identity. Old, unreadable or inconsistent claims carry no such
+metadata. A caller may wait within the original startup deadline after
+matching the exact pending binding against its persisted attempt; this is
+not absence, runtime readiness, or permission for a guest operation.
+
+Records also carry optional `proc_start` process identity: Linux stores the
+`/proc/<pid>/stat` start-time tick count and macOS stores nanoseconds since the
+epoch. Tokens are platform-local and never compared across platforms. Live
+legacy records without a token require manual reconciliation. A confirmed
+bound stop writes schema-1 evidence to `<root>/receipts/<name>/<attempt>.json`.
+A separate `<root>/receipts/<name>/resume.json` points to the last completed
+attempt for **historical disk resume only**. The reference is followed only
+to the corresponding scoped receipt, which is checked against name, owner,
+generation and disk. A resume requires a fresh attempt and an absent runtime
+marker and reservation. The VZ helper rechecks the receipt and the named
+overlay while holding the same lifecycle lock used for its new claim.
+The reference never grants stop or purge; the current reference can
+veto purge using a historical exact receipt. A modern purge with an absent
+marker also refuses while a reservation is outstanding. Existing flat `<root>/receipts/<name>.json` files remain in place.
+They may prove their recorded exact attempt; without an attempt they are
+generation-only legacy evidence. A partial modern publication cannot fall
+back to the older flat receipt for resume.
+
+VZ helper terminal checkpoints with an attempt use
+`<root>/terminals/<name>/<attempt>.json`. Another attempt's terminal event
+is never substituted; missing proof leaves helper cleanup unconfirmed.
+A strictly matching flat checkpoint is readable during upgrade. The host
+runner remains the sole source of guest flush confirmation. A `stop --attempt`
+retry needs its own receipt, the supplied owner/generation, and flush
+`confirmed` when `--flush-guest` is requested. An absent-marker replay does
+not release an outstanding reservation from generation-only evidence.
+Unknown/invalid evidence preserves the data and refuses the operation.
+Lifecycle locks remain outside the instance directory under
+`<root>/locks/<name>.lifecycle`. On Unix, the runner synchronizes the receipt
+payload before atomic publication and synchronizes its parent directories
+up to the existing state root. An exact receipt is synchronized before the
+resume reference, and both checkpoints must succeed before runner cleanup.
+The VZ helper likewise synchronizes its terminal payload and parent
+directories, retaining the exclusive publication. It verifies the proof again
+before its own marker/socket cleanup. A failed sync does not roll back any
+already-visible evidence; the writer re-synchronizes existing matching proof
+rather than treating visibility as success. I/O errors abort the current
+cleanup, preserving the remaining metadata. This is a filesystem checkpoint,
+not a guarantee against electrical power loss or data loss on other filesystems.
+Windows does not yet claim the same parent-directory durability. Reservation
+reconciliation, missing-marker recovery, slot reuse with retained evidence,
+and partial-purge recovery are separate work.
+
+The ownership boundary is shared by spawn-resume validation, stop, and purge.
+Ownership comes from runtime metadata or a matching receipt; a missing marker
+alone never permits mutation. Purge rechecks owner and disk identity under the
+external lock and checks `disk.json` whenever the instance directory exists.
+Absent or mismatched proof refuses while preserving files. Names `locks`,
+`receipts`, `images`, `reservations`, and `terminals` are reserved service names.
+
+#### Lifecycle proof decisions
+
+Proof validation has four explicit outcomes: `Valid` permits the matching
+transition, `Missing` means no record or receipt proves ownership, `Invalid`
+means a recorded identity disagrees with the requested owner, generation,
+attempt, or disk, and `Unknown` means an artifact is corrupt or cannot be
+interpreted. Only `Valid` can proceed. Create proceeds only for an empty slot;
+resume requires a matching proof and disk; stop requires a matching record or
+receipt; purge requires matching ownership and disk proof. The observable
+interruption states are: before publication (reservation only) refuses stop
+and purge; after stop publication (receipt present, marker removed) can
+acknowledge stop and can purge only with matching proof; partial purge and
+corrupt artifacts remain unknown and are preserved. A finished process is
+classified as finished and is never signaled.
+
+Receipt JSON uses this shape (the owner field is omitted when unknown):
+
+```json
+{"name":"demo","owner_run_id":"run-1","disk_id":"0123456789abcdef0123456789abcdef","attempt_id":"0123456789abcdef0123456789abcdef","generation":"aaaa1111bbbb","stopped_unix":1700000000,"flush":"confirmed","schema":1}
+```
+
+Guest access (exec, stats, copy-in, export-diff) is transport-parametric:
+unix hosts dial the control socket, windows hosts dial the Hyper-V named
+pipe — one shared code path over the platform dialer, no `not(linux)`
+shortcut for unix. `vmicro stop` on windows tears down Hyper-V instances
+through their provider; a record without a Hyper-V binding refuses before
+any effect. An unconfirmed teardown (signal sent, death unproven) keeps
+the record for reconciliation on every platform.
+
 Each instance has `<root>/<name>/instance.json` containing `pid`,
-`socket_path`, `image`, and `created_unix`; its running agent socket is
+`socket_path`, `image`, `created_unix`, and (for spawns since the
+generation binding) an optional `generation`; its running agent socket is
 `<root>/<name>/relay.sock`. Names are limited to 1–128 ASCII letters, digits,
 dot, underscore, and hyphen, excluding `.` and `..`.
 
@@ -174,9 +363,13 @@ request per connection; the host bounds every exchange.
 
 ## Exit codes
 
-`exec` uses v1 EXEC even when a peer could advertise EXEC2. Its default host
-exchange deadline is 300 seconds and `--timeout-ms` overrides it; v1 has no
-guest-side deadline. For `exec`, vmicro returns the guest command's exit code when it is in
+`exec` defaults to a 300-second budget; `--timeout-ms` overrides it. The
+budget covers stdin collection and setup. When the agent advertises EXEC2,
+vmicro forwards the remaining budget as its absolute deadline; otherwise it
+bounds the v1 EXEC host exchange by the remainder. EXEC2's Unix epoch deadline
+depends on host and guest clocks being close, so clock skew can shorten or
+extend the guest's effective runtime. v1 bounds the host wait but cannot stop a
+guest command. For `exec`, vmicro returns the guest command's exit code when it is in
 `0..=125`. Codes `126..=130` are reserved for transport/tool errors:
 
 | Code | Meaning |
@@ -199,6 +392,11 @@ implemented, verbs exit `2`; clap usage errors also exit `2`.
   vmicro does not require UTF-8.
 - `copy-in` and `export-diff` use bounded v2 frames; each file blob is at
   most 6 MiB and each complete frame remains at most 8 MiB.
+- `export-diff` validates every path and ustar name before touching the
+  destination, writes the archive to a same-directory temporary file, calls
+  `fsync` (`sync_all`), then atomically renames it into place. Any failure
+  before publication removes the temporary file and leaves the previous
+  destination byte-identical.
 - `vmicro --version` prints `vmicro <semver> sha256-<hex>`, where the digest
   is SHA-256 of the running vmicro binary. Consumers pin both values.
 
@@ -240,3 +438,19 @@ VZ host was available. The earlier spawn-to-PING (~0.2 s) and exec round-trip
 (4 ms) observations belong to an earlier measured run; today's only new
 timing measurement is stop at 109 ms.
 
+
+### VZ project stop and disk flushing
+
+On macOS, `project_flush` is true only after a bounded helper capabilities
+handshake confirms schema version 1 and owner-generation support. The helper
+also advertises `process_identity`, `disk_id`, and `intent`. Linux reports
+false for the VZ project contract. A stop without `--flush-guest` skips only
+the flush; it still enforces identity and generation checks.
+accepts `stop --name NAME --generation HEX --flush-guest`. It validates the
+record generation, requires the guest to advertise `FLUSH_ROOT` (feature
+bit `0x20`), and sends the one-byte request `F`. A Linux agent replies with
+`F` only after `syncfs` on the root filesystem succeeds. This exchange has
+a four-second host deadline. A failed or unsupported flush performs no
+stop and leaves the runtime record intact. Stop still revalidates generation
+independently before signaling. This does not shut down guest applications
+or flush any separate guest-mounted volume.

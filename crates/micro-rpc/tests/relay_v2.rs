@@ -107,6 +107,7 @@ fn python_relay_v2_client_interop() {
     let relay = Relay::start();
     let rpc = relay.client();
     assert_eq!(rpc.probe_features(Duration::from_secs(2)).unwrap(), 0x0d);
+    assert!(rpc.guest_stats(Duration::from_secs(2)).unwrap().is_none());
     let input: Vec<u8> = (0..=255).cycle().take(8192).collect();
     let out = rpc
         .exec2(
