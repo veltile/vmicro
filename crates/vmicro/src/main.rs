@@ -1802,12 +1802,11 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         }
     };
     let attempt_id = spec.attempt_id.clone().unwrap_or_else(|| {
-        format!(
-            "{:032x}",
+        mint_attempt_id(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_nanos()
+                .as_nanos(),
         )
     });
     let disk_id = spec.disk_id.clone().unwrap_or_else(|| attempt_id.clone());
@@ -1852,7 +1851,7 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             intent: spec.intent.clone(),
             disk_id: disk_id.clone(),
             digest,
-            attempt_id: attempt_id.clone(),
+            jail_id: jail_short_id(&attempt_id),
             port: spec.vsock_port_id.unwrap_or(1024),
             cid,
         },
@@ -4154,7 +4153,7 @@ fn firecracker_terminal_evidence(
     // the configuration still names it.
     let exec = firecracker::exec_file_name(&firecracker_configured_bin(paths))
         .map_err(|_| "configured firecracker binary has no jail directory name")?;
-    let socket = firecracker::api_socket_path(&paths.state_dir, &exec, attempt)
+    let socket = firecracker::api_socket_path(&paths.state_dir, &exec, &jail_short_id(attempt))
         .map_err(|_| "attempt binding is invalid")?;
     let pid_gone = process_confirmed_dead(instance.pid as i32);
     firecracker::terminal_stop_evidence(pid_gone, firecracker::probe_api_socket(&socket))
@@ -4797,6 +4796,24 @@ fn sha256_hex(input: &[u8]) -> String {
     state.finish_hex()
 }
 
+/// A spawn attempt id: 32 lowercase hex digits of the minting timestamp.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn mint_attempt_id(nanos: u128) -> String {
+    format!("{nanos:032x}")
+}
+
+/// The jail id for an attempt: the first 16 lowercase hex characters of
+/// SHA-256 over the attempt id's bytes (a spawn always feeds the 32 ASCII
+/// hex digits of a minted or operator-chosen attempt id). The jail
+/// directory and the jailer's `--id` therefore depend on ALL 32 hex digits
+/// of the attempt id: ids that share a prefix — an operator's fixed
+/// `b17eb00b5eedc0ffee…` series, or the 16 zero digits every auto-minted
+/// id starts with — still map to different jails.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn jail_short_id(attempt_id: &str) -> String {
+    sha256_hex(attempt_id.as_bytes())[..16].to_string()
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -4808,8 +4825,8 @@ mod tests {
     use super::{
         Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput,
         firecracker_helper_capability_fields, forwarded_cmdline, helper_capability_fields,
-        hyperv_powershell, resolve_spawn_spec, sha256_hex, stopped_state_for_record,
-        validate_forwards, version_line, write_stop_receipt,
+        hyperv_powershell, jail_short_id, mint_attempt_id, resolve_spawn_spec, sha256_hex,
+        stopped_state_for_record, validate_forwards, version_line, write_stop_receipt,
     };
 
     /// A gone pid is a confirmed stop only for records whose identity can
@@ -5433,6 +5450,67 @@ mod tests {
                 .collect(),
         ] {
             assert!(validate_forwards(&bad).is_err());
+        }
+    }
+
+    /// F1: the jail id depends on ALL 32 hex digits of the attempt id —
+    /// the first 16 lowercase hex characters of SHA-256 over the attempt
+    /// id's bytes. The expected values were pinned with an independent
+    /// tool (`printf '%s' <id> | shasum -a 256`), never the code under
+    /// test: two ids that share the lab's fixed 24-digit operator prefix,
+    /// and two timestamp-shaped ids, must hash to DIFFERENT jail ids.
+    #[test]
+    fn jail_short_id_is_the_first_16_hex_of_sha256_over_the_whole_attempt_id() {
+        assert_eq!(
+            jail_short_id("b17eb00b5eedc0ffee00000000000001"),
+            "f9fc6e81338a0497"
+        );
+        assert_eq!(
+            jail_short_id("b17eb00b5eedc0ffee00000000000002"),
+            "c5474350eb4731c0",
+            "the same fixed prefix must not map to one jail id"
+        );
+        assert_eq!(
+            jail_short_id("0000000198a7b3c4d5e6f7a8"),
+            "a183d3af226e229c"
+        );
+        assert_eq!(
+            jail_short_id("0000000199a7b3c4d5e6f7a8"),
+            "5c105b804f0f5b45"
+        );
+    }
+
+    /// F1: the real path mint_attempt_id → jail_short_id →
+    /// firecracker_layout. Every auto-minted id starts with 16 zero hex
+    /// digits (nanos < 2^64), so the old `attempt[..16]` rule named one
+    /// jail for every spawn; the whole-id digest must send two different
+    /// minting timestamps to two different attempt directories.
+    #[test]
+    fn minted_attempt_ids_walk_to_different_jail_directories() {
+        let first = mint_attempt_id(1_766_000_000_111_111_111);
+        let second = mint_attempt_id(1_766_000_000_999_999_999);
+        assert_ne!(first, second);
+        assert_eq!(&first[..16], "0000000000000000");
+        assert_eq!(&second[..16], "0000000000000000");
+        let base = std::path::Path::new("/var/lib/vmicro");
+        let first_layout =
+            crate::firecracker::firecracker_layout(base, "firecracker", &jail_short_id(&first))
+                .unwrap();
+        let second_layout =
+            crate::firecracker::firecracker_layout(base, "firecracker", &jail_short_id(&second))
+                .unwrap();
+        assert_ne!(first_layout.attempt_dir, second_layout.attempt_dir);
+        // Both jail ids are exactly 16 lowercase hex digits, and neither is
+        // the all-zero jail the old rule would have produced.
+        for layout in [&first_layout, &second_layout] {
+            assert_eq!(layout.short_id.len(), 16);
+            assert!(
+                layout
+                    .short_id
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            );
+            assert_ne!(layout.short_id, "0000000000000000");
         }
     }
 }

@@ -171,13 +171,16 @@ fn api_call(
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct FirecrackerLayout {
-    /// `<state>/<exec>/<short id>/: the per-attempt jail directory. It is
+    /// `<state>/<exec>/<jail id>/: the per-attempt jail directory. It is
     /// never reused: a spawn refuses when it already exists.
     pub attempt_dir: PathBuf,
     /// `<attempt_dir>/root`: the directory the jailer chroots to; the
     /// staged assets and both sockets live inside it.
     pub jail_root: PathBuf,
-    /// The first 16 hex characters of the attempt id — the jailer's `--id`.
+    /// The jail id — 16 lowercase hex digits, the jail directory name and
+    /// the jailer's `--id`. It is derived from the WHOLE 32-hex-digit
+    /// attempt id (the first 16 hex of its SHA-256), so attempt ids that
+    /// share a prefix never share a jail.
     pub short_id: String,
     /// Host-side path of [`JAIL_API_SOCK`]: what vmicro dials and probes.
     pub api_socket: PathBuf,
@@ -203,22 +206,25 @@ fn valid_exec_file_name(name: &str) -> Result<&str, &'static str> {
 }
 
 /// Syntactic layout only; callers must separately prove ownership of base.
-/// `<id>` is the first 16 hex characters of the 32-character attempt id,
-/// exactly where the jailer puts the jail for `--chroot-base-dir <base>`
-/// and `--id <short id>`.
+/// `jail_id` is the jail directory name and the jailer's `--id` for
+/// `--chroot-base-dir <base>`: exactly 16 LOWERCASE hex digits, derived by
+/// the caller from the whole 32-hex-digit attempt id (`jail_short_id` in
+/// the supervisor), so two attempt ids sharing a prefix never share a jail.
 pub fn firecracker_layout(
     verified_base: &Path,
     resolved_executable_name: &str,
-    attempt: &str,
+    jail_id: &str,
 ) -> Result<FirecrackerLayout, String> {
     if !verified_base.is_absolute()
-        || attempt.len() != 32
-        || !attempt.bytes().all(|c| c.is_ascii_hexdigit())
+        || jail_id.len() != 16
+        || !jail_id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     {
         return Err("invalid_firecracker_layout".into());
     }
     let exec = valid_exec_file_name(resolved_executable_name)?;
-    let short_id = attempt[..16].to_owned();
+    let short_id = jail_id.to_owned();
     let attempt_dir = verified_base.join(exec).join(&short_id);
     let jail_root = attempt_dir.join("root");
     let run = jail_root.join("run");
@@ -517,13 +523,15 @@ pub fn process_state_from_stat(stat: &str) -> Option<char> {
 
 /// The per-attempt Firecracker API socket path used for terminal evidence.
 /// The full layout validation still runs; the executable name is the jail
-/// directory name the spawn used (the configured binary's file name).
+/// directory name the spawn used (the configured binary's file name) and
+/// `jail_id` is the spawn's jail id (the supervisor re-derives it from the
+/// recorded attempt id with `jail_short_id`).
 pub fn api_socket_path(
     base: &Path,
     exec_file_name: &str,
-    attempt: &str,
+    jail_id: &str,
 ) -> Result<PathBuf, &'static str> {
-    firecracker_layout(base, exec_file_name, attempt)
+    firecracker_layout(base, exec_file_name, jail_id)
         .map(|layout| layout.api_socket)
         .map_err(|error| match error.as_str() {
             "invalid_firecracker_layout" => "invalid_firecracker_layout",
@@ -811,7 +819,11 @@ pub struct SpawnSpec {
     pub intent: String,
     pub disk_id: String,
     pub digest: String,
-    pub attempt_id: String,
+    /// The jail id for this attempt: 16 lowercase hex digits the supervisor
+    /// derived from the WHOLE 32-hex-digit attempt id (`jail_short_id`), so
+    /// attempt ids that share a prefix never share a jail directory. It
+    /// names the jail directory and the jailer's `--id`.
+    pub jail_id: String,
     pub port: u16,
     /// The vsock CID allocated for this attempt (D6): allocated by the
     /// supervisor under the lifecycle lock, persisted in the record, and
@@ -1353,7 +1365,7 @@ pub fn spawn(
         }
     }
     let exec = exec_file_name(&fc).map_err(str::to_string)?;
-    let layout = firecracker_layout(state, &exec, &spec.attempt_id)?;
+    let layout = firecracker_layout(state, &exec, &spec.jail_id)?;
     // A jail directory is never reused, and a non-positive guest vsock
     // port has no listener; both refuse before any effect.
     refuse_existing_jail(&layout.attempt_dir)?;
@@ -1679,15 +1691,15 @@ mod tests {
 
     #[test]
     fn layout_rejects_untrusted_inputs_and_checks_unix_boundary() {
-        let attempt = "0123456789abcdef0123456789abcdef";
-        assert!(firecracker_layout(Path::new("relative"), "firecracker", attempt).is_err());
+        let jail_id = "0123456789abcdef";
+        assert!(firecracker_layout(Path::new("relative"), "firecracker", jail_id).is_err());
         assert!(
-            firecracker_layout(Path::new("/tmp/fc"), "other/binary", attempt)
+            firecracker_layout(Path::new("/tmp/fc"), "other/binary", jail_id)
                 .unwrap_err()
                 .contains("invalid_firecracker_layout")
         );
         assert!(
-            firecracker_layout(Path::new("/tmp/fc"), "..", attempt)
+            firecracker_layout(Path::new("/tmp/fc"), "..", jail_id)
                 .unwrap_err()
                 .contains("invalid_firecracker_layout")
         );
@@ -1696,7 +1708,14 @@ mod tests {
                 .unwrap_err()
                 .contains("invalid_firecracker_layout")
         );
-        let layout = firecracker_layout(Path::new("/tmp/fc"), "firecracker", attempt).unwrap();
+        // A 32-hex-digit attempt id is NOT a jail id: the layout takes only
+        // the derived 16-digit jail id.
+        assert!(
+            firecracker_layout(Path::new("/tmp/fc"), "firecracker", &jail_id.repeat(2))
+                .unwrap_err()
+                .contains("invalid_firecracker_layout")
+        );
+        let layout = firecracker_layout(Path::new("/tmp/fc"), "firecracker", jail_id).unwrap();
         assert_eq!(layout.short_id, "0123456789abcdef");
         assert_eq!(
             layout.attempt_dir,
@@ -1711,7 +1730,7 @@ mod tests {
             Path::new("/tmp/fc/firecracker/0123456789abcdef/root/run/vsock.sock")
         );
         let long = PathBuf::from(format!("/{}", "b".repeat(70)));
-        let refusal = firecracker_layout(&long, "firecracker", attempt).unwrap_err();
+        let refusal = firecracker_layout(&long, "firecracker", jail_id).unwrap_err();
         let offending = long
             .join("firecracker")
             .join("0123456789abcdef")
@@ -1736,7 +1755,7 @@ mod tests {
             firecracker_layout(
                 Path::new(&format!("/{}", "b".repeat(10))),
                 "firecracker",
-                attempt
+                jail_id
             )
             .is_ok()
         );
@@ -2107,8 +2126,8 @@ mod tests {
         let attempt_dir = exec_dir.join("0123456789abcdef");
         let jail_root = attempt_dir.join("root");
         std::fs::create_dir_all(jail_root.join("run")).unwrap();
-        let attempt = "0123456789abcdef0123456789abcdef";
-        let layout = firecracker_layout(&root, "firecracker", attempt).unwrap();
+        let jail_id = "0123456789abcdef";
+        let layout = firecracker_layout(&root, "firecracker", jail_id).unwrap();
         for name in [JAIL_KERNEL_PATH, JAIL_ROOTFS_PATH, JAIL_WORKSPACE_PATH] {
             std::fs::write(jail_root.join(name), b"x").unwrap();
         }
@@ -2267,8 +2286,8 @@ mod tests {
 
     #[test]
     fn provider_terminal_evidence_path_is_per_attempt_and_validated() {
-        let attempt = "0123456789abcdef0123456789abcdef";
-        let socket = api_socket_path(Path::new("/state"), "firecracker", attempt).unwrap();
+        let jail_id = "0123456789abcdef";
+        let socket = api_socket_path(Path::new("/state"), "firecracker", jail_id).unwrap();
         assert_eq!(
             socket,
             Path::new("/state/firecracker/0123456789abcdef/root/run/api.sock")
