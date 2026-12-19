@@ -20,6 +20,13 @@ plain `swift test` runs with no preceding release build — typically the
 first run after a source edit, failing while the host was under heavy
 parallel CI load, with a later identical run passing — so on this
 machine a failed `swift test` is retried once before it is believed.
+Later that day, four consecutive cold `swift test` runs failed at build
+time with the same error; `swift package purge-cache` followed by a
+rerun, and a rerun after a 15-minute wait, did not help; removing the
+untracked build-output directory `helpers/vz-micro/.build/out` (stale
+XCBuild caches that `purge-cache` does not clear) made the next cold
+run pass (51 tests, exit 0). That is an observation from this one host
+on one day, not a guaranteed remedy.
 
 The package has three targets: `VZMicro` (the executable), `VZMicroKit`
 (testable core: spec validation, instance registry, AF_UNIX listener,
