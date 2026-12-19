@@ -141,3 +141,46 @@ target is not installed, it builds a native binary and installs it only if
 the build host's architecture matches the requested image architecture; a
 cross-architecture image without the musl target is refused with a clear
 prerequisite error (fail-closed — no silent mismatched-arch images).
+
+## End-to-end bundle
+
+The official micro image is deliberately agent-only: exactly one executable
+(`/vmagent` as PID 1), no shell and no `printf`. The consumer runbook's
+documented end-to-end marker recipe (`vmcrate project exec … -- printf
+"e2e-%s\n" "$NONCE"`) therefore cannot run on it.
+`guest/micro/make-e2e-bundle.sh` builds a bundle that can answer the marker:
+it copies an official guest bundle (`vmlinux` + `rootfs.ext4`) into a NEW
+output directory, extracts `bin/busybox.static` from a pinned Alpine
+`busybox-static` APK, verifies every digest, writes the binary into the
+copied rootfs as `/busybox` (mode 0100755), checks the inode with
+`debugfs stat /busybox` and runs `e2fsck -fn`. Every digest is required,
+unset and `PLACEHOLDER` values are refused, nothing is downloaded, the
+source bundle is never written and an existing output directory is never
+overwritten. The result is a **disposable end-to-end test image, not a
+released image**.
+
+```sh
+E2FSPROGS_SBIN=/opt/homebrew/opt/e2fsprogs/sbin \
+bash guest/micro/make-e2e-bundle.sh \
+  --from <official bundle dir> \
+  --busybox-apk <busybox-static-*.apk> \
+  --out <new dir> \
+  --kernel-sha256 <64 hex> --rootfs-sha256 <64 hex> --busybox-sha256 <64 hex>
+```
+
+The output directory contains `vmlinux`, `rootfs.ext4` and `E2E-BUNDLE.txt`
+(the kernel and rootfs SHA-256 of the output, the busybox SHA-256, the APK
+name, the date and the disposable-image sentence); the same values are
+printed on stdout. The canonical bundle digest is what
+`vmicro image add --path <dir>` computes — this script does not compute it.
+`debugfs`/`e2fsck` are looked up in `$E2FSPROGS_SBIN`, then `$PATH`. Note:
+`debugfs` stamps the injected inode (and the superblock write time) with the
+wall clock, so the output `rootfs.ext4` digest is reproducible only up to
+that injection timestamp; two runs from the same inputs differ in those few
+metadata bytes. The self-test covers every refusal and one happy path built
+from fake inputs (it skips the happy path when the e2fsprogs tools are not
+installed):
+
+```sh
+bash guest/micro/test-make-e2e-bundle.sh
+```
