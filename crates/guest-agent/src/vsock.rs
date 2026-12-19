@@ -617,6 +617,169 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 
+    /// The kernel-facing half of the listen mode, exercised end to end on a
+    /// host that actually has AF_VSOCK (a linux guest or a CI runner with
+    /// the vsock kernel module): listen on a free port (the test sweeps a
+    /// few high candidate ports and retries on `EADDRINUSE`), dial it over
+    /// the local loopback transport (`VMADDR_CID_LOCAL` = 1 reaches a
+    /// listener on the same host), assert the accepted fd is close-on-exec
+    /// (`fcntl(F_GETFD)`), serve one scripted PING through `serve_stream`,
+    /// close, and accept a second connection. A host without vsock fails
+    /// the listen with `EAFNOSUPPORT`/`EPROTONOSUPPORT`/`ENOENT`: the test
+    /// prints one SKIP line and returns. Every cross-thread step is bounded
+    /// by a deadline (`recv_timeout`, `poll`, a socket read timeout), so it
+    /// cannot hang.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listen_host_serves_loopback_dials_with_cloexec_fds() {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+        use std::sync::mpsc;
+
+        /// `VMADDR_CID_LOCAL` in linux/vm_sockets.h: the loopback transport
+        /// delivers dials for CID 1 to listeners on the same host.
+        const VMADDR_CID_LOCAL: u32 = 1;
+        /// The first candidate port of the sweep: high, service-free vsock
+        /// ports far above the agent's control port 1024.
+        const TEST_PORT_FIRST: u32 = 30500;
+        /// How many candidates the sweep may try (concurrent runs
+        /// self-sequence past `EADDRINUSE`).
+        const TEST_PORT_COUNT: u32 = 50;
+        /// Bound for every cross-thread wait — generous for loopback, small
+        /// enough that a wedged dial or serve fails instead of hanging.
+        const DEADLINE: Duration = Duration::from_secs(5);
+
+        // The errnos of a kernel without vsock at socket()/bind(): no such
+        // address family or protocol, or the vsock device missing.
+        fn no_vsock(error: &io::Error) -> bool {
+            matches!(
+                error.raw_os_error(),
+                Some(libc::EAFNOSUPPORT) | Some(libc::EPROTONOSUPPORT) | Some(libc::ENOENT)
+            )
+        }
+
+        // Take the first free candidate port. A host without AF_VSOCK
+        // answers listen_host with one of the no-vsock errnos; the test
+        // skips there instead of failing (or hanging).
+        let mut found = None;
+        for candidate in TEST_PORT_FIRST..TEST_PORT_FIRST + TEST_PORT_COUNT {
+            match listen_host(candidate) {
+                Ok(listener) => {
+                    found = Some((listener, candidate));
+                    break;
+                }
+                Err(error) if no_vsock(&error) => {
+                    println!("skip: AF_VSOCK is not available in this kernel ({error})");
+                    return;
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EADDRINUSE) => continue,
+                Err(error) => panic!("listen_host({candidate}) failed: {error}"),
+            }
+        }
+        let (listener, port) = found.expect("no free vsock candidate port in the sweep range");
+        assert_eq!(
+            VMADDR_CID_LOCAL as libc::c_uint,
+            libc::VMADDR_CID_LOCAL,
+            "the loopback CID must stay pinned to the UAPI constant"
+        );
+
+        // Dial the listener over the loopback transport from a thread and
+        // wait for the result behind the deadline: a wedged connect costs
+        // the test a failure, never a hang.
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(connect_once(VMADDR_CID_LOCAL, port));
+        });
+        let mut dialed = rx
+            .recv_timeout(DEADLINE)
+            .expect("the loopback dial must report within the deadline")
+            .expect("the loopback dial must succeed");
+
+        // The dial succeeded, so the connection is already queued; poll the
+        // listener anyway so a pathological reset fails at the deadline
+        // instead of hanging in accept4, then take the connection.
+        let mut poll_fd = libc::pollfd {
+            fd: listener.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll_fd` borrows the listener's raw fd for the duration
+        // of the poll call only.
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, DEADLINE.as_millis() as libc::c_int) };
+        assert_eq!(
+            ready, 1,
+            "the accepted connection must be queued within the deadline"
+        );
+        let first = listener
+            .accept()
+            .expect("accept the first loopback connection");
+        // SAFETY: querying the descriptor flags of a descriptor we own.
+        let flags = unsafe { libc::fcntl(first.as_raw_fd(), libc::F_GETFD) };
+        assert!(
+            flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+            "the accepted fd must carry FD_CLOEXEC (fcntl(F_GETFD) = {flags})"
+        );
+
+        // Serve the accepted connection with the shared request loop while
+        // this thread plays the host peer: one PING in, the PING reply out,
+        // then EOF — and serve_stream must report a clean exit.
+        let agent = Agent::new("/workspace");
+        let (tx_code, rx_code) = mpsc::channel();
+        let mut reader = first.try_clone().expect("duplicate the accepted stream");
+        let mut writer = first;
+        std::thread::spawn(move || {
+            let _ = tx_code.send(serve_stream(&agent, &mut reader, &mut writer));
+        });
+        dialed
+            .set_read_timeout(Some(DEADLINE))
+            .expect("arm the reply read timeout");
+        dialed
+            .write_all(&crate::frame(&[OP_PING]))
+            .expect("send the scripted PING");
+        let mut prefix = [0u8; 4];
+        dialed
+            .read_exact(&mut prefix)
+            .expect("read the PING reply within the deadline");
+        let mut body = vec![0u8; u32::from_be_bytes(prefix) as usize];
+        dialed
+            .read_exact(&mut body)
+            .expect("read the PING reply body within the deadline");
+        assert_eq!(body, vec![OP_PING], "the accepted stream must answer PING");
+        drop(dialed); // clean EOF at a frame boundary for serve_stream
+        let code = rx_code
+            .recv_timeout(DEADLINE)
+            .expect("serve_stream must finish within the deadline");
+        assert_eq!(code, 0, "a clean frame-boundary EOF is a clean serve");
+
+        // The accept loop must be ready for the next connection: dial again
+        // over loopback and take the second connection the same bounded way.
+        let (tx_next, rx_next) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx_next.send(connect_once(VMADDR_CID_LOCAL, port));
+        });
+        let dialed_again = rx_next
+            .recv_timeout(DEADLINE)
+            .expect("the second dial must report within the deadline")
+            .expect("the second dial must succeed");
+        let mut poll_fd = libc::pollfd {
+            fd: listener.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll_fd` borrows the listener's raw fd for the duration
+        // of the poll call only.
+        let ready = unsafe { libc::poll(&mut poll_fd, 1, DEADLINE.as_millis() as libc::c_int) };
+        assert_eq!(
+            ready, 1,
+            "the accept loop must be ready for the second connection"
+        );
+        let second = listener
+            .accept()
+            .expect("accept the second loopback connection");
+        drop(dialed_again);
+        drop(second);
+    }
+
     /// The serve-loop test harness of tests/handler.rs in unit form:
     /// scripted request bytes on an in-memory cursor, replies accumulated
     /// in a shared buffer the test can read back after the loop consumed
