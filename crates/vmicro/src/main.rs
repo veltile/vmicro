@@ -4561,10 +4561,14 @@ fn sha256_hex(input: &[u8]) -> String {
 mod tests {
     #[cfg(unix)]
     use super::signal_after_recheck;
+    // finish_confirmed_dead is unix-only; the D3 regression tests gate on
+    // the same condition.
+    #[cfg(all(test, unix, not(target_os = "linux")))]
+    use super::finish_confirmed_dead;
     use super::{
-        Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput,
-        finish_confirmed_dead, forwarded_cmdline, helper_capability_fields, resolve_spawn_spec,
-        sha256_hex, stopped_state_for_record, validate_forwards, version_line, write_stop_receipt,
+        Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput, forwarded_cmdline,
+        helper_capability_fields, resolve_spawn_spec, sha256_hex, stopped_state_for_record,
+        validate_forwards, version_line, write_stop_receipt,
     };
 
     /// A gone pid is a confirmed stop only for records whose identity can
