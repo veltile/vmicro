@@ -307,6 +307,7 @@ fn api_put_and_patch_preserve_json_entity_headers() {
         digest: "digest".into(),
         attempt_id: "attempt".into(),
         port: 1024,
+        cid: 7,
     };
     firecracker::configure_and_start(
         &path,
@@ -520,6 +521,44 @@ fn api_socket_probe_reflects_listener_presence() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// D6: the supervisor allocates the smallest free guest CID under the
+/// recorded set — never name-derived — and the scan refuses unreadable
+/// records instead of risking a hidden collision.
+#[test]
+fn cid_allocation_uses_the_recorded_set_not_the_name() {
+    assert_eq!(
+        firecracker::allocate_cid([firecracker::FIRST_GUEST_CID, 4]),
+        5,
+        "the freed slot is reused; the name plays no part"
+    );
+    assert_eq!(
+        firecracker::allocate_cid([]),
+        firecracker::FIRST_GUEST_CID,
+        "allocation starts at the first guest CID"
+    );
+    let state = std::env::temp_dir().join(format!("vmicro-fc-cid-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    for cid in 3..=7u32 {
+        let dir = state.join(format!("occupied-{cid}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("instance.json"),
+            format!(r#"{{"pid":1,"vsock_cid":{cid}}}"#),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(state.join("legacy")).unwrap();
+    std::fs::write(state.join("legacy").join("instance.json"), br#"{"pid":2}"#).unwrap();
+    let used = firecracker::scan_used_vsock_cids(&state).unwrap();
+    assert!(used.contains(&firecracker::cid_for("legacy")));
+    assert_eq!(
+        firecracker::allocate_cid(used),
+        firecracker::cid_for("legacy") + 1,
+        "the legacy reservation is skipped even though it is name-derived"
+    );
+    let _ = std::fs::remove_dir_all(state);
+}
+
 #[cfg(unix)]
 #[test]
 fn api_peer_observes_all_configuration_calls_before_instance_start() {
@@ -575,6 +614,7 @@ fn api_peer_observes_all_configuration_calls_before_instance_start() {
         digest: "sha256:pin".into(),
         attempt_id: "0123456789abcdef0123456789abcdef".into(),
         port: 1024,
+        cid: 7,
     };
     firecracker::configure_and_start(
         &path,

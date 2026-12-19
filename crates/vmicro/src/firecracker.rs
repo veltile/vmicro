@@ -694,6 +694,10 @@ pub struct SpawnSpec {
     pub digest: String,
     pub attempt_id: String,
     pub port: u16,
+    /// The vsock CID allocated for this attempt (D6): allocated by the
+    /// supervisor under the lifecycle lock, persisted in the record, and
+    /// dialed from the record — never derived from the instance name.
+    pub cid: u32,
 }
 
 pub fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> Vec<String> {
@@ -725,10 +729,69 @@ pub fn vsock_json(cid: u32, path: &Path) -> serde_json::Value {
     serde_json::json!({"guest_cid":cid,"uds_path":path})
 }
 
+/// The CID a LEGACY record (which predates persisted CIDs) would have
+/// dialed. Not an allocator: new CIDs come only from `allocate_cid`; this
+/// reservation keeps a new allocation from colliding with a still-running
+/// legacy VM.
 pub fn cid_for(name: &str) -> u32 {
     3 + name.bytes().fold(2166136261u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(16777619)
     }) % 29
+}
+
+/// The lowest guest vsock CID; 0 is invalid and 2 is the host.
+pub const FIRST_GUEST_CID: u32 = 3;
+
+/// D6: the smallest guest vsock CID not in `used`. The supervisor calls
+/// this under the lifecycle lock and persists the value in the instance
+/// record; the dialer reads it back from the record.
+pub fn allocate_cid(used: impl IntoIterator<Item = u32>) -> u32 {
+    let used: std::collections::BTreeSet<u32> = used.into_iter().collect();
+    // The guest CID space cannot be exhausted by real state (each record
+    // costs far more than one byte), so the fallback is unreachable.
+    (FIRST_GUEST_CID..=u32::MAX)
+        .find(|cid| !used.contains(cid))
+        .unwrap_or(u32::MAX)
+}
+
+/// Every vsock CID a recorded instance may hold: explicit `vsock_cid`
+/// values from records, plus the legacy name-derived CID for records that
+/// predate persisted CIDs, so a fresh allocation never collides with a
+/// still-running legacy VM. An unreadable or invalid record refuses the
+/// scan — a hidden collision is never acceptable.
+#[cfg(any(target_os = "linux", test))]
+pub fn scan_used_vsock_cids(state: &Path) -> Result<std::collections::BTreeSet<u32>, String> {
+    let mut used = std::collections::BTreeSet::new();
+    let entries = std::fs::read_dir(state).map_err(|e| format!("cannot scan state root: {e}"))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let marker = path.join("instance.json");
+        let bytes = match std::fs::read(&marker) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!("cannot read {}: {error}", marker.display()));
+            }
+        };
+        let record: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid instance record {}: {e}", marker.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        match record.get("vsock_cid").and_then(serde_json::Value::as_u64) {
+            Some(cid) if cid > 0 && u64::from(u32::MAX) >= cid => {
+                used.insert(cid as u32);
+            }
+            Some(_) => {
+                return Err(format!("instance {name} records an invalid vsock CID"));
+            }
+            None => {
+                used.insert(cid_for(&name));
+            }
+        }
+    }
+    Ok(used)
 }
 
 #[cfg(target_os = "linux")]
@@ -900,7 +963,7 @@ pub fn spawn(
     let vsock = layout.guest_control_listener.clone();
     let identity_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let identity = resolve_vmm_identity(&fc_socket, identity_deadline)?;
-    let cid = cid_for(&spec.name);
+    let cid = spec.cid;
     configure_and_start(
         &fc_socket,
         spec,
@@ -1377,6 +1440,45 @@ mod tests {
         std::fs::write(&plain, b"not a socket").unwrap();
         assert!(matches!(probe_api_socket(&plain), ApiProbe::Unknown(_)));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn allocate_cid_picks_the_smallest_free_guest_cid() {
+        assert_eq!(allocate_cid([]), FIRST_GUEST_CID);
+        assert_eq!(allocate_cid([3, 4, 6]), 5);
+        assert_eq!(allocate_cid([3, 4, 5]), 6);
+        assert_eq!(
+            allocate_cid([FIRST_GUEST_CID - 1]),
+            FIRST_GUEST_CID,
+            "the host CID 2 is never allocated to a guest"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_used_vsock_cids_collects_stored_and_legacy_cids() {
+        let state = std::env::temp_dir().join(format!("vmicro-cid-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(state.join("a")).unwrap();
+        std::fs::create_dir_all(state.join("b")).unwrap();
+        std::fs::create_dir_all(state.join("receipts")).unwrap();
+        std::fs::write(
+            state.join("a").join("instance.json"),
+            br#"{"pid":1,"vsock_cid":9}"#,
+        )
+        .unwrap();
+        // A legacy record without a stored CID reserves its name-derived
+        // CID so a fresh allocation cannot collide with a running legacy VM.
+        std::fs::write(state.join("b").join("instance.json"), br#"{"pid":1}"#).unwrap();
+        let used = scan_used_vsock_cids(&state).unwrap();
+        assert!(used.contains(&9));
+        assert!(used.contains(&cid_for("b")));
+        assert!(!used.contains(&cid_for("unused-name")));
+        // An invalid record refuses the scan: a hidden collision is worse
+        // than a refused spawn.
+        std::fs::write(state.join("a").join("instance.json"), b"{").unwrap();
+        assert!(scan_used_vsock_cids(&state).is_err());
+        let _ = std::fs::remove_dir_all(state);
     }
 
     #[test]

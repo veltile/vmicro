@@ -448,6 +448,10 @@ struct Instance {
     /// except the documented VZ helper default (see `guest_transport`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transport: Option<Transport>,
+    /// The vsock CID allocated for this attempt (D6); present only for
+    /// `transport: "vsock"` records and dialed from the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vsock_cid: Option<u32>,
     #[serde(default)]
     forwards: Vec<ForwardSpec>,
 }
@@ -1782,6 +1786,31 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         hash_bundle(kernel.parent().unwrap_or(&kernel), None)
             .unwrap_or_else(|_| "unverified-local-image".into())
     });
+    // D6: the vsock CID is allocated per attempt under the lifecycle lock
+    // and persisted in the record; the dialer later reads it back from the
+    // record instead of deriving it from the name. The allocation lock is a
+    // crash-safe flock held only for the scan-and-pick window; the
+    // lifecycle lock spans the whole provider start and record write.
+    let _lifecycle = match lock_instance_lifecycle(&paths.state_dir, &spec.name) {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("spawn: cannot lock instance {}: {error}", spec.name);
+            return 2;
+        }
+    };
+    let cid = match lock_cid_allocation(&paths.state_dir) {
+        Ok(_guard) => match firecracker::scan_used_vsock_cids(&paths.state_dir) {
+            Ok(used) => firecracker::allocate_cid(used),
+            Err(error) => {
+                eprintln!("spawn: {error}");
+                return 2;
+            }
+        },
+        Err(error) => {
+            eprintln!("spawn: {error}");
+            return 2;
+        }
+    };
     let result = firecracker::spawn(
         &firecracker::SpawnSpec {
             name: spec.name.clone(),
@@ -1796,6 +1825,7 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             digest,
             attempt_id: attempt_id.clone(),
             port: spec.vsock_port_id.unwrap_or(1024),
+            cid,
         },
         &paths.state_dir,
         &fc,
@@ -1828,6 +1858,7 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
                 owner_run_id: spec.owner_run_id.clone(),
                 proc_start: Some(spawned.proc_start),
                 transport: Some(Transport::Vsock),
+                vsock_cid: Some(cid),
                 forwards: spec.forwards.clone(),
             };
             let bytes = match serde_json::to_vec(&instance) {
@@ -1988,6 +2019,7 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
         owner_run_id: spec.owner_run_id.clone(),
         proc_start: process_start_token(std::process::id()),
         transport: Some(Transport::NamedPipe),
+        vsock_cid: None,
         forwards: spec.forwards.clone(),
     };
     let write_result = serde_json::to_vec(&instance)
@@ -2198,11 +2230,16 @@ fn transfer_client(
 ) -> Result<SerialRpcClient<HostDialer>, String> {
     let (_, instance) = read_instance(name, paths)?;
     let dialer = match guest_transport(name, &instance, paths)? {
-        Transport::Vsock => HostDialer::Firecracker(firecracker::VsockDialer::new(
-            instance.socket_path,
-            firecracker::cid_for(name),
-            1024,
-        )),
+        Transport::Vsock => {
+            let cid = instance.vsock_cid.ok_or_else(|| {
+                format!("instance {name} records no vsock CID; guest operations are refused")
+            })?;
+            HostDialer::Firecracker(firecracker::VsockDialer::new(
+                instance.socket_path,
+                cid,
+                1024,
+            ))
+        }
         Transport::Unix => HostDialer::Unix(
             UnixSocketDialer::new(instance.socket_path).map_err(|e| e.to_string())?,
         ),
@@ -2669,11 +2706,16 @@ fn client_for_instance(
     paths: &ResolvedPaths,
 ) -> Result<SerialRpcClient<HostDialer>, String> {
     let dialer = match guest_transport(name, i, paths)? {
-        Transport::Vsock => HostDialer::Firecracker(firecracker::VsockDialer::new(
-            i.socket_path.clone(),
-            firecracker::cid_for(name),
-            1024,
-        )),
+        Transport::Vsock => {
+            let cid = i.vsock_cid.ok_or_else(|| {
+                format!("instance {name} records no vsock CID; guest operations are refused")
+            })?;
+            HostDialer::Firecracker(firecracker::VsockDialer::new(
+                i.socket_path.clone(),
+                cid,
+                1024,
+            ))
+        }
         Transport::Unix => HostDialer::Unix(
             UnixSocketDialer::new(i.socket_path.clone()).map_err(|e| e.to_string())?,
         ),
@@ -3689,6 +3731,36 @@ fn stop_windows(
 }
 
 #[cfg(unix)]
+/// D6: exclusive, crash-safe guard for the CID allocation window: an
+/// flock on a persistent lock file, released by the kernel when the holder
+/// dies, so a stale lock can never wedge future spawns.
+#[cfg(target_os = "linux")]
+fn lock_cid_allocation(state_dir: &std::path::Path) -> Result<std::fs::File, String> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let lock_dir = state_dir.join("locks");
+    std::fs::create_dir_all(&lock_dir).map_err(|e| format!("cannot create locks dir: {e}"))?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_dir.join("vsock-cid.lock"))
+        .map_err(|e| format!("cannot open the CID allocation lock: {e}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        // SAFETY: flock on an open descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("the CID allocation lock is held by another spawn".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn lock_instance_lifecycle(
     state_dir: &std::path::Path,
     name: &str,
@@ -4651,6 +4723,7 @@ mod tests {
             owner_run_id: None,
             proc_start: None,
             transport,
+            vsock_cid: None,
             forwards: Vec::new(),
         };
         assert_eq!(
@@ -4741,6 +4814,7 @@ mod tests {
             owner_run_id: Some("run-1".into()),
             proc_start: Some(token),
             transport: Some(Transport::Unix),
+            vsock_cid: None,
             forwards: Vec::new(),
         };
         std::fs::write(
@@ -4814,6 +4888,7 @@ mod tests {
             owner_run_id: None,
             proc_start: Some(1),
             transport: None,
+            vsock_cid: None,
             forwards: Vec::new(),
         };
         std::fs::write(state.join("demo").join("instance.json"), b"{}").unwrap();
@@ -4858,6 +4933,7 @@ mod tests {
             owner_run_id: None,
             proc_start: Some(1),
             transport: None,
+            vsock_cid: None,
             forwards: Vec::new(),
         };
         std::fs::write(state.join("demo").join("instance.json"), b"{}").unwrap();
@@ -4949,6 +5025,7 @@ mod tests {
             owner_run_id: Some("run-1".into()),
             proc_start: Some(1),
             transport: None,
+            vsock_cid: None,
             forwards: Vec::new(),
         };
         write_stop_receipt("demo", &instance, true, &paths).unwrap();

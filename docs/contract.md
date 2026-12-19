@@ -211,7 +211,13 @@ process: `pid` is the provider that binds the per-attempt API socket (never
 the short-lived `--daemonize` jailer launcher), and `proc_start` is that
 pid's `/proc/<pid>/stat` start-time token, verified immediately after the
 record is written (a failed verification terminates the started VMM and
-leaves no record). The stop decision goes through the provider planning
+leaves no record). The vsock guest CID is allocated by the supervisor per
+attempt under the lifecycle lock (smallest guest CID not held by any
+recorded instance; legacy pre-CID records reserve their old name-derived
+CID so a fresh allocation cannot collide with a running legacy VM), is
+persisted as `vsock_cid` in the record, and the host dialer reads it back
+from the record — no name-derived allocation. The stop decision goes
+through the provider planning
 path and then signals exactly that held pid and waits for its confirmed
 exit within a bounded deadline before escalating. Cleanup happens only
 after positive terminal evidence: the recorded pid and start token are
@@ -387,7 +393,8 @@ Each instance has `<root>/<name>/instance.json` containing `pid`,
 `socket_path`, `image`, `created_unix`, and (for spawns since the
 generation binding) an optional `generation`; spawns also record the
 guest control `transport` (one of `unix`, `vsock`, `named_pipe`; absent
-only for legacy records). Its running agent socket is
+only for legacy records) and, for `vsock` records, the allocated
+`vsock_cid`. Its running agent socket is
 `<root>/<name>/relay.sock`. Names are limited to 1–128 ASCII letters, digits,
 dot, underscore, and hyphen, excluding `.` and `..`.
 
