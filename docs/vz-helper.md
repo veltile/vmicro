@@ -9,11 +9,17 @@ swift build -c release
 swift test                     # Swift Testing suite (no XCTest needed)
 ```
 
-Toolchain quirk on this machine (CLT 6.4.2): running `swift test`
-immediately after `swift build -c release` can lose the Swift Testing
-macro plugin registration ("plugin for module 'TestingMacros' not
-found"); `swift package purge-cache` fixes it. Building and testing in
-that order only affects the test build, never the release binary.
+Toolchain quirk on this machine (Apple Swift 6.4.2, swift-driver 1.168.6,
+CLT package `com.apple.pkg.CLTools_Executables` 27.2.0): running
+`swift test` immediately after `swift build -c release` can lose the
+Swift Testing macro plugin registration ("plugin for module
+'TestingMacros' not found"); `swift package purge-cache` fixes it.
+Building and testing in that order only affects the test build, never
+the release binary. On 2026-12-20 the same failure also appeared on
+plain `swift test` runs with no preceding release build — typically the
+first run after a source edit, failing while the host was under heavy
+parallel CI load, with a later identical run passing — so on this
+machine a failed `swift test` is retried once before it is believed.
 
 The package has three targets: `VZMicro` (the executable), `VZMicroKit`
 (testable core: spec validation, instance registry, AF_UNIX listener,
