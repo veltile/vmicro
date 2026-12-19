@@ -216,12 +216,41 @@ while True:
                 ),
             }
         }
+        relay.publish_terminal_checkpoint("test");
         relay
     }
     fn vmicro(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vmicro"));
         command.env("VMICRO_STATE_DIR", &self.state);
         command
+    }
+    /// The VZ helper publishes a terminal checkpoint when it tears its VM
+    /// down, and the runner finish consumes it (absence refuses the finish,
+    /// keeping every file). The fixture models a helper-managed instance
+    /// whose helper already exited, so the checkpoint mirrors the CURRENT
+    /// record: call this again after mutating the marker.
+    fn publish_terminal_checkpoint(&self, name: &str) {
+        let record: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(self.state.join(name).join("instance.json")).unwrap(),
+        )
+        .unwrap();
+        let dir = self.state.join("terminals").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let terminal = json!({
+            "schema": 1,
+            "name": name,
+            "generation": record.get("generation").cloned().unwrap_or(json!(null)),
+            "attempt_id": record.get("attempt_id").cloned().unwrap_or(json!(null)),
+            "monotonic_ns": 1,
+            "stop_reason": "requested",
+            "spawn_claim_id": record.get("spawn_claim_id").cloned().unwrap_or(json!(null)),
+            "flush_outcome": "unknown",
+        });
+        let leaf = match record.get("attempt_id").and_then(|v| v.as_str()) {
+            Some(attempt) => dir.join(format!("{attempt}.json")),
+            None => self.state.join("terminals").join(format!("{name}.json")),
+        };
+        std::fs::write(leaf, serde_json::to_vec(&terminal).unwrap()).unwrap();
     }
     fn reservation(&self, name: &str, generation: &str) -> PathBuf {
         let dir = self.state.join("reservations");
@@ -757,6 +786,8 @@ fn stop_flush_shim_confirmed_skipped_and_failed_outcomes() {
     data["generation"] = json!(generation);
     data.as_object_mut().unwrap().remove("attempt_id");
     std::fs::write(&skipped_record, serde_json::to_vec(&data).unwrap()).unwrap();
+    // Legacy flat checkpoint for the attempt-less record shape.
+    skipped.publish_terminal_checkpoint("test");
     let output = skipped
         .vmicro()
         .args(["stop", "--name", "test", "--generation", generation])
@@ -1419,6 +1450,8 @@ fn observed_vz_binding_survives_owned_stop_as_an_exact_receipt() {
     let disk_file = relay.state.join("test/disk.json");
     let disk_bytes = serde_json::to_vec(&json!({"disk_id": disk})).unwrap();
     std::fs::write(&disk_file, &disk_bytes).unwrap();
+    // The helper checkpoint must corroborate the mutated binding.
+    relay.publish_terminal_checkpoint("test");
 
     // Publication may already have written a marker while the same pending
     // claim has not been removed. This is still not a runtime observation.
@@ -1562,6 +1595,8 @@ fn confirmed_finished_stop_omits_disk_id_for_legacy_instance() {
     data["generation"] = json!(generation);
     data.as_object_mut().unwrap().remove("attempt_id");
     std::fs::write(&record, serde_json::to_vec(&data).unwrap()).unwrap();
+    // Legacy flat checkpoint for the attempt-less record shape.
+    relay.publish_terminal_checkpoint("test");
     relay.child.kill().unwrap();
     let _ = relay.child.wait();
     let result = relay
@@ -2015,7 +2050,7 @@ fn stop_accepts_a_helper_that_has_already_cleaned_its_record() {
     let relay = Relay::start();
     let dir = relay.state.join("self-cleanup");
     std::fs::create_dir(&dir).unwrap();
-    std::fs::create_dir(relay.state.join("terminals")).unwrap();
+    std::fs::create_dir_all(relay.state.join("terminals")).unwrap();
     let record = dir.join("instance.json");
     let socket = dir.join("old.sock");
     let ready = dir.join("ready");

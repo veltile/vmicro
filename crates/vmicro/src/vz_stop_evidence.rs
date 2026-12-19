@@ -1,5 +1,12 @@
 //! Candidate guard for retirement-specific VZ STOP eligibility. Test-only:
 //! ordinary Stop does not use this and does not publish an authenticated marker.
+//!
+//! Intent shared with the production finish path (`finish_confirmed_dead`
+//! in main.rs): a VZ teardown proceeds only on POSITIVE terminal evidence.
+//! The helper checkpoint is validated there with strict identity matching,
+//! and an absent or non-matching checkpoint (`Ok(false)` or an error)
+//! refuses the finish and preserves every file — evidence absence is never
+//! converted into a confirmed stop.
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};

@@ -3927,14 +3927,30 @@ fn finish_confirmed_dead(
         return 1;
     }
     #[cfg(not(target_os = "linux"))]
-    // The helper checkpoint corroborates the same published spawn.
-    // A distinct runner receipt below, not a manufactured copy of the
-    // expected binding, is the only source of confirmed guest flush.
-    if let Err(error) = validate_committed_vz_record(name, instance, paths)
-        .and_then(|()| validate_vz_terminal_event(name, instance, paths).map(|_| ()))
     {
-        eprintln!("{error}; preserving marker and reservation");
-        return 1;
+        // The helper checkpoint corroborates the same published spawn.
+        // A distinct runner receipt below, not a manufactured copy of the
+        // expected binding, is the only source of confirmed guest flush.
+        if let Err(error) = validate_committed_vz_record(name, instance, paths) {
+            eprintln!("{error}; preserving marker and reservation");
+            return 1;
+        }
+        // Evidence absence (`Ok(false)`) is a refusal, never a pass: the
+        // finish proceeds only on a positively validated terminal event.
+        match validate_vz_terminal_event(name, instance, paths) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!(
+                    "instance {name}: no terminal evidence from the VZ helper; finish \
+                     refused, preserving marker and reservation"
+                );
+                return 1;
+            }
+            Err(error) => {
+                eprintln!("{error}; preserving marker and reservation");
+                return 1;
+            }
+        }
     }
     // A failed payload or namespace sync must not advance runner cleanup.
     if let Err(error) = write_stop_receipt(name, instance, flush, paths) {
@@ -4532,9 +4548,9 @@ mod tests {
     #[cfg(unix)]
     use super::signal_after_recheck;
     use super::{
-        Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput, forwarded_cmdline,
-        helper_capability_fields, resolve_spawn_spec, sha256_hex, stopped_state_for_record,
-        validate_forwards, version_line, write_stop_receipt,
+        Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput,
+        finish_confirmed_dead, forwarded_cmdline, helper_capability_fields, resolve_spawn_spec,
+        sha256_hex, stopped_state_for_record, validate_forwards, version_line, write_stop_receipt,
     };
 
     /// A gone pid is a confirmed stop only for records whose identity can
@@ -4621,6 +4637,115 @@ mod tests {
             "{refused}"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// D3 regression: a VZ finish without positive terminal evidence must
+    /// refuse and keep every file — `Ok(false)` from the terminal-event
+    /// validation is never converted into a pass.
+    #[cfg(all(test, unix, not(target_os = "linux")))]
+    #[test]
+    fn vz_finish_without_terminal_evidence_refuses_and_preserves_files() {
+        let state = std::env::temp_dir().join(format!("vmicro-d3-absent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(state.join("demo")).unwrap();
+        let paths = ResolvedPaths {
+            config_path: state.join("config.toml"),
+            config: Config::default(),
+            state_dir: state.clone(),
+        };
+        let socket = state.join("demo").join("relay.sock");
+        std::fs::write(&socket, b"socket placeholder").unwrap();
+        let instance = Instance {
+            pid: 4242,
+            socket_path: socket.clone(),
+            image: "image".into(),
+            created_unix: 1,
+            generation: None,
+            attempt_id: Some("0123456789abcdef0123456789abcdef".into()),
+            disk_id: None,
+            spawn_claim_id: None,
+            service_id: None,
+            hyperv_vmid: None,
+            owner_run_id: None,
+            proc_start: Some(1),
+            transport: None,
+            forwards: Vec::new(),
+        };
+        std::fs::write(state.join("demo").join("instance.json"), b"{}").unwrap();
+        let code =
+            finish_confirmed_dead("demo", &state.join("demo"), &instance, false, true, &paths);
+        assert_eq!(code, 1, "absent terminal evidence must refuse the finish");
+        assert!(
+            state.join("demo").join("instance.json").exists(),
+            "the record must be preserved"
+        );
+        assert!(socket.exists(), "the socket must be preserved");
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    /// D3 positive control: a strictly matching helper terminal event lets
+    /// the finish proceed and clean up.
+    #[cfg(all(test, unix, not(target_os = "linux")))]
+    #[test]
+    fn vz_finish_with_matching_terminal_evidence_cleans_up() {
+        let state = std::env::temp_dir().join(format!("vmicro-d3-present-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(state.join("demo")).unwrap();
+        let paths = ResolvedPaths {
+            config_path: state.join("config.toml"),
+            config: Config::default(),
+            state_dir: state.clone(),
+        };
+        let socket = state.join("demo").join("relay.sock");
+        std::fs::write(&socket, b"socket placeholder").unwrap();
+        let attempt = "0123456789abcdef0123456789abcdef";
+        let instance = Instance {
+            pid: 4242,
+            socket_path: socket.clone(),
+            image: "image".into(),
+            created_unix: 1,
+            generation: None,
+            attempt_id: Some(attempt.into()),
+            disk_id: None,
+            spawn_claim_id: None,
+            service_id: None,
+            hyperv_vmid: None,
+            owner_run_id: None,
+            proc_start: Some(1),
+            transport: None,
+            forwards: Vec::new(),
+        };
+        std::fs::write(state.join("demo").join("instance.json"), b"{}").unwrap();
+        std::fs::create_dir_all(state.join("terminals").join("demo")).unwrap();
+        std::fs::write(
+            state
+                .join("terminals")
+                .join("demo")
+                .join(format!("{attempt}.json")),
+            serde_json::json!({
+                "schema": 1, "name": "demo", "generation": null,
+                "attempt_id": attempt, "monotonic_ns": 1,
+                "stop_reason": "requested", "spawn_claim_id": null,
+                "flush_outcome": "unknown"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let code =
+            finish_confirmed_dead("demo", &state.join("demo"), &instance, false, true, &paths);
+        assert_eq!(
+            code, 0,
+            "a matching terminal event must let the finish proceed"
+        );
+        assert!(
+            !state.join("demo").join("instance.json").exists(),
+            "a positively evidenced finish removes the record"
+        );
+        assert!(
+            !socket.exists(),
+            "a positively evidenced finish removes the socket"
+        );
+        let _ = std::fs::remove_dir_all(state);
     }
 
     #[test]
