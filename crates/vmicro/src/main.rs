@@ -4588,7 +4588,8 @@ mod tests {
     /// records fail closed except when the socket path is exactly the VZ
     /// helper default.
     #[test]
-    fn guest_transport_reads_the_recorded_field_and_defaults_only_for_the_helper_socket() {        use super::{Transport, guest_transport};
+    fn guest_transport_reads_the_recorded_field_and_defaults_only_for_the_helper_socket() {
+        use super::{Transport, guest_transport};
         use std::path::PathBuf;
         let root = std::env::temp_dir().join(format!("vmicro-transport-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -4659,7 +4660,10 @@ mod tests {
         let message = super::state_root_unavailable(std::path::Path::new("/tmp/vmicro"));
         assert!(message.contains("protected state root"), "{message}");
         assert!(message.contains("/tmp/vmicro"), "{message}");
-        assert!(message.contains("VM-affecting commands are refused"), "{message}");
+        assert!(
+            message.contains("VM-affecting commands are refused"),
+            "{message}"
+        );
     }
 
     /// D3 regression: a VZ finish without positive terminal evidence must
