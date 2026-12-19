@@ -884,4 +884,46 @@ struct HelperTests {
         #expect(hex.count == 64)
         #expect(hex.allSatisfy { $0.isHexDigit && !$0.isUppercase })
     }
+
+    /// The helper version stays in lockstep with the workspace vmicro
+    /// crate version in the repository's Cargo.toml: this test fails when
+    /// the two drift apart.
+    @Test func versionMatchesTheWorkspaceCrateVersion() throws {
+        // HelperTests.swift sits five path components below the
+        // repository root: helpers/vz-micro/Tests/VZMicroKitTests/
+        // HelperTests.swift.
+        let cargoPath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Cargo.toml")
+        let cargo = try String(contentsOf: cargoPath, encoding: .utf8)
+        var inWorkspacePackage = false
+        var workspaceVersion: String?
+        for line in cargo.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") {
+                inWorkspacePackage = trimmed == "[workspace.package]"
+                continue
+            }
+            guard inWorkspacePackage, workspaceVersion == nil,
+                  trimmed.hasPrefix("version") else { continue }
+            let parts = trimmed.split(separator: "=", maxSplits: 1)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2, parts[0] == "version",
+               parts[1].hasPrefix("\""), parts[1].hasSuffix("\"") {
+                workspaceVersion = String(parts[1].dropFirst().dropLast())
+            }
+        }
+        let expected = try #require(
+            workspaceVersion,
+            "Cargo.toml [workspace.package] carries no version key"
+        )
+        #expect(
+            vzMicroSemVer == expected,
+            "vzMicroSemVer (\(vzMicroSemVer)) drifted from the workspace crate version (\(expected))"
+        )
+    }
 }
