@@ -302,7 +302,9 @@ fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> Exit
 /// The accepted-connection source of [`vsock_listen_mode`]: an endless
 /// iterator (the listener outlives the agent) whose items are the
 /// reader/writer halves of each accepted connection. Accept and clone
-/// failures are logged to stderr and skipped — a transport problem never
+/// failures are logged to stderr and retried after
+/// [`vsock::RETRY_INTERVAL`] (the dial mode's backoff), so a persistent
+/// failure cannot spin the loop at full CPU — a transport problem never
 /// ends the agent.
 struct Accepted<'a> {
     listener: &'a vsock::Listener,
@@ -317,6 +319,10 @@ impl Iterator for Accepted<'_> {
                 Ok(stream) => stream,
                 Err(error) => {
                     eprintln!("vmagent: vsock accept failed: {error} (continuing)");
+                    // A persistent failure (EMFILE, a bad listener fd) must
+                    // not spin the loop at full CPU and starve the workload:
+                    // back off like the dial mode does between attempts.
+                    std::thread::sleep(vsock::RETRY_INTERVAL);
                     continue;
                 }
             };
@@ -326,6 +332,7 @@ impl Iterator for Accepted<'_> {
                     eprintln!(
                         "vmagent: cannot duplicate the vsock connection: {error} (continuing)"
                     );
+                    std::thread::sleep(vsock::RETRY_INTERVAL);
                 }
             }
         }
