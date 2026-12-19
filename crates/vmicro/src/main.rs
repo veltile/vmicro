@@ -31,9 +31,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-// Native provider modules are target-gated in production. Keep the
-// existing Unix Firecracker fixtures and portable Hyper-V model in tests.
-#[cfg(any(target_os = "linux", all(test, unix)))]
+// Native provider modules are target-gated in production. The Firecracker
+// module is compiled on every unix host so the shared guest command line
+// builder (`firecracker::guest_boot_args`) cannot drift between providers;
+// its Linux-only identity and spawn internals stay `#[cfg(target_os =
+// "linux")]`. The portable Hyper-V model and the Unix Firecracker fixtures
+// stay with their hosts.
+#[cfg(unix)]
 mod firecracker;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -661,7 +665,7 @@ fn run(command: Command) -> u8 {
     };
     match command {
         Command::Capabilities => {
-            let helpers = probe_helper_capabilities(&paths);
+            let helpers = capabilities_helpers(&paths);
             println!(
                 "{}",
                 serde_json::json!({
@@ -1678,8 +1682,17 @@ fn validate_forwards(forwards: &[ForwardSpec]) -> Result<(), String> {
 
 fn forwarded_cmdline(forwards: &[ForwardSpec]) -> Result<String, String> {
     const MAX: usize = 2048;
+    // The same per-architecture command line the Firecracker boot-source
+    // uses — one builder, no drift (the non-unix fallback only feeds the
+    // length validation; this provider has no non-unix spawn path).
+    #[cfg(unix)]
     let mut line = String::from(
-        "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux quiet init=/vmagent --vsock",
+        firecracker::guest_boot_args(std::env::consts::ARCH).map_err(|error| error.to_string())?,
+    );
+    #[cfg(not(unix))]
+    let mut line = String::from(
+        "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux quiet init=/vmagent \
+         --vsock-listen",
     );
     for f in forwards {
         line.push_str(&format!(" --forward {}:{}", f.port, f.guest_socket));
@@ -1690,6 +1703,26 @@ fn forwarded_cmdline(forwards: &[ForwardSpec]) -> Result<String, String> {
         ));
     }
     Ok(line)
+}
+
+/// One file's `sha256:…` digest, streamed like bundles, so the Firecracker
+/// staging can verify a copied asset against its pinned bytes.
+#[cfg(target_os = "linux")]
+fn hash_file(path: &std::path::Path) -> Result<String, String> {
+    let mut hash = Sha256State::new();
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let mut buffer = [0u8; 128 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hash.update(&buffer[..read]);
+    }
+    Ok(format!("sha256:{}", hash.finish_hex()))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -1759,14 +1792,8 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             return 2;
         }
     };
-    let fc = std::env::var_os("VMICRO_FC_BIN")
-        .map(PathBuf::from)
-        .or_else(|| paths.config.fc_bin.clone())
-        .unwrap_or_else(|| "firecracker".into());
-    let jailer = std::env::var_os("VMICRO_FC_JAILER")
-        .map(PathBuf::from)
-        .or_else(|| paths.config.fc_jailer.clone())
-        .unwrap_or_else(|| "jailer".into());
+    let fc = firecracker_configured_bin(paths);
+    let jailer = firecracker_configured_jailer(paths);
     let generation = match spawn_generation(spec.generation.as_deref()) {
         Ok(g) => g,
         Err(e) => {
@@ -1835,6 +1862,7 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         &PathBuf::from("mkfs.ext4"),
         paths.config.fc_uid.unwrap_or(1000),
         paths.config.fc_gid.unwrap_or(1000),
+        &hash_file,
     );
     match result {
         Ok(spawned) => {
@@ -2132,6 +2160,75 @@ fn probe_helper_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
             }
         }
     }
+}
+
+/// The `helpers` answer for `vmicro capabilities`: on Linux the selected
+/// Firecracker provider answers from its own launch facts, never from a
+/// VZ helper probe; every other host keeps the platform-helper probe and
+/// fails closed.
+fn capabilities_helpers(paths: &ResolvedPaths) -> serde_json::Value {
+    #[cfg(target_os = "linux")]
+    if supports_delegated_spawn(paths) {
+        return firecracker_provider_capabilities(paths);
+    }
+    probe_helper_capabilities(paths)
+}
+
+/// The pure capability table over provider launch facts (the
+/// `helper_capability_fields` style): `process_identity` needs the proc
+/// files the spawn path reads, `disk_id` needs the launch tools AND kvm,
+/// and the provider always carries the intent evidence.
+#[cfg(any(target_os = "linux", test))]
+fn firecracker_helper_capability_fields(
+    identity_readable: bool,
+    launch_tools_resolved: bool,
+    kvm_readable: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "process_identity": identity_readable,
+        "disk_id": launch_tools_resolved && kvm_readable,
+        "intent": true
+    })
+}
+
+/// Gather the Firecracker provider's own launch facts (the same
+/// resolutions as the spawn path) for the capabilities answer.
+#[cfg(target_os = "linux")]
+fn firecracker_provider_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
+    let identity_readable = std::fs::read_to_string("/proc/self/stat").is_ok()
+        && std::fs::read_dir("/proc/self/fd").is_ok();
+    let launch_tools_resolved = firecracker::resolve_launch_tools(
+        &firecracker_configured_bin(paths),
+        &firecracker_configured_jailer(paths),
+        &PathBuf::from("mkfs.ext4"),
+        firecracker::resolve_executable,
+    )
+    .is_ok();
+    let kvm_readable = firecracker::kvm_accessible_from_probe(
+        std::fs::metadata("/dev/kvm").is_ok_and(|metadata| metadata.is_file()),
+        std::fs::File::open("/dev/kvm").is_ok(),
+    );
+    firecracker_helper_capability_fields(identity_readable, launch_tools_resolved, kvm_readable)
+}
+
+/// The configured Firecracker binary: `VMICRO_FC_BIN`, then `fc_bin` in
+/// the config, then PATH (`firecracker`).
+#[cfg(target_os = "linux")]
+fn firecracker_configured_bin(paths: &ResolvedPaths) -> PathBuf {
+    std::env::var_os("VMICRO_FC_BIN")
+        .map(PathBuf::from)
+        .or_else(|| paths.config.fc_bin.clone())
+        .unwrap_or_else(|| PathBuf::from("firecracker"))
+}
+
+/// The configured jailer: `VMICRO_FC_JAILER`, then `fc_jailer` in the
+/// config, then PATH (`jailer`).
+#[cfg(target_os = "linux")]
+fn firecracker_configured_jailer(paths: &ResolvedPaths) -> PathBuf {
+    std::env::var_os("VMICRO_FC_JAILER")
+        .map(PathBuf::from)
+        .or_else(|| paths.config.fc_jailer.clone())
+        .unwrap_or_else(|| PathBuf::from("jailer"))
 }
 
 #[cfg(target_os = "macos")]
@@ -4051,7 +4148,13 @@ fn firecracker_terminal_evidence(
         .attempt_id
         .as_deref()
         .ok_or("record has no attempt binding")?;
-    let socket = firecracker::api_socket_path(&paths.state_dir, attempt)
+    // The jail directory name is the spawn's resolved binary file name; the
+    // configured path carries the same name (a PATH hit keeps its base
+    // name), so terminal evidence survives an uninstalled binary only when
+    // the configuration still names it.
+    let exec = firecracker::exec_file_name(&firecracker_configured_bin(paths))
+        .map_err(|_| "configured firecracker binary has no jail directory name")?;
+    let socket = firecracker::api_socket_path(&paths.state_dir, &exec, attempt)
         .map_err(|_| "attempt binding is invalid")?;
     let pid_gone = process_confirmed_dead(instance.pid as i32);
     firecracker::terminal_stop_evidence(pid_gone, firecracker::probe_api_socket(&socket))
@@ -4703,9 +4806,10 @@ mod tests {
     #[cfg(all(test, unix, not(target_os = "linux")))]
     use super::finish_confirmed_dead;
     use super::{
-        Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput, forwarded_cmdline,
-        helper_capability_fields, hyperv_powershell, resolve_spawn_spec, sha256_hex,
-        stopped_state_for_record, validate_forwards, version_line, write_stop_receipt,
+        Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput,
+        firecracker_helper_capability_fields, forwarded_cmdline, helper_capability_fields,
+        hyperv_powershell, resolve_spawn_spec, sha256_hex, stopped_state_for_record,
+        validate_forwards, version_line, write_stop_receipt,
     };
 
     /// A gone pid is a confirmed stop only for records whose identity can
@@ -5120,6 +5224,38 @@ mod tests {
                     .bytes()
                     .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         }));
+    }
+
+    /// F5: the Firecracker provider answers for its own helpers — the
+    /// pure table never consults a VZ helper and always carries intent.
+    #[test]
+    fn firecracker_provider_capabilities_table_answers_from_launch_facts() {
+        let full = firecracker_helper_capability_fields(true, true, true);
+        assert_eq!(
+            full,
+            serde_json::json!({
+                "process_identity": true, "disk_id": true, "intent": true
+            })
+        );
+        // disk_id needs BOTH the launch tools and readable kvm.
+        assert_eq!(
+            firecracker_helper_capability_fields(true, true, false)["disk_id"],
+            false
+        );
+        assert_eq!(
+            firecracker_helper_capability_fields(true, false, true)["disk_id"],
+            false
+        );
+        // identity alone fails closed without the proc files.
+        assert_eq!(
+            firecracker_helper_capability_fields(false, true, true)["process_identity"],
+            false
+        );
+        // intent is provider-native evidence, never a helper negotiation.
+        assert_eq!(
+            firecracker_helper_capability_fields(false, false, false)["intent"],
+            true
+        );
     }
 
     #[test]

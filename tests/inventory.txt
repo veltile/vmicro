@@ -4,10 +4,9 @@
 # host the gate runs on; a tagged target is required only on the matching host.
 #
 # macos-aarch64 counts are REAL: full `cargo test --workspace --locked
-# --all-targets --no-fail-fast` on darwin-arm64 (cargo 1.100.1; measured
-# 2026-12-19 and re-measured 2026-12-20 after adding the two ungated
-# hyperv_powershell unit tests), 20 targets, 338 passed, exit 0. No crate
-# has doc-tests (cargo printed no `Doc-tests` block).
+# --all-targets --no-fail-fast` on darwin-arm64 (cargo 1.100.1, 2026-12-20,
+# r3-f Firecracker spawn-path round), 20 targets, 357 passed, exit 0. No
+# crate has doc-tests (cargo printed no `Doc-tests` block).
 #
 # linux-x86_64 minimums are DERIVED from the `#![cfg(...)]`/`#[cfg(...)]`
 # gates in each file (NOT run — no Linux host in this task); the per-line
@@ -27,8 +26,8 @@ test:sec3_deadline_budget 7                # real 7 on macos-aarch64; derived: s
 test:sec3_decode_properties 2              # real 2 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
 test:serial_rpc 9                          # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:stats_protocol 4                      # real 4 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
-bin:vmicro 121                             # real 126 on macos-aarch64; derived: 121 on linux-x86_64 (same gates as before: 2 unit tests gated #[cfg(all(test, unix, not(target_os = "linux")))] in src/main.rs, 3 gated #[cfg(target_os = "macos")] in src/purge_guard/tests.rs; the 2 hyperv_powershell tests are ungated)
-test:firecracker_fixtures 56               # real 56 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+bin:vmicro 129                             # real 134 on macos-aarch64; derived: 129 on linux-x86_64 (2 unit tests gated #[cfg(all(test, unix, not(target_os = "linux")))] in src/main.rs, 3 gated #[cfg(target_os = "macos")] in src/purge_guard/tests.rs)
+test:firecracker_fixtures 58               # real 58 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:image_manifest 9                      # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:instance_cli 53                       # real 55 on macos-aarch64 (2 tests #[cfg(target_os = "macos")]); derived: 53 on linux-x86_64
 test:spawn 9                               # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
