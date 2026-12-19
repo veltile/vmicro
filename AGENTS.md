@@ -6,8 +6,8 @@
 lifecycle, not a self-written hypervisor. macOS uses a Swift helper over
 Virtualization.framework in `helpers/vz-micro`; the lightweight Hyper-V
 profile for Windows and Firecracker driver for Linux are planned. The sibling
-`../vmcrate` repository (in the same `bewray/` parent) is the orchestrator; it
-consumes a pinned `vmicro` binary.
+`../vmcrate` repository (a sibling directory checked out next to this
+repository) is the orchestrator; it consumes a pinned `vmicro` binary.
 
 ## Layers
 
