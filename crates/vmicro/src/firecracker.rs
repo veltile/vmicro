@@ -1024,7 +1024,11 @@ fn set_file_mode(path: &Path, mode: u32) -> Result<(), String> {
 
 /// Create the jail directory skeleton with fixed 0755 modes: the VMM's
 /// uid must traverse every level below the state root, whatever the
-/// caller's umask is.
+/// caller's umask is. The attempt directory is created EXCLUSIVELY
+/// (`create_dir`): a jail is never reused, so an existing directory is
+/// the typed `firecracker_jail_already_exists` refusal, never a merge
+/// into someone else's jail — this closes the check-then-act race of a
+/// separate existence check.
 #[cfg(unix)]
 pub fn prepare_jail_dirs(layout: &FirecrackerLayout) -> Result<(), String> {
     let exec_dir = layout
@@ -1032,9 +1036,28 @@ pub fn prepare_jail_dirs(layout: &FirecrackerLayout) -> Result<(), String> {
         .parent()
         .ok_or("invalid_firecracker_layout")?
         .to_path_buf();
+    std::fs::create_dir_all(&exec_dir).map_err(|error| {
+        format!(
+            "cannot create jail directory {}: {error}",
+            exec_dir.display()
+        )
+    })?;
+    set_file_mode(&exec_dir, 0o755)?;
+    std::fs::create_dir(&layout.attempt_dir).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "firecracker_jail_already_exists: {}",
+                layout.attempt_dir.display()
+            )
+        } else {
+            format!(
+                "cannot create jail directory {}: {error}",
+                layout.attempt_dir.display()
+            )
+        }
+    })?;
+    set_file_mode(&layout.attempt_dir, 0o755)?;
     for dir in [
-        exec_dir,
-        layout.attempt_dir.clone(),
         layout.jail_root.clone(),
         layout.jail_root.join("run"),
         layout.jail_root.join("dev"),
@@ -1044,6 +1067,54 @@ pub fn prepare_jail_dirs(layout: &FirecrackerLayout) -> Result<(), String> {
         set_file_mode(&dir, 0o755)?;
     }
     Ok(())
+}
+
+/// The kvm preflight for a jailed spawn: `/proc/misc` must list kvm and
+/// THIS caller must be able to open `/dev/kvm` for read and write —
+/// before any effect, so a host without KVM refuses instead of staging a
+/// jail that could never boot.
+#[cfg(target_os = "linux")]
+fn kvm_available() -> Result<(), String> {
+    let table = std::fs::read_to_string("/proc/misc")
+        .map_err(|error| format!("cannot read /proc/misc: {error}"))?;
+    kvm_minor_from_proc_misc(&table).ok_or_else(|| "no kvm device in /proc/misc".to_string())?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .map_err(|error| format!("cannot open /dev/kvm: {error}"))?;
+    Ok(())
+}
+
+/// The VMM identity must be able to READ the kernel and the rootfs by
+/// mode bits BEFORE any effect: staging hard-links the pinned objects and
+/// the link shares the source inode, so no mode change after staging can
+/// rescue an unreadable bundle. The refusal names the file's identity so
+/// an operator can make the bundle readable by that identity.
+#[cfg(unix)]
+fn bundle_readable_by(path: &Path, fc_uid: u32, fc_gid: u32, what: &str) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("cannot inspect {what} {}: {error}", path.display()))?;
+    if access_as(
+        fc_uid,
+        fc_gid,
+        metadata.uid(),
+        metadata.gid(),
+        metadata.permissions().mode(),
+        AccessCheck::Read,
+    ) {
+        Ok(())
+    } else {
+        Err(format!(
+            "firecracker_jail_access_refused: fc_uid {fc_uid} cannot read {} (uid {} gid {} \
+             mode {:o}); make the bundle readable by that identity",
+            path.display(),
+            metadata.uid(),
+            metadata.gid(),
+            metadata.permissions().mode() & 0o777,
+        ))
+    }
 }
 
 /// Copy `source` to `staged` and accept it only when its digest matches
@@ -1403,6 +1474,208 @@ pub struct SpawnedVmm {
     pub vsock_socket: PathBuf,
 }
 
+/// What one spawn attempt created so far. The failure guard removes
+/// exactly these artifacts — never anything the caller, an operator, or
+/// another attempt owned.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CreatedArtifacts {
+    /// The per-attempt jail directory (created exclusively by this spawn).
+    pub attempt_dir: Option<PathBuf>,
+    /// The generation-suffixed workspace disk (`create` only: `resume`
+    /// opened a disk that existed before this spawn).
+    pub workspace: Option<PathBuf>,
+    /// The disk identity sidecar `disk.json` (`create` only).
+    pub metadata: Option<PathBuf>,
+    /// The `<state>/<name>` directory holding the spawn's own files.
+    pub instance_dir: Option<PathBuf>,
+}
+
+/// The removal plan for a failed spawn, in removal order: the files of a
+/// `create` first, then the `<state>/<name>` directory (removed only when
+/// it is now empty), and the attempt directory always last (it is this
+/// spawn's own directory and is removed recursively). A `resume` plans
+/// ONLY the attempt directory: its workspace, disk identity, and instance
+/// directory existed before the spawn and are never removed on failure.
+pub fn failed_spawn_cleanup_plan(intent: &str, created: &CreatedArtifacts) -> Vec<PathBuf> {
+    let mut plan = Vec::new();
+    if intent == "create" {
+        for path in [created.workspace.as_ref(), created.metadata.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            plan.push(path.to_path_buf());
+        }
+        if let Some(dir) = created.instance_dir.as_ref() {
+            plan.push(dir.clone());
+        }
+    }
+    if let Some(attempt_dir) = created.attempt_dir.as_ref() {
+        plan.push(attempt_dir.clone());
+    }
+    plan
+}
+
+/// Whether a `/proc/<pid>/root` readlink target identifies a process
+/// chrooted into THIS jail. The kernel returns the resolved path, so the
+/// comparison must run against the canonical jail root: a state directory
+/// reached through a symlink would otherwise never match.
+pub fn process_in_jail(root_link: Option<&std::ffi::OsStr>, jail_root_canonical: &Path) -> bool {
+    root_link.is_some_and(|link| {
+        link.as_encoded_bytes() == jail_root_canonical.as_os_str().as_encoded_bytes()
+    })
+}
+
+/// Remove the planned artifacts of one failed spawn. Files (regular
+/// files, sockets, fifos — anything unlinkable) are unlinked; the attempt
+/// directory (the recursive entry, always planned last) is removed
+/// recursively; the `<state>/<name>` directory only when it is now empty.
+/// Symlinks are removed as links, never followed; a path that is already
+/// gone counts as removed. Every other failure is NAMED in the returned
+/// list so the guard's error can report it — nothing here is fatal.
+#[cfg(unix)]
+pub fn remove_created_artifacts(plan: &[PathBuf], attempt_dir: Option<&Path>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for path in plan {
+        let exists = match std::fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                failures.push(format!("{}: {error}", path.display()));
+                false
+            }
+        };
+        if !exists {
+            continue;
+        }
+        let is_dir = std::fs::symlink_metadata(path)
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false);
+        let result = if is_dir {
+            if attempt_dir == Some(path.as_path()) {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_dir(path)
+            }
+        } else {
+            std::fs::remove_file(path)
+        };
+        if let Err(error) = result {
+            failures.push(format!("{}: {error}", path.display()));
+        }
+    }
+    failures
+}
+
+/// The pids whose `/proc/<pid>/root` resolves exactly to the canonical
+/// jail root: every process chrooted into THIS jail. Pids that cannot be
+/// read (an unprivileged caller, another uid) are invisible here and are
+/// decided by signal failures and the re-read instead.
+#[cfg(target_os = "linux")]
+fn pids_chrooted_into(jail_root_canonical: &Path) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let link = std::fs::read_link(format!("/proc/{pid}/root")).ok();
+        if process_in_jail(
+            link.as_ref().map(|path| path.as_os_str()),
+            jail_root_canonical,
+        ) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+/// Stop everything chrooted into THIS jail: SIGKILL what the scans
+/// identify, wait at most 2 s, and re-read until the deadline. Returns
+/// whether the jail is PROVABLY empty and, when it is not, a pid that
+/// could not be provably stopped (0 when even the canonical jail root
+/// could not be derived — no process could be named). A process that
+/// cannot be read or signalled counts as not provably stopped.
+#[cfg(target_os = "linux")]
+fn sweep_jail(jail_root: &Path) -> (bool, Option<u32>) {
+    let Ok(jail_root_canonical) = std::fs::canonicalize(jail_root) else {
+        return (false, Some(0));
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let remaining = pids_chrooted_into(&jail_root_canonical);
+        if remaining.is_empty() {
+            return (true, None);
+        }
+        for pid in &remaining {
+            // SAFETY: kill takes a pid and a signal number.
+            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+        }
+        if std::time::Instant::now() >= deadline {
+            return (false, Some(remaining[0]));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The failure guard for a spawn that has already created its attempt
+/// directory: stop everything the jailer may have left chrooted into this
+/// jail, then remove exactly what this spawn created so the SAME command
+/// can be retried. When the jail cannot be proven empty, nothing is
+/// removed and the error names the blocking pid. Removal failures are
+/// ignored but NAMED in the error text.
+#[cfg(target_os = "linux")]
+fn failed_spawn_guard(
+    intent: &str,
+    created: &CreatedArtifacts,
+    layout: &FirecrackerLayout,
+    api_socket: &Path,
+    jailer_started: bool,
+    mut error: String,
+) -> String {
+    let mut jail_provably_empty = !jailer_started;
+    let mut blocking_pid = None;
+    if jailer_started {
+        // When the API socket already answers, the identified VMM goes
+        // first: socket ownership is the provider identity, and a signed
+        // signal beats a blind sweep.
+        if probe_api_socket(api_socket) == ApiProbe::Answering {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            if let Ok(identity) = resolve_vmm_identity(api_socket, deadline) {
+                if !terminate_vmm(identity.pid) {
+                    blocking_pid = Some(identity.pid);
+                }
+            }
+        }
+        // Then ALWAYS sweep /proc: the attempt directory was created
+        // exclusively moments ago, so any process chrooted into it is
+        // this spawn's.
+        let (empty, unprovable) = sweep_jail(&layout.jail_root);
+        if !empty {
+            jail_provably_empty = false;
+            blocking_pid = unprovable.or(blocking_pid);
+        }
+    }
+    if jail_provably_empty {
+        let plan = failed_spawn_cleanup_plan(intent, created);
+        let failures = remove_created_artifacts(&plan, created.attempt_dir.as_deref());
+        if !failures.is_empty() {
+            error.push_str(&format!(
+                "; cleanup could not remove {}",
+                failures.join("; ")
+            ));
+        }
+    } else {
+        error.push_str(&format!(
+            "; the jail {} was kept: {} could not be provably stopped",
+            layout.attempt_dir.display(),
+            blocking_pid.unwrap_or(0)
+        ));
+    }
+    error
+}
+
 /// The preflight verdict for a jailer running with its own stdio: a
 /// jailer that exits non-zero before daemonizing never produces a VMM,
 /// so the typed error carries the first bytes of its log and the failure
@@ -1485,6 +1758,16 @@ fn wait_for_jailer_preflight(child: &mut Child, log_path: &Path) -> Result<(), S
     }
 }
 
+/// One jailed spawn attempt. Every refusal runs BEFORE any effect; the
+/// effects then happen in a fixed order (state directory, exclusive jail
+/// skeleton, workspace, staging, jailer, API probes) and a failure guard
+/// keeps the state root retryable: a failed spawn that ran the guard
+/// leaves the state root such that the SAME command can be retried (for
+/// `create`: no `workspace_already_exists`, no
+/// `firecracker_jail_already_exists` — the attempt directory and the
+/// create-only files are removed, and a VMM left behind in the jail is
+/// stopped by a /proc sweep or the error names the pid that could not be
+/// provably stopped and the jail is left in place).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
@@ -1505,6 +1788,7 @@ pub fn spawn(
         jailer,
         mkfs,
     } = resolve_launch_tools(fc, jailer, mkfs, resolve_executable)?;
+    // ---- every refusal below runs BEFORE any effect ----
     for (label, p) in [
         ("firecracker", &fc),
         ("jailer", &jailer),
@@ -1514,9 +1798,15 @@ pub fn spawn(
             return Err(format!("{label} binary is missing: {}", p.display()));
         }
     }
-    for p in [&spec.kernel, &spec.rootfs] {
+    for (what, p) in [("kernel", &spec.kernel), ("rootfs", &spec.rootfs)] {
         if !p.is_file() {
             return Err(format!("required image file is missing: {}", p.display()));
+        }
+        // The images must also be openable by the caller: staging links or
+        // copies them, and an unreadable file would only fail later, after
+        // effects.
+        if let Err(error) = std::fs::OpenOptions::new().read(true).open(p) {
+            return Err(format!("cannot read {what} image {}: {error}", p.display()));
         }
     }
     let exec = exec_file_name(&fc).map_err(str::to_string)?;
@@ -1538,6 +1828,12 @@ pub fn spawn(
     jail_privilege_decision(euid, capabilities, uid)?;
     let ownership = workspace_ownership_decision(can_chown(euid, capabilities), euid, uid)
         .map_err(str::to_string)?;
+    // KVM must exist and be openable by THIS caller, and the VMM identity
+    // must be able to read the bundle by mode bits (staging hard-links
+    // the pinned objects, so no later mode change can rescue them).
+    kvm_available().map_err(|error| format!("firecracker_kvm_unavailable: {error}"))?;
+    bundle_readable_by(&spec.kernel, uid, gid, "kernel")?;
+    bundle_readable_by(&spec.rootfs, uid, gid, "rootfs")?;
     let jailer_version = Command::new(&jailer)
         .arg("--version")
         .output()
@@ -1547,16 +1843,19 @@ pub fn spawn(
     }
     let jailer_version = parse_version_output(&String::from_utf8_lossy(&jailer_version.stdout))
         .ok_or("firecracker-preflight: cannot parse jailer version")?;
+    // ---- effects, in this order ----
+    // (1) the state directory, then the workspace refusal or open.
     std::fs::create_dir_all(state)
         .map_err(|e| format!("cannot create Firecracker state directory: {e}"))?;
     let workspace = state.join(format!("workspace-{}-{}.ext4", spec.name, spec.generation));
     let metadata = state.join(&spec.name).join("disk.json");
+    let instance_dir = state.join(&spec.name);
     let identity = WorkspaceIdentity {
         disk_id: spec.disk_id.clone(),
         digest: spec.digest.clone(),
     };
     if spec.intent == "create" {
-        let instance_marker = state.join(&spec.name).join("instance.json");
+        let instance_marker = instance_dir.join("instance.json");
         if std::fs::symlink_metadata(&metadata).is_ok()
             || std::fs::symlink_metadata(&instance_marker).is_ok()
             || workspace.exists()
@@ -1566,96 +1865,130 @@ pub fn spawn(
     } else {
         open_workspace_disk(&workspace, &metadata, &identity)?;
     }
-    // Generation-suffixed working files: two generations of one name never
-    // share (or destroy) each other's disks.
-    if spec.intent == "create" {
-        if let Some(parent) = metadata.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create instance metadata directory: {e}"))?;
-        }
-        create_workspace_disk(
-            &workspace,
-            &metadata,
-            &identity,
-            2 * 1024 * 1024 * 1024,
-            |path| {
-                let out = Command::new(&mkfs)
-                    .args(["-F", path.to_str().ok_or("workspace path is not UTF-8")?])
-                    .output()
-                    .map_err(|e| format!("cannot run mkfs.ext4: {e}"))?;
-                if !out.status.success() {
-                    return Err("workspace-format-failed: mkfs.ext4 failed".into());
-                }
-                Ok(())
-            },
-        )?;
-    }
-    // Stage the jail before the jailer starts: directories the VMM uid can
-    // traverse, the pinned kernel and rootfs as hard links (or a verified
-    // copy), the VM's own workspace disk linked and owned by the jail
-    // identity, and the kvm device node inside the chroot.
+    // (2) the jail skeleton; the attempt directory is created EXCLUSIVELY
+    // (`create_dir`), so the never-reused rule is atomic against races.
     prepare_jail_dirs(&layout)?;
-    stage_bundle_asset(
-        &spec.kernel,
-        &layout.jail_root.join(JAIL_KERNEL_PATH),
-        file_digest,
-    )?;
-    stage_bundle_asset(
-        &spec.rootfs,
-        &layout.jail_root.join(JAIL_ROOTFS_PATH),
-        file_digest,
-    )?;
-    stage_workspace_disk(&workspace, &layout.jail_root.join(JAIL_WORKSPACE_PATH))?;
-    apply_workspace_ownership(&workspace, ownership, uid, gid)?;
-    stage_kvm_device(&layout.jail_root.join("dev/kvm"), uid, gid)?;
-    verify_stage_access(&layout, uid, gid)?;
-    let args = jailer_argv(&layout.short_id, &fc, state, uid, gid);
-    // The jailer runs with its own stdio and gets a bounded preflight
-    // window: a jailer that fails before daemonizing is a typed error at
-    // once, carrying the head of its log, instead of a 15-second socket
-    // timeout; a daemonizing jailer exits 0 and falls through to the
-    // socket wait. The child is never killed and never waited on here.
-    let jailer_log = layout.attempt_dir.join("jailer.log");
-    let mut jailer_child = start_jailer(&jailer, &args, &jailer_log)?;
-    wait_for_jailer_preflight(&mut jailer_child, &jailer_log)?;
-    let fc_socket = layout.api_socket.clone();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !fc_socket.exists() {
-        if std::time::Instant::now() > deadline {
-            return Err("firecracker-socket-timeout: control socket did not appear".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    // (3) from here the failure guard runs on ANY failure: it stops what
+    // the jailer may have left in this jail and removes what this spawn
+    // created, so the same command can be retried.
+    let mut created = CreatedArtifacts {
+        attempt_dir: Some(layout.attempt_dir.clone()),
+        instance_dir: Some(instance_dir),
+        ..Default::default()
+    };
+    if spec.intent == "create" {
+        created.workspace = Some(workspace.clone());
+        created.metadata = Some(metadata.clone());
     }
-    // Keep the API probes separate from guest RPC and do not start the VM
-    // until the VMM reports a version matching its jailer.
-    api_get(&fc_socket, "/")?;
-    let version = api_get(&fc_socket, "/version")?;
-    let vmm_version = version
-        .body
-        .get("firecracker_version")
-        .or_else(|| version.body.get("version"))
-        .and_then(serde_json::Value::as_str)
-        .ok_or("firecracker-preflight: /version omitted version")?;
-    let expected_version = std::env::var("VMICRO_FC_VERSION").ok();
-    compare_provider_versions(vmm_version, &jailer_version, expected_version.as_deref())?;
-    // Identify the long-lived VMM behind the API socket BEFORE the VM is
-    // configured: the jailer launcher exits on --daemonize, and only the
-    // VMM itself binds the socket, so socket ownership is the provider
-    // identity recorded in the instance registry.
-    let vsock = layout.vsock_socket.clone();
-    let identity_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let identity = resolve_vmm_identity(&fc_socket, identity_deadline)?;
-    let boot_args = guest_boot_args(std::env::consts::ARCH).map_err(str::to_string)?;
-    configure_and_start(&fc_socket, spec, boot_args, spec.cid).inspect_err(|_| {
-        // The VMM is identified and the VM start failed: do not leave an
-        // orphan provider running with no instance record.
-        terminate_vmm(identity.pid);
-    })?;
-    Ok(SpawnedVmm {
-        pid: identity.pid,
-        proc_start: identity.proc_start,
-        vsock_socket: vsock,
-    })
+    let mut jailer_started = false;
+    let outcome = (|| -> Result<SpawnedVmm, String> {
+        // (4) the workspace create/mkfs. Generation-suffixed working
+        // files: two generations of one name never share (or destroy)
+        // each other's disks.
+        if spec.intent == "create" {
+            if let Some(parent) = metadata.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create instance metadata directory: {e}"))?;
+            }
+            create_workspace_disk(
+                &workspace,
+                &metadata,
+                &identity,
+                2 * 1024 * 1024 * 1024,
+                |path| {
+                    let out = Command::new(&mkfs)
+                        .args(["-F", path.to_str().ok_or("workspace path is not UTF-8")?])
+                        .output()
+                        .map_err(|e| format!("cannot run mkfs.ext4: {e}"))?;
+                    if !out.status.success() {
+                        return Err("workspace-format-failed: mkfs.ext4 failed".into());
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        // (5) the provider manifest goes here (written by the supervisor's
+        // provider-footprint step, before the jailer starts).
+        // (6) staging: directories the VMM uid can traverse (done above),
+        // the pinned kernel and rootfs as hard links (or a verified copy),
+        // the VM's own workspace disk linked and owned by the jail
+        // identity, and the kvm device node inside the chroot.
+        stage_bundle_asset(
+            &spec.kernel,
+            &layout.jail_root.join(JAIL_KERNEL_PATH),
+            file_digest,
+        )?;
+        stage_bundle_asset(
+            &spec.rootfs,
+            &layout.jail_root.join(JAIL_ROOTFS_PATH),
+            file_digest,
+        )?;
+        stage_workspace_disk(&workspace, &layout.jail_root.join(JAIL_WORKSPACE_PATH))?;
+        apply_workspace_ownership(&workspace, ownership, uid, gid)?;
+        stage_kvm_device(&layout.jail_root.join("dev/kvm"), uid, gid)?;
+        verify_stage_access(&layout, uid, gid)?;
+        // (7) the jailer, with its own stdio and a bounded preflight
+        // window: a jailer that fails before daemonizing is a typed error
+        // at once, carrying the head of its log, instead of a 15-second
+        // socket timeout; a daemonizing jailer exits 0 and falls through
+        // to the socket wait. The child is never killed and never waited
+        // on here.
+        let args = jailer_argv(&layout.short_id, &fc, state, uid, gid);
+        let jailer_log = layout.attempt_dir.join("jailer.log");
+        let mut jailer_child = start_jailer(&jailer, &args, &jailer_log)?;
+        jailer_started = true;
+        wait_for_jailer_preflight(&mut jailer_child, &jailer_log)?;
+        // (8) the socket wait, the API probes, the VMM identity, configure.
+        let fc_socket = layout.api_socket.clone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !fc_socket.exists() {
+            if std::time::Instant::now() > deadline {
+                return Err("firecracker-socket-timeout: control socket did not appear".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // Keep the API probes separate from guest RPC and do not start the VM
+        // until the VMM reports a version matching its jailer.
+        api_get(&fc_socket, "/")?;
+        let version = api_get(&fc_socket, "/version")?;
+        let vmm_version = version
+            .body
+            .get("firecracker_version")
+            .or_else(|| version.body.get("version"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or("firecracker-preflight: /version omitted version")?;
+        let expected_version = std::env::var("VMICRO_FC_VERSION").ok();
+        compare_provider_versions(vmm_version, &jailer_version, expected_version.as_deref())?;
+        // Identify the long-lived VMM behind the API socket BEFORE the VM is
+        // configured: the jailer launcher exits on --daemonize, and only the
+        // VMM itself binds the socket, so socket ownership is the provider
+        // identity recorded in the instance registry.
+        let vsock = layout.vsock_socket.clone();
+        let identity_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let identity = resolve_vmm_identity(&fc_socket, identity_deadline)?;
+        let boot_args = guest_boot_args(std::env::consts::ARCH).map_err(str::to_string)?;
+        configure_and_start(&fc_socket, spec, boot_args, spec.cid).inspect_err(|_| {
+            // The VMM is identified and the VM start failed: do not leave an
+            // orphan provider running with no instance record.
+            terminate_vmm(identity.pid);
+        })?;
+        Ok(SpawnedVmm {
+            pid: identity.pid,
+            proc_start: identity.proc_start,
+            vsock_socket: vsock,
+        })
+    })();
+    match outcome {
+        Ok(spawned) => Ok(spawned),
+        Err(error) => Err(failed_spawn_guard(
+            &spec.intent,
+            &created,
+            &layout,
+            &layout.api_socket,
+            jailer_started,
+            error,
+        )),
+    }
 }
 
 // firecracker vsock protocol (published): each packet has an 8-byte LE
@@ -2270,6 +2603,128 @@ mod tests {
         // An empty log still names the typed failure.
         let empty = jailer_exit_verdict(Some(exited_one), "").unwrap_err();
         assert!(empty.ends_with("exit status: 1: "), "{empty}");
+    }
+
+    /// F4: the cleanup plan is intent-scoped (resume removes only the
+    /// attempt directory), jail membership is an exact canonical
+    /// comparison, and the removal routine unlinks files, sockets and
+    /// fifos, removes a planted symlink as a link (never its target), and
+    /// keeps a non-empty instance directory.
+    #[test]
+    fn failed_spawn_cleanup_plan_and_removal_are_scoped_and_symlink_safe() {
+        let attempt_dir = PathBuf::from("/state/firecracker/0123456789abcdef");
+        let created = CreatedArtifacts {
+            attempt_dir: Some(attempt_dir.clone()),
+            workspace: Some(PathBuf::from("/state/workspace-demo-g1.ext4")),
+            metadata: Some(PathBuf::from("/state/demo/disk.json")),
+            instance_dir: Some(PathBuf::from("/state/demo")),
+        };
+        assert_eq!(
+            failed_spawn_cleanup_plan("create", &created),
+            vec![
+                PathBuf::from("/state/workspace-demo-g1.ext4"),
+                PathBuf::from("/state/demo/disk.json"),
+                PathBuf::from("/state/demo"),
+                attempt_dir.clone(),
+            ],
+            "create removes its own files, the instance directory when empty, and the jail"
+        );
+        assert_eq!(
+            failed_spawn_cleanup_plan("resume", &created),
+            vec![attempt_dir.clone()],
+            "resume never removes a workspace that existed before"
+        );
+
+        // Jail membership: the kernel returns resolved paths, so the
+        // comparison is exact and canonical.
+        let canonical = Path::new("/srv/vmicro/firecracker/0123456789abcdef/root");
+        assert!(process_in_jail(
+            Some(std::ffi::OsStr::new(
+                "/srv/vmicro/firecracker/0123456789abcdef/root"
+            )),
+            canonical
+        ));
+        assert!(!process_in_jail(
+            Some(std::ffi::OsStr::new("/srv/vmicro/other/root")),
+            canonical
+        ));
+        assert!(
+            !process_in_jail(None, canonical),
+            "an unreadable root link proves nothing"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // A short literal root: the unix socket below must fit into a
+            // sockaddr_un, and macOS default temp directories exceed it.
+            let root = PathBuf::from(format!("/tmp/vmicro-fc-cleanup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let instance_dir = root.join("demo");
+            let attempt_dir = root.join("firecracker").join("0123456789abcdef");
+            let jail_root = attempt_dir.join("root");
+            std::fs::create_dir_all(jail_root.join("run")).unwrap();
+            std::fs::create_dir_all(&instance_dir).unwrap();
+            std::fs::write(instance_dir.join("operator-file"), b"keep me").unwrap();
+            std::fs::write(instance_dir.join("disk.json"), b"{}").unwrap();
+            std::fs::write(root.join("workspace-demo-g1.ext4"), b"disk").unwrap();
+            std::fs::write(jail_root.join("vmlinux"), b"kernel").unwrap();
+            std::fs::write(jail_root.join("rootfs.ext4"), b"rootfs").unwrap();
+            // Stand-ins for the sockets and the kvm node, plus a symlink
+            // planted exactly where the workspace link would be.
+            let listener =
+                std::os::unix::net::UnixListener::bind(jail_root.join("run/api.sock")).unwrap();
+            let fifo = jail_root.join("dev/kvm");
+            // SAFETY: mkfifo takes a path pointer and a mode.
+            unsafe {
+                libc::mkfifo(
+                    std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
+                        .unwrap()
+                        .as_ptr(),
+                    0o600,
+                )
+            };
+            // The link target lives OUTSIDE the removed tree: it must
+            // survive the attempt directory's recursive removal only if
+            // the routine treats the link as a link.
+            let target = root.join("real-workspace.img");
+            std::fs::write(&target, b"the real inode").unwrap();
+            symlink(
+                "../../../real-workspace.img",
+                jail_root.join("workspace.img"),
+            )
+            .unwrap();
+
+            let created = CreatedArtifacts {
+                attempt_dir: Some(attempt_dir.clone()),
+                workspace: Some(root.join("workspace-demo-g1.ext4")),
+                metadata: Some(instance_dir.join("disk.json")),
+                instance_dir: Some(instance_dir.clone()),
+            };
+            let plan = failed_spawn_cleanup_plan("create", &created);
+            let failures = remove_created_artifacts(&plan, Some(&attempt_dir));
+            assert!(!root.join("workspace-demo-g1.ext4").exists());
+            assert!(!instance_dir.join("disk.json").exists());
+            assert!(!attempt_dir.exists(), "the jail is removed recursively");
+            assert!(
+                instance_dir.join("operator-file").exists(),
+                "a non-empty instance directory stays"
+            );
+            // The only removal failure is the kept non-empty instance
+            // directory, and it is NAMED, never fatal.
+            assert_eq!(failures.len(), 1, "{failures:?}");
+            assert!(
+                failures[0].starts_with(&format!("{}:", instance_dir.display()))
+                    && failures[0].contains("Directory not empty"),
+                "{failures:?}"
+            );
+            assert!(
+                target.exists() && std::fs::read(&target).unwrap() == b"the real inode",
+                "the removal never followed the planted symlink"
+            );
+            drop(listener);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     /// F3: access(2)-equivalent reasoning over a stat result, including the
