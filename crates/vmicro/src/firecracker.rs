@@ -272,30 +272,58 @@ pub fn refuse_existing_jail(attempt_dir: &Path) -> Result<(), String> {
 }
 
 /// The provider footprint of one Firecracker instance, self-describing in
-/// `<state>/<name>/provider.json`. The jail (directory) and the workspace
-/// (disk file) are exactly what a `purge` — and a verified `resume`
-/// retiring its previous attempt — must remove beyond the generic
-/// instance files.
+/// `<state>/<name>/provider.json`: EVERY jail directory that may hold a
+/// live VMM for the instance (normally one; a resume between its
+/// pre-jailer write and its verified rewrite lists the previous jails
+/// ahead of the new one), plus the workspace (disk file) — exactly what
+/// a `purge` — and a verified `resume` retiring its previous attempts —
+/// must remove beyond the generic instance files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderArtifacts {
-    /// The jail directory `<state>/<exec file name>/<jail id>`.
-    pub jail: PathBuf,
-    /// The jail id component (16 lowercase hex digits).
-    pub jail_id: String,
+    /// Every jail entry `<exec file name>/<jail id>` that may hold a
+    /// live VMM for this instance, in manifest order.
+    pub jails: Vec<String>,
     /// The workspace disk FILE NAME under `<state>`.
     pub workspace: String,
 }
 
 /// The exact field set a provider.json may carry; anything else is an
 /// error (fail closed).
-const PROVIDER_MANIFEST_FIELDS: [&str; 3] = ["provider", "jail", "workspace"];
+const PROVIDER_MANIFEST_FIELDS: [&str; 3] = ["provider", "jails", "workspace"];
+
+/// Validate one manifest jail entry `<exec file name>/<jail id>` with
+/// the layout rules (one safe path component over exactly 16 lowercase
+/// hex digits) and return its directory under `state`.
+fn parse_jail_entry(entry: &str, state: &Path) -> Result<PathBuf, String> {
+    let (exec, jail_id) = entry
+        .split_once('/')
+        .ok_or("invalid provider.json: every jail must be <exec file name>/<jail id>")?;
+    if valid_exec_file_name(exec).is_err() {
+        return Err(format!(
+            "invalid provider.json: jail {entry:?} is not a safe path under the state root"
+        ));
+    }
+    // Rebuild the layout: the jail id must be exactly 16 lowercase hex
+    // digits, so the path provably resolves under <state> as one
+    // `<exec>/<jail id>` component pair.
+    let layout = firecracker_layout(state, exec, jail_id)
+        .map_err(|error| format!("invalid provider.json: jail {entry:?}: {error}"))?;
+    Ok(layout.attempt_dir)
+}
 
 impl ProviderArtifacts {
+    /// The jail DIRECTORIES under `state`, in manifest order — what a
+    /// purge and a verified resume sweep and remove.
+    pub fn jail_dirs(&self, state: &Path) -> Vec<PathBuf> {
+        self.jails.iter().map(|jail| state.join(jail)).collect()
+    }
+
     /// Parse and validate a provider.json payload. Fail closed:
-    /// `provider` must be `firecracker`; `jail` must be exactly `<one
-    /// safe path component>/<16 lowercase hex digits>` and, rebuilt
-    /// through [`firecracker_layout`], provably resolves under
-    /// `<state>`; `workspace` must be exactly
+    /// `provider` must be `firecracker`; `jails` must be a NON-EMPTY
+    /// list of `<one safe path component>/<16 lowercase hex digits>`
+    /// entries — each, rebuilt through [`firecracker_layout`], provably
+    /// resolving under `<state>`, without duplicates; `workspace` must be
+    /// exactly
     /// `workspace-<name>-<generation: up to 64 lowercase hex digits>.ext4`;
     /// unknown fields and trailing bytes are errors.
     pub fn parse(bytes: &[u8], state: &Path, name: &str) -> Result<ProviderArtifacts, String> {
@@ -314,23 +342,26 @@ impl ProviderArtifacts {
         if object.get("provider").and_then(serde_json::Value::as_str) != Some("firecracker") {
             return Err("invalid provider.json: provider must be \"firecracker\"".into());
         }
-        let jail_text = object
-            .get("jail")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("invalid provider.json: jail must be a string")?;
-        let (exec, jail_id) = jail_text
-            .split_once('/')
-            .ok_or("invalid provider.json: jail must be <exec file name>/<jail id>")?;
-        if valid_exec_file_name(exec).is_err() {
-            return Err(format!(
-                "invalid provider.json: jail {jail_text:?} is not a safe path under the state root"
-            ));
+        let jails_value = object
+            .get("jails")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("invalid provider.json: jails must be a non-empty list")?;
+        if jails_value.is_empty() {
+            return Err("invalid provider.json: jails must be a non-empty list".into());
         }
-        // Rebuild the layout: the jail id must be exactly 16 lowercase hex
-        // digits, so the path provably resolves under <state> as one
-        // `<exec>/<jail id>` component pair.
-        let layout = firecracker_layout(state, exec, jail_id)
-            .map_err(|error| format!("invalid provider.json: jail {jail_text:?}: {error}"))?;
+        let mut jails = Vec::new();
+        for entry in jails_value {
+            let jail = entry
+                .as_str()
+                .ok_or("invalid provider.json: every jail must be a string")?;
+            parse_jail_entry(jail, state)?;
+            if jails.iter().any(|listed| listed == jail) {
+                return Err(format!(
+                    "invalid provider.json: jail {jail:?} is listed twice"
+                ));
+            }
+            jails.push(jail.to_owned());
+        }
         let workspace = object
             .get("workspace")
             .and_then(serde_json::Value::as_str)
@@ -355,52 +386,90 @@ impl ProviderArtifacts {
             );
         }
         Ok(ProviderArtifacts {
-            jail: layout.attempt_dir,
-            jail_id: layout.short_id,
+            jails,
             workspace: workspace.to_owned(),
         })
     }
 }
 
 /// Write `<state>/<name>/provider.json` — the instance's self-describing
-/// provider footprint. Always written AFTER the workspace exists and
-/// BEFORE the jailer starts, so a parseable manifest always names a real
-/// workspace.
+/// provider footprint naming EVERY jail that may hold a live VMM for the
+/// instance. Always written AFTER the workspace exists and BEFORE the
+/// jailer starts, so a parseable manifest always names a real workspace.
+/// Every jail entry is validated with the same rule the parser applies,
+/// so a manifest this function wrote always parses.
 #[cfg(unix)]
 pub fn write_provider_manifest(
     path: &Path,
-    exec_file_name: &str,
-    jail_id: &str,
+    jails: &[String],
     workspace: &str,
 ) -> Result<(), String> {
+    if jails.is_empty() {
+        return Err("invalid provider.json: jails must be a non-empty list".into());
+    }
+    for jail in jails {
+        parse_jail_entry(jail, Path::new("/"))?;
+    }
     let payload = serde_json::json!({
         "provider": "firecracker",
-        "jail": format!("{exec_file_name}/{jail_id}"),
+        "jails": jails,
         "workspace": workspace,
     });
     let bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
     std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-/// Refuse while a process is still chrooted into this jail: the typed
-/// `firecracker_jail_still_in_use: <pid>` names the first blocking pid.
-/// A jail whose root cannot be canonicalized is already gone (nothing
-/// can be in use — the retry path). Without /proc (a non-Linux host) no
-/// Firecracker jail can be running, so nothing blocks here; the jail
-/// directory removal below still proves the footprint gone or fails.
+/// The jail entries a RESUME writes before its jailer starts: the
+/// previous manifest's entries (a manifest that no longer parses names
+/// no removable jail and is dropped) ahead of this attempt's jail —
+/// through the two-jail window, every jail that may hold a live VMM
+/// stays named. Pure and table-tested; the Linux spawn applies it
+/// verbatim.
+pub fn resume_manifest_entries(
+    previous: Option<&ProviderArtifacts>,
+    exec: &str,
+    jail_id: &str,
+) -> Vec<String> {
+    let this_jail = format!("{exec}/{jail_id}");
+    let mut entries = previous
+        .map(|artifacts| artifacts.jails.clone())
+        .unwrap_or_default();
+    entries.retain(|jail| *jail != this_jail);
+    entries.push(this_jail);
+    entries
+}
+
+/// The jail entries a verified resume's manifest finally lists: this
+/// attempt's jail, then every previous jail whose retirement did not
+/// complete (still live, or its removal failed) — a leftover stays
+/// named, so a later purge still sees it. Pure and table-tested; the
+/// Linux retire applies it verbatim.
+pub fn retired_manifest_entries(this_jail: String, unretired: Vec<String>) -> Vec<String> {
+    let mut entries = vec![this_jail];
+    entries.extend(unretired);
+    entries
+}
+
+/// Refuse while a process is still chrooted into ANY jail the manifest
+/// names: the typed `firecracker_jail_still_in_use: <pid>` names the
+/// first blocking pid. A jail whose root cannot be canonicalized is
+/// already gone (nothing can be in use — the retry path). Without /proc
+/// (a non-Linux host) no Firecracker jail can be running, so nothing
+/// blocks here; the jail directory removal below still proves the
+/// footprint gone or fails.
 #[cfg(unix)]
-pub fn refuse_jail_in_use(jail_dir: &Path) -> Result<(), String> {
+pub fn refuse_jail_in_use(jails: &[PathBuf]) -> Result<(), String> {
     // Without /proc (a non-Linux host) no Firecracker jail can be running,
     // so nothing can block here.
     #[cfg(not(target_os = "linux"))]
-    let _ = jail_dir;
+    let _ = jails;
     #[cfg(target_os = "linux")]
-    {
+    for jail_dir in jails {
         let jail_root = jail_dir.join("root");
         // A jail whose root cannot be canonicalized is already gone
         // (nothing can be in use — the retry path).
         let Ok(jail_root_canonical) = std::fs::canonicalize(&jail_root) else {
-            return Ok(());
+            continue;
         };
         let in_jail = pids_chrooted_into(&jail_root_canonical)
             .map_err(|error| format!("cannot inspect /proc: {error}"))?;
@@ -1942,13 +2011,16 @@ fn sweep_jail(jail_root: &Path) -> SweepVerdict {
     }
 }
 
-/// A verified resume retires the PREVIOUS attempt's jail named in an
-/// existing provider manifest: the same parse/validate and sweep rules as
-/// a purge apply (only a provably empty jail is removed), the manifest is
-/// overwritten with THIS attempt's jail first, and any failure is
-/// reported on stderr — never fatal; purge still names the leftovers.
+/// A verified resume retires the PREVIOUS attempts' jails named in the
+/// manifest written before the jailer started: the same parse/validate
+/// and sweep rules as a purge apply, and each jail different from this
+/// attempt's is removed only when the sweep proves it empty. One whose
+/// retirement does not complete — still live, or its removal failed —
+/// STAYS NAMED in the final manifest, so a later purge still sees it.
+/// The manifest is rewritten with the final form only after every
+/// retirement attempt; every failure is reported on stderr, never fatal.
 #[cfg(target_os = "linux")]
-fn retire_previous_jail(
+fn retire_previous_jails(
     manifest_path: &Path,
     state: &Path,
     name: &str,
@@ -1956,33 +2028,46 @@ fn retire_previous_jail(
     jail_id: &str,
     workspace: &str,
 ) {
+    let this_jail = format!("{exec}/{jail_id}");
     let previous = std::fs::read(manifest_path)
         .ok()
         .and_then(|bytes| ProviderArtifacts::parse(&bytes, state, name).ok());
-    if let Err(error) = write_provider_manifest(manifest_path, exec, jail_id, workspace) {
-        eprintln!("spawn: cannot update the provider manifest: {error}");
-        return;
-    }
     let Some(previous) = previous else {
-        return; // no parseable previous footprint: nothing to retire
-    };
-    if previous.jail == state.join(exec).join(jail_id) {
-        return; // the same jail: nothing to retire
-    }
-    let verdict = sweep_jail(&previous.jail.join("root"));
-    if let SweepVerdict::Occupied { pid } | SweepVerdict::Undetermined { pid } = verdict {
-        eprintln!(
-            "spawn: the previous jail {} was kept: {} could not be provably stopped",
-            previous.jail.display(),
-            unprovable_pid_text(pid)
-        );
+        // No parseable previous footprint: nothing to retire.
+        if let Err(error) = write_provider_manifest(manifest_path, &[this_jail], workspace) {
+            eprintln!("spawn: cannot update the provider manifest: {error}");
+        }
         return;
+    };
+    let mut unretired = Vec::new();
+    for jail in &previous.jails {
+        if *jail == this_jail {
+            continue; // the same jail: nothing to retire
+        }
+        let jail_dir = state.join(jail);
+        match sweep_jail(&jail_dir.join("root")) {
+            SweepVerdict::Empty => {
+                if let Err(error) = std::fs::remove_dir_all(&jail_dir) {
+                    eprintln!(
+                        "spawn: the previous jail {} could not be removed: {error}",
+                        jail_dir.display()
+                    );
+                    unretired.push(jail.clone());
+                }
+            }
+            SweepVerdict::Occupied { pid } | SweepVerdict::Undetermined { pid } => {
+                eprintln!(
+                    "spawn: the previous jail {} was kept: {} could not be provably stopped",
+                    jail_dir.display(),
+                    unprovable_pid_text(pid)
+                );
+                unretired.push(jail.clone());
+            }
+        }
     }
-    if let Err(error) = std::fs::remove_dir_all(&previous.jail) {
-        eprintln!(
-            "spawn: the previous jail {} could not be removed: {error}",
-            previous.jail.display()
-        );
+    let final_jails = retired_manifest_entries(this_jail, unretired);
+    if let Err(error) = write_provider_manifest(manifest_path, &final_jails, workspace) {
+        eprintln!("spawn: cannot update the provider manifest: {error}");
     }
 }
 
@@ -2353,12 +2438,28 @@ pub fn spawn(
             )?;
         }
         // (5) the provider manifest: the instance's provider footprint is
-        // self-describing, so purge (and a later resume) can find the jail
-        // and the workspace. Written after the workspace exists and
-        // BEFORE the jailer starts. A resume keeps the PREVIOUS attempt's
-        // value until the new VMM runs (retired below).
+        // self-describing and names EVERY jail that may hold a live VMM.
+        // Written after the workspace exists and BEFORE the jailer
+        // starts. A `create` lists this attempt's jail; a `resume` lists
+        // the previous entries ahead of it ([`resume_manifest_entries`]),
+        // so a crash between the two writes leaves both jails named. The
+        // previous entries are retired only once the new VMM is verified
+        // (`retire_previous_jails` below).
         if spec.intent == "create" {
-            write_provider_manifest(&manifest, &exec, &layout.short_id, &workspace_file_name)?;
+            write_provider_manifest(
+                &manifest,
+                &[format!("{exec}/{}", layout.short_id)],
+                &workspace_file_name,
+            )?;
+        } else {
+            let previous = std::fs::read(&manifest)
+                .ok()
+                .and_then(|bytes| ProviderArtifacts::parse(&bytes, state, &spec.name).ok());
+            write_provider_manifest(
+                &manifest,
+                &resume_manifest_entries(previous.as_ref(), &exec, &layout.short_id),
+                &workspace_file_name,
+            )?;
         }
         // (6) staging: directories the VMM uid can traverse (done above),
         // the pinned kernel and rootfs as hard links (or a verified copy),
@@ -2423,11 +2524,12 @@ pub fn spawn(
             // orphan provider running with no instance record.
             terminate_vmm(identity.pid);
         })?;
-        // The new VMM is configured and running: the PREVIOUS attempt's
-        // jail (named in an existing provider manifest) can retire now —
-        // the manifest held its value until the new VMM was verified.
+        // The new VMM is configured and running: the PREVIOUS attempts'
+        // jails named in the pre-jailer manifest can retire now, and the
+        // manifest takes its final form (this attempt's jail, plus any
+        // previous jail whose retirement did not complete).
         if spec.intent == "resume" {
-            retire_previous_jail(
+            retire_previous_jails(
                 &manifest,
                 state,
                 &spec.name,
@@ -3748,29 +3850,34 @@ mod tests {
         assert!(api_socket_path(Path::new("/state"), "firecracker", "short").is_err());
     }
 
-    /// F6: the provider manifest parses fail closed — exactly the three
-    /// fields, a safe jail under <state>, and the instance's own
-    /// generation-suffixed workspace; everything else is an error.
+    /// G5/F6: the provider manifest parses fail closed — exactly the
+    /// three fields, a NON-EMPTY list of safe jails under <state> without
+    /// duplicates, and the instance's own generation-suffixed workspace;
+    /// everything else is an error.
     #[test]
     fn provider_artifacts_parse_fails_closed() {
         let state = Path::new("/state");
-        let valid = format!(
-            r#"{{"provider":"firecracker","jail":"firecracker/{}","workspace":"workspace-demo-{}.ext4"}}"#,
-            "0123456789abcdef", "ab12cd34ef56"
+        let manifest = |jails: &str, workspace: &str, provider: &str| {
+            format!(r#"{{"provider":"{provider}","jails":{jails},"workspace":"{workspace}"}}"#)
+        };
+        let valid = manifest(
+            r#"["firecracker/0123456789abcdef"]"#,
+            "workspace-demo-ab12cd34ef56.ext4",
+            "firecracker",
         );
         let artifacts = ProviderArtifacts::parse(valid.as_bytes(), state, "demo").unwrap();
+        assert_eq!(artifacts.jails, vec!["firecracker/0123456789abcdef"]);
         assert_eq!(
-            artifacts.jail,
-            PathBuf::from("/state/firecracker/0123456789abcdef")
+            artifacts.jail_dirs(state),
+            vec![PathBuf::from("/state/firecracker/0123456789abcdef")]
         );
-        assert_eq!(artifacts.jail_id, "0123456789abcdef");
         assert_eq!(artifacts.workspace, "workspace-demo-ab12cd34ef56.ext4");
         // A 64-hex-digit generation is the maximum and still valid.
         let long = ProviderArtifacts::parse(
-            format!(
-                r#"{{"provider":"firecracker","jail":"firecracker/{}","workspace":"workspace-demo-{}.ext4"}}"#,
-                "0123456789abcdef",
-                "a".repeat(64)
+            manifest(
+                r#"["firecracker/0123456789abcdef"]"#,
+                &format!("workspace-demo-{}.ext4", "a".repeat(64)),
+                "firecracker",
             )
             .as_bytes(),
             state,
@@ -3781,14 +3888,52 @@ mod tests {
             long.workspace,
             format!("workspace-demo-{}.ext4", "a".repeat(64))
         );
+        // Two entries parse in manifest order: a resume between its
+        // pre-jailer write and its verified rewrite names both jails.
+        let two = ProviderArtifacts::parse(
+            manifest(
+                r#"["firecracker/0123456789abcdef","firecracker/fedcba9876543210"]"#,
+                "workspace-demo-ab12cd34ef56.ext4",
+                "firecracker",
+            )
+            .as_bytes(),
+            state,
+            "demo",
+        )
+        .unwrap();
+        assert_eq!(
+            two.jail_dirs(state),
+            vec![
+                PathBuf::from("/state/firecracker/0123456789abcdef"),
+                PathBuf::from("/state/firecracker/fedcba9876543210"),
+            ]
+        );
 
-        let manifest = |jail: &str, workspace: &str, provider: &str| {
-            format!(r#"{{"provider":"{provider}","jail":"{jail}","workspace":"{workspace}"}}"#)
-        };
-        // `..` in the jail is never a safe path component.
+        // An EMPTY jail list is refused (it would name no removable jail).
+        let error = ProviderArtifacts::parse(
+            manifest("[]", "workspace-demo-ab12cd34ef56.ext4", "firecracker").as_bytes(),
+            state,
+            "demo",
+        )
+        .unwrap_err();
+        assert!(error.contains("jails must be a non-empty list"), "{error}");
+        // A duplicate entry is refused.
         let error = ProviderArtifacts::parse(
             manifest(
-                "../elsewhere/0123456789abcdef",
+                r#"["firecracker/0123456789abcdef","firecracker/0123456789abcdef"]"#,
+                "workspace-demo-ab12cd34ef56.ext4",
+                "firecracker",
+            )
+            .as_bytes(),
+            state,
+            "demo",
+        )
+        .unwrap_err();
+        assert!(error.contains("is listed twice"), "{error}");
+        // `..` in a jail entry is never a safe path component.
+        let error = ProviderArtifacts::parse(
+            manifest(
+                r#"["../elsewhere/0123456789abcdef"]"#,
                 "workspace-demo-ab12cd34ef56.ext4",
                 "firecracker",
             )
@@ -3802,7 +3947,7 @@ mod tests {
         assert!(
             ProviderArtifacts::parse(
                 manifest(
-                    "/elsewhere/0123456789abcdef",
+                    r#"["/elsewhere/0123456789abcdef"]"#,
                     "workspace-demo-ab12cd34ef56.ext4",
                     "firecracker"
                 )
@@ -3812,11 +3957,11 @@ mod tests {
             )
             .is_err()
         );
-        // Uppercase hex in the jail id is refused.
+        // Uppercase hex in a jail id is refused.
         assert!(
             ProviderArtifacts::parse(
                 manifest(
-                    "firecracker/0123456789ABCDEF",
+                    r#"["firecracker/0123456789ABCDEF"]"#,
                     "workspace-demo-ab12cd34ef56.ext4",
                     "firecracker"
                 )
@@ -3826,11 +3971,37 @@ mod tests {
             )
             .is_err()
         );
+        // A jail entry without the exec/id shape is refused.
+        assert!(
+            ProviderArtifacts::parse(
+                manifest(
+                    r#"["just-a-name"]"#,
+                    "workspace-demo-ab12cd34ef56.ext4",
+                    "firecracker"
+                )
+                .as_bytes(),
+                state,
+                "demo",
+            )
+            .is_err()
+        );
+        // A non-string entry is refused.
+        assert!(
+            ProviderArtifacts::parse(
+                manifest(r#"[7]"#, "workspace-demo-ab12cd34ef56.ext4", "firecracker").as_bytes(),
+                state,
+                "demo",
+            )
+            .is_err()
+        );
+        // A singular "jail" field (the pre-list form) is unrecognized.
+        let singular = r#"{"provider":"firecracker","jail":"firecracker/0123456789abcdef","workspace":"workspace-demo-ab12cd34ef56.ext4"}"#;
+        assert!(ProviderArtifacts::parse(singular.as_bytes(), state, "demo").is_err());
         // A workspace of ANOTHER instance is refused.
         assert!(
             ProviderArtifacts::parse(
                 manifest(
-                    "firecracker/0123456789abcdef",
+                    r#"["firecracker/0123456789abcdef"]"#,
                     "workspace-other-ab12cd34ef56.ext4",
                     "firecracker"
                 )
@@ -3844,7 +4015,7 @@ mod tests {
         assert!(
             ProviderArtifacts::parse(
                 manifest(
-                    "firecracker/0123456789abcdef",
+                    r#"["firecracker/0123456789abcdef"]"#,
                     "workspace-demo-AB12CD34EF56.ext4",
                     "firecracker"
                 )
@@ -3858,7 +4029,7 @@ mod tests {
         assert!(
             ProviderArtifacts::parse(
                 manifest(
-                    "firecracker/0123456789abcdef",
+                    r#"["firecracker/0123456789abcdef"]"#,
                     "workspace-demo-ab12cd34ef56.ext4",
                     "vz"
                 )
@@ -3872,11 +4043,89 @@ mod tests {
         let junk = format!("{valid} trailing");
         assert!(ProviderArtifacts::parse(junk.as_bytes(), state, "demo").is_err());
         // An unrecognized extra field is refused (fail closed).
-        let extra = format!(
-            r#"{{"provider":"firecracker","jail":"firecracker/{}","workspace":"workspace-demo-ab12cd34ef56.ext4","extra":1}}"#,
-            "0123456789abcdef"
-        );
+        let extra = r#"{"provider":"firecracker","jails":["firecracker/0123456789abcdef"],"workspace":"workspace-demo-ab12cd34ef56.ext4","extra":1}"#;
         assert!(ProviderArtifacts::parse(extra.as_bytes(), state, "demo").is_err());
+    }
+
+    /// G5: a resume's manifest names every jail that may hold a live VMM
+    /// at any moment — BEFORE the verification rewrite it lists the
+    /// previous entries ahead of this attempt's jail (a stale manifest
+    /// that no longer parses is dropped; the new jail is never listed
+    /// twice); AFTER the verification it lists this attempt's jail plus
+    /// only the previous jails whose retirement did not complete.
+    #[test]
+    fn resume_manifest_entries_before_and_after_verification() {
+        let parse = |jails: &[&str]| ProviderArtifacts {
+            jails: jails.iter().map(|jail| jail.to_string()).collect(),
+            workspace: "workspace-demo-g1.ext4".into(),
+        };
+        // Before verification: the previous entries stay ahead of the new
+        // jail — a crash between the two writes leaves both jails named.
+        assert_eq!(
+            resume_manifest_entries(
+                Some(&parse(&["firecracker/aaaaaaaaaaaaaaaa"])),
+                "firecracker",
+                "bbbbbbbbbbbbbbbb",
+            ),
+            vec![
+                "firecracker/aaaaaaaaaaaaaaaa".to_string(),
+                "firecracker/bbbbbbbbbbbbbbbb".to_string(),
+            ]
+        );
+        // No previous manifest: the pre-jailer form is the new jail alone.
+        assert_eq!(
+            resume_manifest_entries(None, "firecracker", "bbbbbbbbbbbbbbbb"),
+            vec!["firecracker/bbbbbbbbbbbbbbbb".to_string()]
+        );
+        // An entry equal to the new jail is never duplicated.
+        assert_eq!(
+            resume_manifest_entries(
+                Some(&parse(&[
+                    "firecracker/aaaaaaaaaaaaaaaa",
+                    "firecracker/bbbbbbbbbbbbbbbb",
+                ])),
+                "firecracker",
+                "bbbbbbbbbbbbbbbb",
+            ),
+            vec![
+                "firecracker/aaaaaaaaaaaaaaaa".to_string(),
+                "firecracker/bbbbbbbbbbbbbbbb".to_string(),
+            ]
+        );
+
+        // After verification: only the new jail, plus every previous jail
+        // whose retirement did not complete — a leftover stays named, so
+        // a later purge still sees it.
+        assert_eq!(
+            retired_manifest_entries("firecracker/bbbbbbbbbbbbbbbb".to_string(), vec![]),
+            vec!["firecracker/bbbbbbbbbbbbbbbb".to_string()]
+        );
+        assert_eq!(
+            retired_manifest_entries(
+                "firecracker/bbbbbbbbbbbbbbbb".to_string(),
+                vec!["firecracker/aaaaaaaaaaaaaaaa".to_string()],
+            ),
+            vec![
+                "firecracker/bbbbbbbbbbbbbbbb".to_string(),
+                "firecracker/aaaaaaaaaaaaaaaa".to_string(),
+            ]
+        );
+        // And the written form parses back with those directories.
+        let state = Path::new("/state");
+        let final_manifest = ProviderArtifacts {
+            jails: retired_manifest_entries(
+                "firecracker/bbbbbbbbbbbbbbbb".to_string(),
+                vec!["firecracker/aaaaaaaaaaaaaaaa".to_string()],
+            ),
+            workspace: "workspace-demo-g1.ext4".into(),
+        };
+        assert_eq!(
+            final_manifest.jail_dirs(state),
+            vec![
+                PathBuf::from("/state/firecracker/bbbbbbbbbbbbbbbb"),
+                PathBuf::from("/state/firecracker/aaaaaaaaaaaaaaaa"),
+            ]
+        );
     }
 
     #[cfg(unix)]
