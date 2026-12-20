@@ -408,8 +408,11 @@ host client and the python relay remains a reference peer for tests. Its
 transports: console stdio is the default (`init=/vmagent`), `--vsock
 [port]` (default port 1024) serves the same protocol over AF_VSOCK dialed
 to the host CID 2 for the VZ runtime — booted as `init=/vmagent --vsock`
-(hvc0 console and virtio-socket are independent devices) — and `--listen
-<path>` serves per AF_UNIX connection for host-side tests. A Linux Hyper-V
+(hvc0 console and virtio-socket are independent devices) — `--vsock-listen
+[port]` binds the guest vsock port for host-initiated connections (the
+Firecracker runtime, whose host side dials the guest over the VMM's vsock
+UDS) — and `--listen <path>` serves per AF_UNIX connection for host-side
+tests. A Linux Hyper-V
 guest can use `--hypervsock --hypervsock-vmid <32-hex>
 --hypervsock-service <uuid>` to dial AF_HYPERV family 43 with configured
 16-byte VM and service IDs; it uses the same bounded retry and console
