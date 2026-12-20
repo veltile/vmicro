@@ -2289,6 +2289,7 @@ fn firecracker_helper_capability_fields(
 /// resolutions as the spawn path) for the capabilities answer.
 #[cfg(target_os = "linux")]
 fn firecracker_provider_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
+    use std::os::unix::fs::FileTypeExt;
     let identity_readable = std::fs::read_to_string("/proc/self/stat").is_ok()
         && std::fs::read_dir("/proc/self/fd").is_ok();
     let launch_tools_resolved = firecracker::resolve_launch_tools(
@@ -2298,9 +2299,16 @@ fn firecracker_provider_capabilities(paths: &ResolvedPaths) -> serde_json::Value
         firecracker::resolve_executable,
     )
     .is_ok();
+    // The same probe the spawn path's kvm preflight uses: /dev/kvm must be
+    // a character device (never a regular file) and open for read and
+    // write. A regular-file stand-in must not advertise disk_id.
     let kvm_readable = firecracker::kvm_accessible_from_probe(
-        std::fs::metadata("/dev/kvm").is_ok_and(|metadata| metadata.is_file()),
-        std::fs::File::open("/dev/kvm").is_ok(),
+        std::fs::metadata("/dev/kvm").is_ok_and(|metadata| metadata.file_type().is_char_device()),
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok(),
     );
     firecracker_helper_capability_fields(identity_readable, launch_tools_resolved, kvm_readable)
 }

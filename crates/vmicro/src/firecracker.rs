@@ -76,8 +76,16 @@ pub fn parse_version_output(output: &str) -> Option<String> {
         .map(|word| word.trim_start_matches('v').to_owned())
 }
 
-pub fn kvm_accessible_from_probe(metadata_is_file: bool, open_succeeded: bool) -> bool {
-    metadata_is_file && open_succeeded
+/// The kvm fact behind the `disk_id` capability: the host's `/dev/kvm`
+/// must be a CHARACTER DEVICE (never a regular file — the live run proved
+/// a regular-file stand-in still answers the open) AND the real open for
+/// read and write must succeed — the same probe the spawn path's
+/// [`kvm_available`] uses. Pure and table-tested.
+pub fn kvm_accessible_from_probe(
+    is_character_device: bool,
+    read_write_open_succeeded: bool,
+) -> bool {
+    is_character_device && read_write_open_succeeded
 }
 
 #[cfg(unix)]

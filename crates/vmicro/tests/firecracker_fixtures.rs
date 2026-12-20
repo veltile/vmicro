@@ -292,8 +292,27 @@ fn version_and_kvm_preflight_parse_only_supplied_evidence() {
     assert!(firecracker::compare_provider_versions("1.18.0", "1.18.0", Some("1.18.0")).is_ok());
     assert!(firecracker::compare_provider_versions("1.18.0", "1.17.0", None).is_err());
     assert!(firecracker::compare_provider_versions("1.18.0", "1.18.0", Some("1.17.0")).is_err());
-    assert!(firecracker::kvm_accessible_from_probe(true, true));
-    assert!(!firecracker::kvm_accessible_from_probe(true, false));
+    // The kvm fact (J2): a character device that opens for read and
+    // write; a regular file never counts, even when it opens; an open
+    // failure and a missing node never count either. (The live run fed
+    // `metadata("/dev/kvm").is_file()` and /dev/kvm is a character
+    // device, so disk_id could never be true.)
+    assert!(
+        firecracker::kvm_accessible_from_probe(true, true),
+        "character device + open ok"
+    );
+    assert!(
+        !firecracker::kvm_accessible_from_probe(false, true),
+        "regular file + open ok is still false"
+    );
+    assert!(
+        !firecracker::kvm_accessible_from_probe(true, false),
+        "character device + open fails"
+    );
+    assert!(
+        !firecracker::kvm_accessible_from_probe(false, false),
+        "missing"
+    );
 }
 
 #[cfg(unix)]
