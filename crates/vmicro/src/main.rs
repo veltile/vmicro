@@ -385,6 +385,14 @@ fn main() -> ExitCode {
                 Some(v) => v,
                 None => return ExitCode::from(2),
             };
+            // Internal entry points must not bypass the protected-state
+            // prerequisite enforced on the public VM-affecting commands.
+            if let Err(error) =
+                resolve_paths(false).and_then(|paths| validate_state_root(&paths.state_dir, false))
+            {
+                eprintln!("vmicro bridge: {error}");
+                return ExitCode::from(2);
+            }
             if let Err(error) = hyperv::bridge_main(&name, &bytes) {
                 eprintln!("vmicro bridge: {error}");
                 return ExitCode::from(1);
