@@ -1826,8 +1826,9 @@ fn stop_resume_stop_retains_two_exact_receipts_and_the_same_disk() {
 /// A purged resume chain keeps its pointer as retained history: the next
 /// lifecycle of the same name must still be stoppable (the journal records
 /// that chain as retired), its bound purge must succeed, and the retirement
-/// it leaves behind must admit a third create.
-#[cfg(unix)]
+/// it leaves behind must admit a third create. The journal and the VZ
+/// runtime exist only on macOS, like the journal-dependent tests elsewhere.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_fresh_lifecycle_after_a_purged_resume_chain_is_stoppable() {
     let relay = Relay::start();
