@@ -44,9 +44,10 @@ verification posture:
   matrix), with earlier live boot evidence in `docs/contract.md` and
   `docs/vz-helper.md`.
 - **Linux — Firecracker** (`crates/vmicro/src/firecracker.rs`):
-  implemented; host-probed by unit and fixture tests only
-  (`crates/vmicro/tests/firecracker_fixtures.rs`), never run live — live
-  checks need a real KVM host.
+  implemented; host-probed by unit and fixture tests
+  (`crates/vmicro/tests/firecracker_fixtures.rs`) and exercised only in a
+  disposable nested-KVM laboratory during development, as root — never run
+  on a production KVM host, and live checks still need one.
 - **Windows — Hyper-V** (`crates/vmicro/src/hyperv.rs`): implemented;
   compile-probed and host-probed only
   (`crates/vmicro/tests/windows_cli_frontend.rs` plus the `hyperv` model
