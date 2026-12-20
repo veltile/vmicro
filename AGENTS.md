@@ -6,7 +6,9 @@
 lifecycle, not a self-written hypervisor. macOS uses a Swift helper over
 Virtualization.framework in `helpers/vz-micro`; the lightweight Hyper-V
 profile for Windows and the Firecracker driver for Linux are implemented
-but not live-verified (host-probed / compile-probed only; evidence labels
+but not live-verified on a real virtualization host (Windows:
+host-probed / compile-probed only; Firecracker: exercised only in a
+disposable nested-KVM laboratory during development; evidence labels
 live in `docs/contract.md`). The sibling
 `../vmcrate` repository (a sibling directory checked out next to this
 repository) is the orchestrator; it consumes a pinned `vmicro` binary.
