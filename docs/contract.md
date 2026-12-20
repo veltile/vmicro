@@ -194,8 +194,9 @@ On Linux, `spawn` selects Firecracker when `fc_bin` is configured in
 `config.toml` or `VMICRO_FC_BIN` is set (configuring only the jailer does
 not select the provider). `fc_jailer` / `VMICRO_FC_JAILER`
 select the jailer; absent values use `firecracker` and `jailer` from PATH.
-`mkfs.ext4` and `/usr/bin/id` must also be available: `mkfs.ext4` is
-resolved from PATH, and there is no config key for it. `fc_uid` and `fc_gid`
+`mkfs.ext4` must also be available: it is resolved from PATH, and there
+is no config key for it. `/usr/bin/id` must also exist on every unix host:
+the state-root owner check shells out to `id -u`. `fc_uid` and `fc_gid`
 select the jailed VMM identity (default 1000); they have no environment
 override. The jailer default seccomp
 filter remains enabled. The provider does not configure a NIC or create or
@@ -289,7 +290,10 @@ dev/kvm in the jail (<what was found>)` through the failure guard.
 may be running and removes exactly what this spawn created, so the SAME
 command can be retried: when the API socket answers, the identified VMM is
 terminated first; then `/proc` is swept for processes whose root is the
-canonical jail root and SIGKILLed, with a bounded (2 s) re-read. Removal
+canonical jail root and SIGKILLed, with a bounded (2 s) re-read. A process
+id may in theory be reused between the sweep's scan and its `SIGKILL`
+(root-only path, canonical-root equality check, sub-millisecond window) —
+a residual risk this design narrows but does not eliminate. Removal
 happens when the jailer never started or the sweep PROVES the jail empty:
 for `create` the workspace, `disk.json`, `provider.json`, the (now-empty)
 `<state_dir>/<name>` and the attempt directory; for `resume` the attempt
@@ -438,9 +442,10 @@ start, and a command-line error (including `-h`/`--help`), each log one
 line and park the process — only the SIGTERM handler ends it (killing every
 tracked child process group, exit 0), and the host's readiness timeout
 decides the VM's fate. On a read-only rootfs the image must carry the
-`/dev`, `/proc` and `/sys` directories: the agent mounts devtmpfs (devpts
-fallback), proc and sys itself but cannot create the mount-point
-directories there.
+`/dev`, `/proc`, `/sys` and `/workspace` directories: the agent mounts
+devtmpfs (devpts fallback), proc and sys itself but cannot create the
+mount-point directories there, and it creates `/workspace` the same way
+before mounting the `/dev/vdb` workspace disk.
 
 The registry root is `$VMICRO_STATE_DIR` when set, otherwise `/tmp/vmicro`.
 The VZ helper claims the name at `<root>/reservations/<name>.json` before disk

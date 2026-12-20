@@ -1,7 +1,7 @@
 //! First [`ByteStreamDialer`] implementation: a std `UnixStream` over a
-//! per-VM AF_UNIX endpoint (the v1 vmcrate layout: the backend supervisor
-//! exposes `$STATE_DIR/<backend>/<vm>/rpc.sock` and bridges it to the guest
-//! serial console). Kept on the safe std API surface — no libc, no unsafe.
+//! per-VM AF_UNIX endpoint dialed from the instance record (the VZ helper's
+//! `<state_dir>/<name>/relay.sock`; `--listen <path>` serves host-side
+//! tests the same way). Kept on the safe std API surface — no libc, no unsafe.
 
 use crate::dial::{ByteStream, ByteStreamDialer};
 use anyhow::{Result, bail};

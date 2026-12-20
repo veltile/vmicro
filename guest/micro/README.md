@@ -118,9 +118,10 @@ loop ended — the agent logs one line (`vmagent: <transport> ended
 sleep loop: a PID-1 agent ends only through its SIGTERM handler, and the
 host's readiness timeout decides when the VM goes away. The PID-1 mounts
 also set one image requirement: on a read-only rootfs the empty
-directories `/dev`, `/proc` and `/sys` must exist in the image, because
-the agent mounts devtmpfs, proc and sys itself and cannot create mount
-points it cannot write to.
+directories `/dev`, `/proc`, `/sys` and `/workspace` must exist in the
+image, because the agent mounts devtmpfs, proc and sys itself and cannot
+create mount points it cannot write to, and it creates `/workspace` the
+same way before mounting the `/dev/vdb` workspace disk.
 
 It has no network interface or network configuration, and the image provides
 no shell login or shell access. COPY_IN creates `/workspace` on first use;
