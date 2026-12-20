@@ -3,15 +3,20 @@
 //! ## Privilege model (Linux)
 //!
 //! Every spawn runs the VMM inside a jailer chroot; there is no unjailed
-//! path. The jailer needs to `chroot(2)` and drop privileges, so the caller
-//! must be root or hold `CAP_SYS_CHROOT`, `CAP_SETUID`, and `CAP_SETGID`.
-//! When the configured `fc_uid` differs from the caller, staging the VM's
-//! own workspace disk additionally needs `CAP_CHOWN`, and creating the
-//! jail's `dev/kvm` device node needs `CAP_MKNOD` (root covers all of
-//! these). `mkfs.ext4` and `/usr/bin/id` must be installed, and the VMM
-//! identity (`fc_uid`/`fc_gid`, default 1000) needs read access to the
-//! host's `/dev/kvm`. An unprivileged caller without these capabilities is
-//! refused with a typed error before any effect — never a silent fallback.
+//! path. Before any effect a spawn decides the caller's privilege
+//! ([`jail_privilege_decision`]): root passes; anyone else needs ALL of
+//! `CAP_SYS_CHROOT`, `CAP_SETUID`, `CAP_SETGID`, `CAP_MKNOD`, and
+//! `CAP_KILL`, plus `CAP_CHOWN` when the configured `fc_uid` differs from
+//! the caller. The capability path follows from what the jailer and the
+//! provider do — `chroot(2)`, the uid/gid drop, the jail's `dev/kvm`
+//! device node (`mknod(2)`), and stopping a failed VMM that may run as
+//! another uid; only the root path has been exercised live. An
+//! unprivileged caller without these capabilities is refused with a typed
+//! error before any effect — never a silent fallback — and an unreadable
+//! capability mask counts as no capability. `mkfs.ext4` and `/usr/bin/id`
+//! must be installed, and the VMM identity (`fc_uid`/`fc_gid`, default
+//! 1000) needs read and write access to KVM through the jail's device
+//! node.
 
 // The private provider also holds planning helpers and fixture models that
 // are not referenced by the native binary yet. Keep their existing lint scope.
@@ -855,9 +860,18 @@ pub fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> 
     ]
 }
 
-/// The kernel capability bit this provider's privilege model needs for
-/// `chown(2)` on the staged workspace disk.
+/// The kernel capability bits this provider's privilege model needs.
+/// `CAP_CHOWN` covers `chown(2)` on the staged workspace disk when the VMM
+/// identity differs from the caller; `CAP_KILL` covers stopping a failed
+/// VMM that may run as another uid; `CAP_SETUID`/`CAP_SETGID` cover the
+/// jailer's identity drop; `CAP_SYS_CHROOT` covers the jailer's
+/// `chroot(2)`; `CAP_MKNOD` covers the jail's `dev/kvm` device node.
 pub const CAP_CHOWN: u32 = 0;
+pub const CAP_KILL: u32 = 5;
+pub const CAP_SETGID: u32 = 6;
+pub const CAP_SETUID: u32 = 7;
+pub const CAP_SYS_CHROOT: u32 = 18;
+pub const CAP_MKNOD: u32 = 27;
 
 /// Whether a caller may `chown`: root, or an explicit `CAP_CHOWN` in the
 /// effective set. An absent capability mask assumes nothing.
@@ -902,6 +916,63 @@ pub fn workspace_ownership_decision(
     } else {
         Err("firecracker_jail_ownership_requires_privilege")
     }
+}
+
+/// A readable "a, b and c" list for the refusal texts.
+fn human_list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [firsts @ .., last] => format!("{} and {last}", firsts.join(", ")),
+    }
+}
+
+/// The capability set a jailed spawn consumes: everything the jailer and
+/// the provider do on the way — `chroot(2)`, the uid/gid drop, the jail's
+/// device node, stopping a failed VMM that may run as another uid — plus
+/// `CAP_CHOWN` when the VMM identity differs from the caller.
+fn required_jail_capabilities(caller_euid: u32, fc_uid: u32) -> Vec<(u32, &'static str)> {
+    let mut needed = vec![
+        (CAP_SYS_CHROOT, "CAP_SYS_CHROOT"),
+        (CAP_SETUID, "CAP_SETUID"),
+        (CAP_SETGID, "CAP_SETGID"),
+        (CAP_MKNOD, "CAP_MKNOD"),
+        (CAP_KILL, "CAP_KILL"),
+    ];
+    if fc_uid != caller_euid {
+        needed.push((CAP_CHOWN, "CAP_CHOWN"));
+    }
+    needed
+}
+
+/// The typed privilege decision for a jailed spawn, computed BEFORE any
+/// effect (no state directory, no workspace, no jail): root passes;
+/// anyone else needs the full capability set an unprivileged jailed spawn
+/// consumes. An absent or unreadable capability mask means no capability
+/// (fail closed). The refusal names what is missing.
+pub fn jail_privilege_decision(
+    caller_euid: u32,
+    effective_capabilities: Option<u64>,
+    fc_uid: u32,
+) -> Result<(), String> {
+    if caller_euid == 0 {
+        return Ok(());
+    }
+    let needed = required_jail_capabilities(caller_euid, fc_uid);
+    let missing: Vec<&str> = needed
+        .iter()
+        .filter(|(bit, _)| !capability_bit_set(effective_capabilities, *bit))
+        .map(|(_, name)| *name)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "firecracker_jail_privilege_required: an unprivileged caller needs {}; missing: {}; \
+         run vmicro as root",
+        human_list(&needed.iter().map(|(_, name)| *name).collect::<Vec<_>>()),
+        human_list(&missing),
+    ))
 }
 
 /// The file permission a uid/gid pair has under access(2) semantics
@@ -1372,15 +1443,17 @@ pub fn spawn(
     if spec.port == 0 {
         return Err("firecracker_vsock_port_invalid: the guest vsock port must be positive".into());
     }
-    // The ownership decision runs before ANY effect (no state, no jail, no
-    // workspace): an unprivileged caller whose uid differs from the VMM
-    // uid is refused instead of staging a disk the VMM cannot open.
-    let ownership = workspace_ownership_decision(
-        can_chown(caller_euid(), effective_capabilities()),
-        caller_euid(),
-        uid,
-    )
-    .map_err(str::to_string)?;
+    // The privilege and ownership decisions run before ANY effect (no
+    // state, no jail, no workspace): an unprivileged caller without the
+    // capabilities the jailer and the provider consume is refused here,
+    // and so is one whose uid differs from the VMM uid without the
+    // privilege to stage a disk the VMM can open. The capability mask is
+    // read once per spawn.
+    let euid = caller_euid();
+    let capabilities = effective_capabilities();
+    jail_privilege_decision(euid, capabilities, uid)?;
+    let ownership = workspace_ownership_decision(can_chown(euid, capabilities), euid, uid)
+        .map_err(str::to_string)?;
     let jailer_version = Command::new(&jailer)
         .arg("--version")
         .output()
@@ -2005,6 +2078,82 @@ mod tests {
         );
         assert_eq!(parse_cap_eff("Name:\tvmicro\nUid:\t1000\n"), None);
         assert_eq!(parse_cap_eff("CapEff:\tnot-hex\n"), None);
+    }
+
+    /// F2: the privilege decision is typed, fails closed on an absent
+    /// mask, and names every missing capability. Root passes with no mask
+    /// at all; an unprivileged caller needs the whole set, and CAP_CHOWN
+    /// only when the VMM identity differs from the caller.
+    #[test]
+    fn jail_privilege_decision_fails_closed_and_names_missing_capabilities() {
+        let all = (1u64 << CAP_SYS_CHROOT)
+            | (1u64 << CAP_SETUID)
+            | (1u64 << CAP_SETGID)
+            | (1u64 << CAP_MKNOD)
+            | (1u64 << CAP_KILL);
+        let all_with_chown = all | (1u64 << CAP_CHOWN);
+        // Root passes without any capability mask.
+        assert_eq!(jail_privilege_decision(0, None, 1000), Ok(()));
+        // A same-uid unprivileged caller with the full set passes.
+        assert_eq!(jail_privilege_decision(1000, Some(all), 1000), Ok(()));
+        // A differing fc_uid needs CAP_CHOWN on top.
+        assert_eq!(
+            jail_privilege_decision(1000, Some(all_with_chown), 1001),
+            Ok(())
+        );
+        // An absent mask means no capability: every required name appears.
+        let none = jail_privilege_decision(1000, None, 1000).unwrap_err();
+        assert!(
+            none.contains(
+                "firecracker_jail_privilege_required: an unprivileged caller needs \
+                 CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID, CAP_MKNOD and CAP_KILL"
+            ),
+            "{none}"
+        );
+        assert!(
+            none.contains(
+                "missing: CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID, CAP_MKNOD and CAP_KILL"
+            ),
+            "{none}"
+        );
+        assert!(none.contains("run vmicro as root"), "{none}");
+        // A differing fc_uid without the mask names CAP_CHOWN too.
+        let differing = jail_privilege_decision(1000, None, 1001).unwrap_err();
+        assert!(
+            differing.contains(
+                "needs CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID, CAP_MKNOD, \
+                                CAP_KILL and CAP_CHOWN"
+            ),
+            "{differing}"
+        );
+        assert!(
+            differing.contains(
+                "missing: CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID, CAP_MKNOD, \
+                                CAP_KILL and CAP_CHOWN"
+            ),
+            "{differing}"
+        );
+        // Each single missing bit is named, alone in `missing:`.
+        for (bit, name) in [
+            (CAP_SYS_CHROOT, "CAP_SYS_CHROOT"),
+            (CAP_SETUID, "CAP_SETUID"),
+            (CAP_SETGID, "CAP_SETGID"),
+            (CAP_MKNOD, "CAP_MKNOD"),
+            (CAP_KILL, "CAP_KILL"),
+            (CAP_CHOWN, "CAP_CHOWN"),
+        ] {
+            let mask = if bit == CAP_CHOWN {
+                all_with_chown & !(1u64 << bit)
+            } else {
+                all & !(1u64 << bit)
+            };
+            let fc_uid = if bit == CAP_CHOWN { 1001 } else { 1000 };
+            let error = jail_privilege_decision(1000, Some(mask), fc_uid).unwrap_err();
+            assert!(
+                error.contains(&format!("missing: {name};")),
+                "bit {bit} must be named alone: {error}"
+            );
+        }
     }
 
     /// F3: access(2)-equivalent reasoning over a stat result, including the
