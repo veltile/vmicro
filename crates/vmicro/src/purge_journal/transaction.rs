@@ -432,20 +432,24 @@ pub(crate) fn recreation_evidence(
     Ok(binding)
 }
 
-/// The same retirement proof for the stop checkpoint writer, which already
-/// holds the name's lifecycle lock exclusively (the same permanent lock
-/// inode every journal reader and writer must take, so no concurrent
-/// journal transition can be in flight). A fresh descriptor of a file this
-/// process holds exclusively could only refuse a second flock — flock binds
-/// to the open file description, not the process — so the scope is opened
-/// here with the same identity checks and NO additional lock. Unlike the
-/// create-admission query above, this asks only whether the pointer's chain
-/// is journaled as completed, not whether the (necessarily live, currently
-/// stopping) instance slot may be reused. Read-only: nothing is created,
-/// modified, or removed.
+/// The same retirement proof for the stop checkpoint writer, which passes
+/// the descriptor it already holds the name's lifecycle lock on (the same
+/// permanent lock inode every journal reader and writer must take, so no
+/// concurrent journal transition can be in flight). The precondition is
+/// enforced here, not by the name: `held` must open exactly the lock file
+/// verified below AND itself carry the exclusive flock — flock binds to
+/// the open file description, so locking the real holder's descriptor
+/// again is a no-op while a fresh, unlocked open of the same lock file
+/// refuses. (A fresh descriptor could never take a second flock — that is
+/// why the scope is still opened here with the same identity checks and NO
+/// additional lock.) Unlike the create-admission query above, this asks
+/// only whether the pointer's chain is journaled as completed, not whether
+/// the (necessarily live, currently stopping) instance slot may be
+/// reused. Read-only: nothing is created, modified, or removed.
 pub(crate) fn retirement_record_under_held_lifecycle_lock(
     state_dir: &Path,
     name: &str,
+    held: &File,
 ) -> io::Result<PurgeBinding> {
     let lower_name = name.to_ascii_lowercase();
     crate::validate_name(&lower_name).map_err(invalid_journal)?;
@@ -467,6 +471,17 @@ pub(crate) fn retirement_record_under_held_lifecycle_lock(
     let guard_id = purge_history::private_file(&guard)?;
     if guard_id.device != root_id.device {
         return Err(invalid_journal("lock file is not on the state filesystem"));
+    }
+    if purge_history::private_file(held)? != guard_id {
+        return Err(invalid_journal(
+            "the passed descriptor does not open the lifecycle lock",
+        ));
+    }
+    // SAFETY: flock on an open descriptor.
+    if unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(invalid_journal(
+            "lifecycle lock is not held exclusively by the passed descriptor",
+        ));
     }
     let receipts = open_directory_at(&state_root, c"receipts")?;
     let receipts_id = purge_history::private_directory(&receipts)?;

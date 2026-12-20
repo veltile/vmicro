@@ -3762,6 +3762,10 @@ fn write_stop_receipt(
     instance: &Instance,
     flush: bool,
     paths: &ResolvedPaths,
+    // The descriptor the caller holds the name's lifecycle flock on (None
+    // only on platforms without the unix flock): the retirement query
+    // below refuses without it, so no unlocked journal read can happen.
+    held: Option<&std::fs::File>,
 ) -> Result<(), String> {
     let attempt = instance.attempt_id.as_deref();
     let path = evidence_path(&paths.state_dir, "receipts", name, attempt)?;
@@ -3804,7 +3808,7 @@ fn write_stop_receipt(
         && (previous.generation != instance.generation
             || previous.owner_run_id != instance.owner_run_id
             || previous.disk_id != disk_id)
-        && !(attempt.is_some() && resume_chain_provably_retired(name, previous, paths))
+        && !(attempt.is_some() && resume_chain_provably_retired(name, previous, paths, held))
     {
         return Err("resume receipt belongs to another machine binding; preserving it".into());
     }
@@ -3880,18 +3884,25 @@ fn write_stop_receipt(
 /// above proceeds, only when the purge journal itself records that pointer's
 /// chain as this name's completed retirement: the journal's own read-only
 /// query must return exactly the pointer's receipt as the retired record —
-/// owner, generation, attempt and disk id. Every other outcome — no
+/// owner, generation, attempt and disk id. The query runs only with the
+/// caller's own held lifecycle descriptor and refuses without it (or with
+/// a descriptor that does not carry the lock). Every other outcome — no
 /// retirement record, another retired attempt, a malformed journal, an
-/// unreadable pointer, a platform without the journal — keeps the refusal
-/// byte-identical. Instances without an attempt id never reach the query.
+/// unreadable pointer, a missing descriptor, a platform without the
+/// journal — keeps the refusal byte-identical. Instances without an
+/// attempt id never reach the query.
 #[cfg(target_os = "macos")]
 fn resume_chain_provably_retired(
     name: &str,
     previous: &StopReceipt,
     paths: &ResolvedPaths,
+    held: Option<&std::fs::File>,
 ) -> bool {
+    let Some(held) = held else {
+        return false;
+    };
     let Ok(binding) =
-        purge_journal::retirement_record_under_held_lifecycle_lock(&paths.state_dir, name)
+        purge_journal::retirement_record_under_held_lifecycle_lock(&paths.state_dir, name, held)
     else {
         return false;
     };
@@ -3908,6 +3919,7 @@ fn resume_chain_provably_retired(
     _name: &str,
     _previous: &StopReceipt,
     _paths: &ResolvedPaths,
+    _held: Option<&std::fs::File>,
 ) -> bool {
     false
 }
@@ -4029,7 +4041,9 @@ fn stop_windows(
         eprintln!("failed to stop instance {name}: {e}");
         return 1;
     }
-    if let Err(error) = write_stop_receipt(name, instance, flush, paths) {
+    // No unix flock exists on this path; the retirement query is not even
+    // compiled here, and None keeps its precondition honest.
+    if let Err(error) = write_stop_receipt(name, instance, flush, paths, None) {
         eprintln!("instance {name}: stop checkpoint not committed: {error}; no runner cleanup");
         return 1;
     }
@@ -4150,6 +4164,7 @@ fn stop_unix(
                             flush,
                             retain_reservation,
                             paths,
+                            &_lock,
                         );
                     }
                     Err(msg) => {
@@ -4257,9 +4272,15 @@ fn stop_unix(
                     );
                     1
                 }
-                Ok(false) => {
-                    finish_confirmed_dead(name, dir, &current, flush, retain_reservation, paths)
-                }
+                Ok(false) => finish_confirmed_dead(
+                    name,
+                    dir,
+                    &current,
+                    flush,
+                    retain_reservation,
+                    paths,
+                    &_lock,
+                ),
                 Err(msg) => {
                     eprintln!("{msg}");
                     1
@@ -4269,7 +4290,15 @@ fn stop_unix(
         Err(error) if error.starts_with("unknown instance:") => {
             // The helper may have completed cleanup. The process identity was
             // checked before signaling and death is now confirmed.
-            finish_confirmed_dead(name, dir, instance, flush, retain_reservation, paths)
+            finish_confirmed_dead(
+                name,
+                dir,
+                instance,
+                flush,
+                retain_reservation,
+                paths,
+                &_lock,
+            )
         }
         _ => {
             eprintln!("instance identity changed for {name}; cleanup refused");
@@ -4353,6 +4382,7 @@ fn finish_confirmed_dead(
     flush: bool,
     retain_reservation: bool,
     paths: &ResolvedPaths,
+    held: &std::fs::File,
 ) -> u8 {
     // Positive terminal evidence is provider-specific and must be positive:
     // a Firecracker record requires the recorded VMM (pid + start token)
@@ -4393,7 +4423,7 @@ fn finish_confirmed_dead(
         }
     }
     // A failed payload or namespace sync must not advance runner cleanup.
-    if let Err(error) = write_stop_receipt(name, instance, flush, paths) {
+    if let Err(error) = write_stop_receipt(name, instance, flush, paths, Some(held)) {
         eprintln!("instance {name}: stop checkpoint not committed: {error}; no runner cleanup");
         return 1;
     }
@@ -5019,10 +5049,13 @@ fn manifest_matches_attempt(entries: &[String], exec_file_name: &str, attempt_id
 mod tests {
     #[cfg(unix)]
     use super::signal_after_recheck;
-    // finish_confirmed_dead is unix-only; the D3 regression tests gate on
-    // the same condition.
+    // The stop-writer tests hold the same lifecycle lock the stop command
+    // holds; finish_confirmed_dead is unix-only, and the D3 regression
+    // tests gate on the same condition.
     #[cfg(all(test, unix, not(target_os = "linux")))]
     use super::finish_confirmed_dead;
+    #[cfg(unix)]
+    use super::lock_instance_lifecycle;
     use super::{
         Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput,
         firecracker_helper_capability_fields, forwarded_cmdline, helper_capability_fields,
@@ -5246,8 +5279,16 @@ mod tests {
             forwards: Vec::new(),
         };
         std::fs::write(state.join("demo").join("instance.json"), b"{}").unwrap();
-        let code =
-            finish_confirmed_dead("demo", &state.join("demo"), &instance, false, true, &paths);
+        let held = lock_instance_lifecycle(&state, "demo").unwrap();
+        let code = finish_confirmed_dead(
+            "demo",
+            &state.join("demo"),
+            &instance,
+            false,
+            true,
+            &paths,
+            &held,
+        );
         assert_eq!(code, 1, "absent terminal evidence must refuse the finish");
         assert!(
             state.join("demo").join("instance.json").exists(),
@@ -5306,8 +5347,16 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let code =
-            finish_confirmed_dead("demo", &state.join("demo"), &instance, false, true, &paths);
+        let held = lock_instance_lifecycle(&state, "demo").unwrap();
+        let code = finish_confirmed_dead(
+            "demo",
+            &state.join("demo"),
+            &instance,
+            false,
+            true,
+            &paths,
+            &held,
+        );
         assert_eq!(
             code, 0,
             "a matching terminal event must let the finish proceed"
@@ -5382,7 +5431,14 @@ mod tests {
             vsock_cid: None,
             forwards: Vec::new(),
         };
-        write_stop_receipt("demo", &instance, true, &paths).unwrap();
+        // The writer runs under the name's lifecycle lock, the same
+        // precondition the stop command enforces before the retirement
+        // query may run.
+        #[cfg(unix)]
+        let held = Some(lock_instance_lifecycle(&state, "demo").unwrap());
+        #[cfg(not(unix))]
+        let held = None;
+        write_stop_receipt("demo", &instance, true, &paths, held.as_ref()).unwrap();
         let value: serde_json::Value = serde_json::from_slice(
             &std::fs::read(state.join("receipts/demo/0123456789abcdef0123456789abcdef.json"))
                 .unwrap(),
