@@ -287,7 +287,7 @@ mod tests {
         };
         let held = crate::lock_instance_lifecycle(&state, name).unwrap();
         let first = synthetic(attempt1, generation, "00000000000000000000000000000001");
-        crate::write_stop_receipt(name, &first, false, &paths).unwrap();
+        crate::write_stop_receipt(name, &first, false, &paths, Some(&held)).unwrap();
         let journal = state.join("receipts").join(name);
         let old = journal.join(format!("{attempt1}.json"));
         let old_receipt = fs::read(&old).unwrap();
@@ -297,7 +297,7 @@ mod tests {
 
         let drift = synthetic(attempt2, "abcdeb", "00000000000000000000000000000002");
         assert!(
-            crate::write_stop_receipt(name, &drift, false, &paths)
+            crate::write_stop_receipt(name, &drift, false, &paths, Some(&held))
                 .unwrap_err()
                 .contains("resume receipt belongs to another machine binding")
         );
@@ -306,7 +306,7 @@ mod tests {
         assert!(!second_path.exists());
 
         let continuation = synthetic(attempt2, generation, "00000000000000000000000000000002");
-        crate::write_stop_receipt(name, &continuation, false, &paths).unwrap();
+        crate::write_stop_receipt(name, &continuation, false, &paths, Some(&held)).unwrap();
         assert_eq!(fs::read(&old).unwrap(), old_receipt);
         let second = crate::read_resume_receipt(name, &paths).unwrap().unwrap();
         assert_eq!(second.generation.as_deref(), Some(generation));
@@ -361,7 +361,7 @@ mod tests {
         };
         let held = crate::lock_instance_lifecycle(&state, name).unwrap();
         let first = synthetic(attempt1, "abcdea", "00000000000000000000000000000001");
-        crate::write_stop_receipt(name, &first, false, &paths).unwrap();
+        crate::write_stop_receipt(name, &first, false, &paths, Some(&held)).unwrap();
         let journal = state.join("receipts").join(name);
         let old = journal.join(format!("{attempt1}.json"));
         let old_receipt = fs::read(&old).unwrap();
@@ -372,7 +372,7 @@ mod tests {
         // byte-identical.
         let drift = synthetic(attempt2, "abcdeb", "00000000000000000000000000000002");
         assert!(
-            crate::write_stop_receipt(name, &drift, false, &paths)
+            crate::write_stop_receipt(name, &drift, false, &paths, Some(&held))
                 .unwrap_err()
                 .contains("resume receipt belongs to another machine binding")
         );
@@ -481,7 +481,7 @@ mod tests {
             disk1,
             "00000000000000000000000000000001",
         );
-        crate::write_stop_receipt(name, &first, false, &paths).unwrap();
+        crate::write_stop_receipt(name, &first, false, &paths, Some(&held)).unwrap();
         let journal = state.join("receipts").join(name);
         let old = journal.join(format!("{attempt1}.json"));
         let old_receipt = fs::read(&old).unwrap();
@@ -504,7 +504,7 @@ mod tests {
             "00000000000000000000000000000002",
         );
         let held = crate::lock_instance_lifecycle(&state, name).unwrap();
-        crate::write_stop_receipt(name, &second, false, &paths).unwrap();
+        crate::write_stop_receipt(name, &second, false, &paths, Some(&held)).unwrap();
         let second_receipt: crate::StopReceipt =
             crate::decode_receipt(&fs::read(journal.join(format!("{attempt2}.json"))).unwrap())
                 .unwrap();
@@ -517,6 +517,111 @@ mod tests {
         assert_eq!(pointer["attempt_id"], attempt2);
         assert_eq!(fs::read(&old).unwrap(), old_receipt);
         drop(held);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    /// A descriptor that merely opens the lock file — a second `File::open`
+    /// of the same path, holding no flock — must not waive the refusal even
+    /// when the chain is provably retired; the same state with the real
+    /// holder's descriptor does waive, pinning the refusal to the missing
+    /// lock and not to the retirement.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unlocked_descriptor_of_the_same_lock_does_not_waive_the_refusal() {
+        use std::os::unix::fs::DirBuilderExt;
+        let state = std::env::temp_dir().join(format!(
+            "vmicro-receipt-unlocked-descriptor-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let paths = crate::ResolvedPaths {
+            config_path: state.join("config.toml"),
+            config: crate::Config::default(),
+            state_dir: state.clone(),
+        };
+        let name = "machine";
+        let owner = "owner-run";
+        let slot = state.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&slot).unwrap();
+        let disk1 = "dddddddddddddddddddddddddddddddd";
+        let disk2 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        fs::write(
+            slot.join("disk.json"),
+            format!(r#"{{"disk_id":"{disk1}"}}"#),
+        )
+        .unwrap();
+        fs::write(slot.join("overlay.img"), b"overlay").unwrap();
+        let attempt1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let attempt2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let synthetic =
+            |attempt: &str, generation: &str, disk: &str, claim: &str| crate::Instance {
+                pid: 1,
+                proc_start: Some(1),
+                socket_path: slot.join("relay.sock"),
+                image: slot.join("overlay.img").display().to_string(),
+                created_unix: 1,
+                generation: Some(generation.to_owned()),
+                attempt_id: Some(attempt.to_owned()),
+                disk_id: Some(disk.to_owned()),
+                spawn_claim_id: Some(claim.to_owned()),
+                owner_run_id: Some(owner.to_owned()),
+                service_id: None,
+                hyperv_vmid: None,
+                transport: None,
+                vsock_cid: None,
+                forwards: Vec::new(),
+            };
+        let held = crate::lock_instance_lifecycle(&state, name).unwrap();
+        let first = synthetic(
+            attempt1,
+            "abcdea",
+            disk1,
+            "00000000000000000000000000000001",
+        );
+        crate::write_stop_receipt(name, &first, false, &paths, Some(&held)).unwrap();
+        let journal = state.join("receipts").join(name);
+        let old = journal.join(format!("{attempt1}.json"));
+        let old_receipt = fs::read(&old).unwrap();
+        let resume = journal.join("resume.json");
+        let old_pointer = fs::read(&resume).unwrap();
+        drop(held);
+        // The purge of the first lifecycle journals its chain as retired and
+        // removes the slot; the pointer stays as history.
+        journal_retirement(&state, name, "abcdea", attempt1, owner, disk1);
+        fresh_lifecycle_slot(&state, name, disk2);
+        let second = synthetic(
+            attempt2,
+            "abcdeb",
+            disk2,
+            "00000000000000000000000000000002",
+        );
+        // The retirement IS in the journal, but the descriptor passed below
+        // is a plain second open of the same lock file holding no flock: the
+        // precondition is enforced, so the waiver never fires.
+        let real = crate::lock_instance_lifecycle(&state, name).unwrap();
+        let unlocked = File::open(state.join("locks").join(format!("{name}.lifecycle"))).unwrap();
+        assert!(
+            crate::write_stop_receipt(name, &second, false, &paths, Some(&unlocked))
+                .unwrap_err()
+                .contains("resume receipt belongs to another machine binding")
+        );
+        assert_eq!(fs::read(&old).unwrap(), old_receipt);
+        assert_eq!(fs::read(&resume).unwrap(), old_pointer);
+        assert!(!journal.join(format!("{attempt2}.json")).exists());
+        // The same state with the descriptor that actually holds the lock
+        // waives: the refusal above was about the descriptor, not the
+        // retirement.
+        drop(unlocked);
+        crate::write_stop_receipt(name, &second, false, &paths, Some(&real)).unwrap();
+        let second_receipt: crate::StopReceipt =
+            crate::decode_receipt(&fs::read(journal.join(format!("{attempt2}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(second_receipt.generation.as_deref(), Some("abcdeb"));
+        let pointer: serde_json::Value =
+            serde_json::from_slice(&fs::read(&resume).unwrap()).unwrap();
+        assert_eq!(pointer["attempt_id"], attempt2);
+        assert_eq!(fs::read(&old).unwrap(), old_receipt);
+        drop(real);
         fs::remove_dir_all(state).unwrap();
     }
 
@@ -579,7 +684,7 @@ mod tests {
             disks[0],
             "00000000000000000000000000000001",
         );
-        crate::write_stop_receipt(name, &first, false, &paths).unwrap();
+        crate::write_stop_receipt(name, &first, false, &paths, Some(&held)).unwrap();
         let journal = state.join("receipts").join(name);
         let old = journal.join(format!("{}.json", attempts[0]));
         let old_receipt = fs::read(&old).unwrap();
@@ -595,7 +700,7 @@ mod tests {
             "00000000000000000000000000000002",
         );
         let held = crate::lock_instance_lifecycle(&state, name).unwrap();
-        crate::write_stop_receipt(name, &second, false, &paths).unwrap();
+        crate::write_stop_receipt(name, &second, false, &paths, Some(&held)).unwrap();
         let second_receipt = fs::read(journal.join(format!("{}.json", attempts[1]))).unwrap();
         let pointer_after_second = fs::read(&resume).unwrap();
         // A third lifecycle is NOT waived: the only retired chain is the
@@ -608,7 +713,7 @@ mod tests {
             "00000000000000000000000000000003",
         );
         assert!(
-            crate::write_stop_receipt(name, &third, false, &paths)
+            crate::write_stop_receipt(name, &third, false, &paths, Some(&held))
                 .unwrap_err()
                 .contains("resume receipt belongs to another machine binding")
         );

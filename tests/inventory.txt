@@ -6,8 +6,8 @@
 # macos-aarch64 counts are REAL: full `cargo test --workspace --locked
 # --all-targets --no-fail-fast` on darwin-arm64 (cargo 1.100.1; measured
 # 2026-12-20 after the Firecracker provider chain, the guest-agent
-# PID-1 chain and the R3-F5 round; re-measured after the R3-F6, R3-F7 and R3-F8
-# rounds), 20 targets, 425 passed, exit 0. No
+# PID-1 chain and the R3-F5 round; re-measured after the R3-F6, R3-F7, R3-F8
+# and R3-F9 rounds), 20 targets, 426 passed, exit 0. No
 # crate has doc-tests (cargo printed no `Doc-tests` block).
 #
 # Minimums are per-host floors: an untagged entry must hold on EVERY host
@@ -35,7 +35,7 @@ test:sec3_deadline_budget 7                # real 7 on macos-aarch64; derived: s
 test:sec3_decode_properties 2              # real 2 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
 test:serial_rpc 9                          # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:stats_protocol 4                      # real 4 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
-bin:vmicro 140                             # derived linux-x86_64 floor = minimum: 168 real on macos-aarch64 minus the 28 macos-only tests — 2 unit tests gated #[cfg(all(test, unix, not(target_os = "linux")))] in src/main.rs, 3 gated #[cfg(target_os = "macos")] in src/purge_guard/tests.rs, 2 gated #[cfg(target_os = "macos")] in src/receipt_storage.rs (the R3-F7 journal-retirement fixtures), and 21 more in the macos-gated modules purge_journal/transaction (14) and vz_peer_identity (7); no linux-only or windows-only unit tests (the 2 hyperv_powershell tests and the Firecracker chain's unit tests are ungated, the three R3-F6 directory-identity tests included — one of them #[cfg(unix)] — and the R3-F8 vsock text-protocol tests included)
+bin:vmicro 140                             # derived linux-x86_64 floor = minimum: 169 real on macos-aarch64 minus the 29 macos-only tests — 2 unit tests gated #[cfg(all(test, unix, not(target_os = "linux")))] in src/main.rs, 3 gated #[cfg(target_os = "macos")] in src/purge_guard/tests.rs, 3 gated #[cfg(target_os = "macos")] in src/receipt_storage.rs (the R3-F7 journal-retirement fixtures plus the R3-F9 unlocked-descriptor refusal), and 21 more in the macos-gated modules purge_journal/transaction (14) and vz_peer_identity (7); no linux-only or windows-only unit tests (the 2 hyperv_powershell tests and the Firecracker chain's unit tests are ungated, the three R3-F6 directory-identity tests included — one of them #[cfg(unix)] — and the R3-F8 vsock text-protocol tests included)
 test:firecracker_fixtures 64               # real 89 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only; runs the firecracker.rs module unit tests it includes)
 test:image_manifest 9                      # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:instance_cli 54                       # real 56 on macos-aarch64 (2 tests #[cfg(target_os = "macos")]); derived: 54 on linux-x86_64 (the R3-F7 lifecycle test added in the R3-F7 round is #[cfg(unix)] like the file's other tests)
