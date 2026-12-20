@@ -76,8 +76,9 @@ removed so the image ships exactly one executable.
 vmagent reads and writes protocol frames on `/dev/console` through
 stdin/stdout (default mode). On linux it also has two AF_VSOCK modes
 carrying the same framed protocol; they differ in who dials — and in
-connection-error policy (dial: a fatal frame error ends the agent with a
-non-zero exit; listen: the connection is dropped and the next accepted).
+connection-error policy (dial: a fatal frame error ends that stream
+fail-closed — the process exits non-zero unless it is PID 1, which parks
+instead; listen: the connection is dropped and the next accepted).
 `--vsock [port]` (default port 1024) dials the host (CID 2) — the
 transport for the macOS VZ runtime, whose helper bridges guest vsock port
 1024 to an AF_UNIX socket on the host. `--vsock-listen [port]` (default
@@ -110,6 +111,16 @@ used to do, best-effort with failures logged to stderr but never fatal:
   controller is usable;
 - kills all child process groups and exits 0 on SIGTERM;
 - reaps reparented grandchildren (zombie reaper).
+
+If no transport is available — every dial or bind failed, or the serving
+loop ended — the agent logs one line (`vmagent: <transport> ended
+(<reason>); PID 1 stays up, the host decides`) and parks in a one-second
+sleep loop: a PID-1 agent ends only through its SIGTERM handler, and the
+host's readiness timeout decides when the VM goes away. The PID-1 mounts
+also set one image requirement: on a read-only rootfs the empty
+directories `/dev`, `/proc` and `/sys` must exist in the image, because
+the agent mounts devtmpfs, proc and sys itself and cannot create mount
+points it cannot write to.
 
 It has no network interface or network configuration, and the image provides
 no shell login or shell access. COPY_IN creates `/workspace` on first use;
