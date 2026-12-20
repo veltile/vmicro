@@ -1688,6 +1688,53 @@ pub fn process_in_jail(root_link: Option<&std::ffi::OsStr>, jail_root_canonical:
     })
 }
 
+/// The /proc sweep's outcome for one jail: the jail is proven empty, a
+/// process is provably still inside it (named when possible), or the
+/// sweep could not decide (a process that cannot be read, or a jail root
+/// that cannot be resolved).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepVerdict {
+    Empty,
+    Occupied { pid: Option<u32> },
+    Undetermined { pid: Option<u32> },
+}
+
+/// Whether a failed spawn removes its artifacts (the retry property) or
+/// keeps the jail and names what could not be provably stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardDecision {
+    Remove,
+    Keep { pid: Option<u32> },
+}
+
+/// The failure guard's decision, pure so it is testable on every host:
+/// before the jailer started nothing can be inside the jail, so the
+/// artifacts are removed; after it started they go ONLY when the sweep
+/// proves the jail empty. Anything else keeps the jail (fail closed) and
+/// names the pid when one is known; a missing sweep verdict after the
+/// jailer started proves nothing and keeps the jail.
+pub fn guard_verdict(jailer_started: bool, sweep: Option<SweepVerdict>) -> GuardDecision {
+    match (jailer_started, sweep) {
+        (false, _) => GuardDecision::Remove,
+        (true, Some(SweepVerdict::Empty)) => GuardDecision::Remove,
+        (true, Some(SweepVerdict::Occupied { pid })) => GuardDecision::Keep { pid },
+        (true, Some(SweepVerdict::Undetermined { pid })) => GuardDecision::Keep { pid },
+        (true, None) => GuardDecision::Keep { pid: None },
+    }
+}
+
+/// The text a kept-jail error ends with: the pid that could not be
+/// provably stopped, or "an unreadable process" when the sweep could not
+/// name one.
+pub fn kept_jail_text(jail: &Path, pid: Option<u32>) -> String {
+    format!(
+        "; the jail {} was kept: {} could not be provably stopped",
+        jail.display(),
+        pid.map(|pid| pid.to_string())
+            .unwrap_or_else(|| "an unreadable process".into())
+    )
+}
+
 /// Remove the planned artifacts of one failed spawn. Files (regular
 /// files, sockets, fifos — anything unlinkable) are unlinked; the attempt
 /// directory (the recursive entry, always planned last) is removed
@@ -1829,9 +1876,10 @@ fn retire_previous_jail(
 /// The failure guard for a spawn that has already created its attempt
 /// directory: stop everything the jailer may have left chrooted into this
 /// jail, then remove exactly what this spawn created so the SAME command
-/// can be retried. When the jail cannot be proven empty, nothing is
-/// removed and the error names the blocking pid. Removal failures are
-/// ignored but NAMED in the error text.
+/// can be retried. The remove-or-keep decision is the pure
+/// [`guard_verdict`]: when the jail cannot be proven empty, nothing is
+/// removed and the error names the blocking pid (or "an unreadable
+/// process"). Removal failures are ignored but NAMED in the error text.
 #[cfg(target_os = "linux")]
 fn failed_spawn_guard(
     intent: &str,
@@ -1841,8 +1889,8 @@ fn failed_spawn_guard(
     jailer_started: bool,
     mut error: String,
 ) -> String {
-    let mut jail_provably_empty = !jailer_started;
     let mut blocking_pid = None;
+    let mut sweep = None;
     if jailer_started {
         // When the API socket already answers, the identified VMM goes
         // first: socket ownership is the provider identity, and a signed
@@ -1859,26 +1907,28 @@ fn failed_spawn_guard(
         // exclusively moments ago, so any process chrooted into it is
         // this spawn's.
         let (empty, unprovable) = sweep_jail(&layout.jail_root);
-        if !empty {
-            jail_provably_empty = false;
-            blocking_pid = unprovable.or(blocking_pid);
-        }
+        sweep = Some(if empty {
+            SweepVerdict::Empty
+        } else {
+            SweepVerdict::Occupied {
+                pid: unprovable.or(blocking_pid),
+            }
+        });
     }
-    if jail_provably_empty {
-        let plan = failed_spawn_cleanup_plan(intent, created);
-        let failures = remove_created_artifacts(&plan, created.attempt_dir.as_deref());
-        if !failures.is_empty() {
-            error.push_str(&format!(
-                "; cleanup could not remove {}",
-                failures.join("; ")
-            ));
+    match guard_verdict(jailer_started, sweep) {
+        GuardDecision::Remove => {
+            let plan = failed_spawn_cleanup_plan(intent, created);
+            let failures = remove_created_artifacts(&plan, created.attempt_dir.as_deref());
+            if !failures.is_empty() {
+                error.push_str(&format!(
+                    "; cleanup could not remove {}",
+                    failures.join("; ")
+                ));
+            }
         }
-    } else {
-        error.push_str(&format!(
-            "; the jail {} was kept: {} could not be provably stopped",
-            layout.attempt_dir.display(),
-            blocking_pid.unwrap_or(0)
-        ));
+        GuardDecision::Keep { pid } => {
+            error.push_str(&kept_jail_text(&layout.attempt_dir, pid));
+        }
     }
     error
 }
@@ -2957,6 +3007,104 @@ mod tests {
             drop(listener);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    /// G1: the guard's decision is a pure table over "did the jailer
+    /// start" and the sweep verdict: before the jailer started the
+    /// artifacts are removed; after it started ONLY a sweep that proved
+    /// the jail empty removes — a live process or an undetermined sweep
+    /// keeps the jail (fail closed), naming the pid when one is known.
+    #[test]
+    fn guard_verdict_removes_only_when_the_jail_is_provably_empty() {
+        use GuardDecision::{Keep, Remove};
+        use SweepVerdict::{Empty, Occupied, Undetermined};
+        // Before the jailer started nothing can be inside the jail; the
+        // sweep was never run (None) and the artifacts go.
+        assert_eq!(guard_verdict(false, None), Remove);
+        assert_eq!(guard_verdict(false, Some(Empty)), Remove);
+        // After the jailer started only a proven-empty sweep removes.
+        assert_eq!(guard_verdict(true, Some(Empty)), Remove);
+        // A live process keeps the jail, naming the pid when it has one.
+        assert_eq!(
+            guard_verdict(true, Some(Occupied { pid: Some(4242) })),
+            Keep { pid: Some(4242) }
+        );
+        assert_eq!(
+            guard_verdict(true, Some(Occupied { pid: None })),
+            Keep { pid: None }
+        );
+        // An undetermined sweep (an unreadable process) keeps the jail.
+        assert_eq!(
+            guard_verdict(true, Some(Undetermined { pid: Some(4243) })),
+            Keep { pid: Some(4243) }
+        );
+        assert_eq!(
+            guard_verdict(true, Some(Undetermined { pid: None })),
+            Keep { pid: None }
+        );
+        // A missing verdict after the jailer started proves nothing.
+        assert_eq!(guard_verdict(true, None), Keep { pid: None });
+
+        // The kept-jail text names the pid, or an unreadable process.
+        let jail = Path::new("/state/firecracker/0123456789abcdef");
+        assert!(
+            kept_jail_text(jail, Some(7)).contains("was kept: 7 could not be provably stopped")
+        );
+        assert!(
+            kept_jail_text(jail, None)
+                .contains("was kept: an unreadable process could not be provably stopped")
+        );
+    }
+
+    /// G1: a failure AFTER the jailer started whose sweep proved the jail
+    /// empty removes exactly this spawn's artifacts, so the SAME `create`
+    /// command can be retried: no attempt directory, no workspace, no
+    /// disk.json, no provider.json, and `<state>/<name>` gone.
+    #[cfg(unix)]
+    #[test]
+    fn jailer_started_empty_sweep_removes_every_created_artifact_for_a_retry() {
+        let root = PathBuf::from(format!("/tmp/vmicro-fc-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let instance_dir = root.join("demo");
+        let attempt_dir = root.join("firecracker").join("0123456789abcdef");
+        let jail_root = attempt_dir.join("root");
+        std::fs::create_dir_all(jail_root.join("run")).unwrap();
+        std::fs::create_dir_all(&instance_dir).unwrap();
+        std::fs::write(root.join("workspace-demo-g1.ext4"), b"disk").unwrap();
+        std::fs::write(instance_dir.join("disk.json"), b"{}").unwrap();
+        std::fs::write(instance_dir.join("provider.json"), b"{}").unwrap();
+        std::fs::write(jail_root.join("vmlinux"), b"kernel").unwrap();
+        let created = CreatedArtifacts {
+            attempt_dir: Some(attempt_dir.clone()),
+            workspace: Some(root.join("workspace-demo-g1.ext4")),
+            metadata: Some(instance_dir.join("disk.json")),
+            provider_manifest: Some(instance_dir.join("provider.json")),
+            instance_dir: Some(instance_dir.clone()),
+        };
+        // The guard's decision for "jailer started, the sweep proved the
+        // jail empty", then exactly the guard's removal steps.
+        let decision = guard_verdict(true, Some(SweepVerdict::Empty));
+        assert_eq!(decision, GuardDecision::Remove);
+        let plan = failed_spawn_cleanup_plan("create", &created);
+        let failures = remove_created_artifacts(&plan, Some(&attempt_dir));
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(!attempt_dir.exists(), "the attempt directory is gone");
+        assert!(!root.join("workspace-demo-g1.ext4").exists());
+        assert!(!instance_dir.join("disk.json").exists());
+        assert!(!instance_dir.join("provider.json").exists());
+        assert!(
+            !instance_dir.exists(),
+            "<state>/<name> is gone when only this spawn's files were in it"
+        );
+        // The retry property: neither refusal the same command would hit
+        // fires anymore.
+        assert!(refuse_existing_jail(&attempt_dir).is_ok());
+        assert!(
+            !root.join("workspace-demo-g1.ext4").exists()
+                && !instance_dir.join("disk.json").exists(),
+            "no workspace_already_exists on retry"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// F3: access(2)-equivalent reasoning over a stat result, including the
