@@ -476,10 +476,10 @@ where
         let code = serve_stream(agent, &mut reader, &mut writer);
         if code != 0 {
             failures += 1;
-            eprintln!(
+            pid1::log_start_failure(format_args!(
                 "vmagent: vsock connection ended with protocol error code {code} \
                  (serving the next connection)"
-            );
+            ));
         }
     }
     failures

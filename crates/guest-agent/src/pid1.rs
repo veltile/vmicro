@@ -25,6 +25,10 @@
 //!   the first line's failure (it runs before the agent mounts devtmpfs)
 //!   does not silence the mirror: the kernel console carries the record to
 //!   the host's `console.log` even when the agent's own stdio is lost.
+//!   Every main-thread diagnostic of a PID-1 agent is panic-free: all
+//!   main-thread `eprintln!`/`println!` sites report through [`log_line`]
+//!   or [`log_start_failure`]; prints inside spawned threads may stay —
+//!   a panic there cannot kill PID 1.
 //!
 //! None of this runs when the agent is not PID 1 (host builds, tests): the
 //! platform init already reaps orphans, and mounts would be hostile.
@@ -154,9 +158,10 @@ pub fn log_line(args: fmt::Arguments<'_>) {
     }
 }
 
-/// Report one diagnostic from a transport-start failure path: as PID 1
-/// through the panic-free [`log_line`] (the console may already be lost),
-/// in every other process the ordinary `eprintln!` behaviour, unchanged.
+/// Report one diagnostic from a transport path (a start failure or a
+/// main-thread serving diagnostic): as PID 1 through the panic-free
+/// [`log_line`] (the console may already be lost), in every other process
+/// the ordinary `eprintln!` behaviour, unchanged.
 pub fn log_start_failure(args: fmt::Arguments<'_>) {
     if is_pid1() {
         log_line(args);
