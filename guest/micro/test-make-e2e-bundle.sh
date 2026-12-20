@@ -4,11 +4,15 @@
 # Covers every refusal (missing/unpinned/PLACEHOLDER digests, wrong source
 # digest, extra file in the source bundle, existing output directory, a
 # busybox payload that is non-ELF / wrong-architecture / dynamically linked)
-# and one happy path built from fake inputs: a tiny ext4 made with
+# and two happy paths built from fake inputs: a tiny ext4 made with
 # e2fsprogs' mkfs.ext4, a
 # fake kernel file and a fake APK (a gzip tar containing bin/busybox.static,
 # a crafted minimal ELF: magic 7f 45 4c 46, bytes b7 00 at offset 0x12, no
-# PT_INTERP). The happy path is SKIPped when the e2fsprogs tools are not
+# PT_INTERP). One happy path starts from a bare ext4 (no mount-point
+# directories) and requires the output to carry all six guest directories;
+# the other starts from an image that already has them (with a marker mode
+# on /tmp) and requires them untouched. Both assert `e2fsck -fn` passes on
+# the output. The happy paths are SKIPped when the e2fsprogs tools are not
 # installed (they are looked up in $E2FSPROGS_SBIN, then $PATH, exactly like
 # make-e2e-bundle.sh does). Prints PASS/FAIL/SKIP per case and exits
 # non-zero on any failure.
@@ -289,6 +293,81 @@ if (( have_e2fsprogs )); then
       pass "happy-path: /busybox is a regular file with mode 0755 in the output rootfs"
     else
       fail "happy-path: /busybox inode not found with the right type/mode"
+    fi
+    # J7: the guest mount-point directories the read-only Firecracker
+    # rootfs needs; a bare mkfs.ext4 source has none of them.
+    dirs_missing=0
+    dirs_wrong_mode=0
+    for dir in dev proc sys run tmp workspace; do
+      stat_text=$("$debugfs_bin" -R "stat /$dir" "$tmp/happy/out/rootfs.ext4" 2>/dev/null)
+      printf '%s\n' "$stat_text" | grep -Eq 'Type:[[:space:]]+directory' ||
+        dirs_missing=$((dirs_missing + 1))
+      printf '%s\n' "$stat_text" | grep -Eq 'Mode:[[:space:]]+0?755([[:space:]]|$)' ||
+        dirs_wrong_mode=$((dirs_wrong_mode + 1))
+    done
+    if (( dirs_missing == 0 )); then
+      pass "happy-path: all six guest mount-point directories (/dev /proc /sys /run /tmp /workspace) exist in the output rootfs"
+    else
+      fail "happy-path: $dirs_missing guest mount-point directory/directories missing"
+    fi
+    if (( dirs_wrong_mode == 0 )); then
+      pass "happy-path: all six guest mount-point directories are mode 0755"
+    else
+      fail "happy-path: $dirs_wrong_mode guest mount-point directory/directories not mode 0755"
+    fi
+    if "$e2fsck_bin" -fn "$tmp/happy/out/rootfs.ext4" >/dev/null 2>&1; then
+      pass "happy-path: e2fsck -fn passes on the output rootfs"
+    else
+      fail "happy-path: e2fsck -fn failed on the output rootfs"
+    fi
+  fi
+
+  # J7: a source image that already carries the directories is left
+  # untouched — /tmp keeps its pre-set 0700 marker mode and nothing is
+  # re-created; the output still carries all six and passes e2fsck -fn.
+  mkdir -p "$tmp/withdirs/source"
+  printf 'fake kernel payload for the preexisting-dirs path\n' > "$tmp/withdirs/source/vmlinux"
+  dd if=/dev/zero of="$tmp/withdirs/source/rootfs.ext4" bs=1048576 count=8 2>/dev/null
+  "$mkfs_bin" -q -F -t ext4 -b 1024 "$tmp/withdirs/source/rootfs.ext4" 1>&2
+  for dir in dev proc sys run tmp workspace; do
+    "$debugfs_bin" -w -R "mkdir /$dir" "$tmp/withdirs/source/rootfs.ext4" >/dev/null 2>&1
+  done
+  "$debugfs_bin" -w -R "sif /tmp mode 040700" "$tmp/withdirs/source/rootfs.ext4" >/dev/null 2>&1
+  mk_fake_apk "$tmp/withdirs/busybox.apk" "$elf_static"
+  hk2=$(hash_file "$tmp/withdirs/source/vmlinux")
+  hr2=$(hash_file "$tmp/withdirs/source/rootfs.ext4")
+  set +e
+  bash "$script" --from "$tmp/withdirs/source" --busybox-apk "$tmp/withdirs/busybox.apk" \
+    --out "$tmp/withdirs/out" \
+    --kernel-sha256 "$hk2" --rootfs-sha256 "$hr2" --busybox-sha256 "$h_static" \
+    >"$tmp/withdirs.stdout" 2>"$tmp/withdirs.err"
+  status=$?
+  set -e
+  if [[ $status -ne 0 ]]; then
+    fail "preexisting-dirs: exited $status, expected 0"
+    sed -n '1,10p' "$tmp/withdirs.err" | sed 's/^/    /' >&2
+  else
+    pass "preexisting-dirs: script exited 0"
+    if "$debugfs_bin" -R "stat /tmp" "$tmp/withdirs/out/rootfs.ext4" 2>/dev/null |
+      grep -Eq 'Mode:[[:space:]]+0?700([[:space:]]|$)'; then
+      pass "preexisting-dirs: the existing /tmp kept its 0700 marker mode"
+    else
+      fail "preexisting-dirs: the existing /tmp mode was changed"
+    fi
+    withdirs_missing=0
+    for dir in dev proc sys run tmp workspace; do
+      "$debugfs_bin" -R "stat /$dir" "$tmp/withdirs/out/rootfs.ext4" 2>/dev/null |
+        grep -Eq 'Type:[[:space:]]+directory' || withdirs_missing=$((withdirs_missing + 1))
+    done
+    if (( withdirs_missing == 0 )); then
+      pass "preexisting-dirs: all six guest mount-point directories present"
+    else
+      fail "preexisting-dirs: $withdirs_missing guest mount-point directory/directories missing"
+    fi
+    if "$e2fsck_bin" -fn "$tmp/withdirs/out/rootfs.ext4" >/dev/null 2>&1; then
+      pass "preexisting-dirs: e2fsck -fn passes on the output rootfs"
+    else
+      fail "preexisting-dirs: e2fsck -fn failed on the output rootfs"
     fi
   fi
 else

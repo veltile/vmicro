@@ -165,7 +165,12 @@ documented end-to-end marker recipe (`vmcrate project exec … -- printf
 it copies an official guest bundle (`vmlinux` + `rootfs.ext4`) into a NEW
 output directory, extracts `bin/busybox.static` from a pinned Alpine
 `busybox-static` APK, verifies every digest, writes the binary into the
-copied rootfs as `/busybox` (mode 0100755), checks the inode with
+copied rootfs as `/busybox` (mode 0100755), ensures the rootfs copy carries
+the guest mount-point directories `/dev`, `/proc`, `/sys`, `/run`, `/tmp`
+and `/workspace` (the Firecracker provider mounts the rootfs read-only, so
+the agent as PID 1 cannot create them: each missing directory is created
+with debugfs, mode 0755, owned by root, and existing ones are left
+untouched), checks the inode with
 `debugfs stat /busybox` and runs `e2fsck -fn`. Every digest is required,
 unset and `PLACEHOLDER` values are refused, nothing is downloaded, the
 source bundle is never written and an existing output directory is never

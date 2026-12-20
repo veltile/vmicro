@@ -9,7 +9,12 @@
 # (vmlinux + rootfs.ext4) into a NEW output directory, extracts
 # bin/busybox.static from a pinned Alpine busybox-static APK, verifies every
 # digest, writes it into the copied rootfs as /busybox (mode 0100755),
-# verifies the inode with `debugfs stat /busybox` and runs `e2fsck -fn`.
+# ensures the rootfs copy carries the guest mount-point directories /dev
+# /proc /sys /run /tmp /workspace (the Firecracker rootfs is read-only, so
+# the agent-as-PID-1 cannot create them: each missing one is created with
+# debugfs, mode 0755, owned by root; existing ones are untouched), and
+# verifies the /busybox inode with `debugfs stat /busybox` and runs
+# `e2fsck -fn`.
 #
 # Refusals (exit 2, clear message): missing/unset/PLACEHOLDER digest
 # arguments, digest that is not exactly 64 hexadecimal characters, a wrong
@@ -291,6 +296,48 @@ printf '%s\n' "$stat_out" | grep -Eq 'Mode:[[:space:]]+(0100755|0755)([[:space:]
   refuse "/busybox mode inside the rootfs is not 0100755"
 printf '%s\n' "$stat_out" | grep -Eq "Size:[[:space:]]+$busybox_size([[:space:]]|$)" ||
   refuse "/busybox size inside the rootfs is not $busybox_size"
+
+# --- the guest mount-point directories -----------------------------------------
+# The agent runs as PID 1 and mounts devtmpfs, proc and sys itself; the
+# Firecracker provider mounts the rootfs READ-ONLY, so the mount points
+# must already exist in the image (a rootfs without them killed the guest:
+# the kernel panicked "Attempted to kill init!"). The bundle therefore
+# always carries /dev /proc /sys /run /tmp /workspace: each missing
+# directory is created with debugfs (mode 0755, owned by root), each
+# existing one is left untouched; a non-directory in the way refuses.
+progress "ensuring the guest mount-point directories in the copied rootfs"
+rootfs_dir_stat() { # <absolute path>; the debugfs stat text, empty when missing
+  "$DEBUGFS_BIN" -R "stat $1" "$rootfs_out" 2>/dev/null
+}
+for dir in dev proc sys run tmp workspace; do
+  stat_text=$(rootfs_dir_stat "/$dir")
+  created=0
+  if [[ -z "$stat_text" ]]; then
+    "$DEBUGFS_BIN" -w -R "mkdir /$dir" "$rootfs_out" 1>&2 ||
+      refuse "debugfs mkdir /$dir failed"
+    "$DEBUGFS_BIN" -w -R "sif /$dir mode 040755" "$rootfs_out" 1>&2 ||
+      refuse "debugfs sif mode 040755 for /$dir failed"
+    "$DEBUGFS_BIN" -w -R "sif /$dir uid 0" "$rootfs_out" 1>&2 ||
+      refuse "debugfs sif uid 0 for /$dir failed"
+    "$DEBUGFS_BIN" -w -R "sif /$dir gid 0" "$rootfs_out" 1>&2 ||
+      refuse "debugfs sif gid 0 for /$dir failed"
+    created=1
+  elif ! printf '%s\n' "$stat_text" | grep -Eq 'Type:[[:space:]]+directory'; then
+    refuse "/$dir already exists in the rootfs and is not a directory"
+  fi
+  # Every directory the bundle must carry: created or pre-existing.
+  stat_text=$(rootfs_dir_stat "/$dir")
+  printf '%s\n' "$stat_text" | grep -Eq 'Type:[[:space:]]+directory' ||
+    refuse "/$dir is not a directory inside the rootfs"
+  if (( created )); then
+    printf '%s\n' "$stat_text" | grep -Eq 'Mode:[[:space:]]+0?755([[:space:]]|$)' ||
+      refuse "/$dir mode inside the rootfs is not 0755"
+    printf '%s\n' "$stat_text" | grep -Eq 'User:[[:space:]]+0([[:space:]]|$)' ||
+      refuse "/$dir is not owned by root inside the rootfs"
+    printf '%s\n' "$stat_text" | grep -Eq 'Group:[[:space:]]+0([[:space:]]|$)' ||
+      refuse "/$dir is not owned by group 0 inside the rootfs"
+  fi
+done
 
 progress "running e2fsck -fn on the copied rootfs"
 "$E2FSCK_BIN" -fn "$rootfs_out" 1>&2 ||
