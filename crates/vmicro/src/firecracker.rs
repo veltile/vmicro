@@ -1886,16 +1886,39 @@ pub fn classify_root_link(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SweepVerdict {
     Empty,
-    Occupied { pid: Option<u32> },
-    Undetermined { pid: Option<u32> },
+    Occupied {
+        pid: Option<u32>,
+    },
+    Undetermined {
+        pid: Option<u32>,
+        reason: KeepReason,
+    },
 }
+
+/// Why a kept jail could not be proven empty when no pid is named: a
+/// process (or the whole /proc pass) the caller could not read, or a
+/// non-root caller whose /proc listing may hide other users' processes
+/// entirely (a `hidepid` mount — invisible, not unreadable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeepReason {
+    Unreadable,
+    Invisible,
+}
+
+/// The reason a non-root sweep cannot prove a jail empty (J4), rendered
+/// verbatim in the kept-jail texts.
+pub const INVISIBLE_PROCESSES_REASON: &str =
+    "the caller is not root; other users' processes may be invisible";
 
 /// Whether a failed spawn removes its artifacts (the retry property) or
 /// keeps the jail and names what could not be provably stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuardDecision {
     Remove,
-    Keep { pid: Option<u32> },
+    Keep {
+        pid: Option<u32>,
+        reason: KeepReason,
+    },
 }
 
 /// The failure guard's decision, pure so it is testable on every host:
@@ -1908,27 +1931,41 @@ pub fn guard_verdict(jailer_started: bool, sweep: Option<SweepVerdict>) -> Guard
     match (jailer_started, sweep) {
         (false, _) => GuardDecision::Remove,
         (true, Some(SweepVerdict::Empty)) => GuardDecision::Remove,
-        (true, Some(SweepVerdict::Occupied { pid })) => GuardDecision::Keep { pid },
-        (true, Some(SweepVerdict::Undetermined { pid })) => GuardDecision::Keep { pid },
-        (true, None) => GuardDecision::Keep { pid: None },
+        (true, Some(SweepVerdict::Occupied { pid })) => GuardDecision::Keep {
+            pid,
+            reason: KeepReason::Unreadable,
+        },
+        (true, Some(SweepVerdict::Undetermined { pid, reason })) => {
+            GuardDecision::Keep { pid, reason }
+        }
+        (true, None) => GuardDecision::Keep {
+            pid: None,
+            reason: KeepReason::Unreadable,
+        },
     }
 }
 
-/// The pid text a kept-jail message carries: the pid, or "an unreadable
-/// process" when the sweep could not name one.
-pub fn unprovable_pid_text(pid: Option<u32>) -> String {
-    pid.map(|pid| pid.to_string())
-        .unwrap_or_else(|| "an unreadable process".into())
+/// The subject a kept-jail message names: the pid that could not be
+/// provably stopped, "an unreadable process" when the sweep could not
+/// name one, or the non-root visibility reason ([`KeepReason::Invisible`]).
+pub fn kept_jail_reason_text(pid: Option<u32>, reason: KeepReason) -> String {
+    match (pid, reason) {
+        (Some(pid), _) => format!("{pid} could not be provably stopped"),
+        (None, KeepReason::Unreadable) => {
+            "an unreadable process could not be provably stopped".into()
+        }
+        (None, KeepReason::Invisible) => INVISIBLE_PROCESSES_REASON.into(),
+    }
 }
 
 /// The text a kept-jail error ends with: the pid that could not be
-/// provably stopped, or "an unreadable process" when the sweep could not
-/// name one.
-pub fn kept_jail_text(jail: &Path, pid: Option<u32>) -> String {
+/// provably stopped, "an unreadable process" when the sweep could not
+/// name one, or the non-root visibility reason.
+pub fn kept_jail_text(jail: &Path, pid: Option<u32>, reason: KeepReason) -> String {
     format!(
-        "; the jail {} was kept: {} could not be provably stopped",
+        "; the jail {} was kept: {}",
         jail.display(),
-        unprovable_pid_text(pid)
+        kept_jail_reason_text(pid, reason)
     )
 }
 
@@ -2016,7 +2053,10 @@ fn pids_chrooted_into(jail_root_canonical: &Path) -> std::io::Result<Vec<u32>> {
 pub fn canonical_jail_root(
     canonicalized: std::io::Result<PathBuf>,
 ) -> Result<PathBuf, SweepVerdict> {
-    canonicalized.map_err(|_| SweepVerdict::Undetermined { pid: None })
+    canonicalized.map_err(|_| SweepVerdict::Undetermined {
+        pid: None,
+        reason: KeepReason::Unreadable,
+    })
 }
 
 /// One sweep pass's verdict, pure: the first unreadable root link fails
@@ -2028,12 +2068,38 @@ pub fn sweep_pass_verdict(
     first_unreadable: Option<u32>,
 ) -> Option<SweepVerdict> {
     if let Some(pid) = first_unreadable {
-        return Some(SweepVerdict::Undetermined { pid: Some(pid) });
+        return Some(SweepVerdict::Undetermined {
+            pid: Some(pid),
+            reason: KeepReason::Unreadable,
+        });
     }
     if residents.is_empty() {
         return Some(SweepVerdict::Empty);
     }
     None
+}
+
+/// The sweep's final verdict, pure and table-tested ([`sweep_jail`]'s
+/// single producer call): when the caller's euid is NOT 0, an `Empty`
+/// pass proves nothing — with a `hidepid` /proc mount other users'
+/// processes are invisible rather than unreadable, so the empty listing
+/// is downgraded to [`SweepVerdict::Undetermined`] carrying
+/// [`KeepReason::Invisible`] and no pid. Root keeps the pass verdict.
+/// This is the single verdict producer, so the failure guard, the
+/// supervisor guard and the resume retirement all fail closed the same
+/// way; availability cost for a non-root caller whose VMM runs as its
+/// own uid is accepted (a conservative keep).
+pub fn sweep_final_verdict(euid: u32, pass: SweepVerdict) -> SweepVerdict {
+    if euid == 0 {
+        return pass;
+    }
+    match pass {
+        SweepVerdict::Empty => SweepVerdict::Undetermined {
+            pid: None,
+            reason: KeepReason::Invisible,
+        },
+        other => other,
+    }
 }
 
 /// Stop everything chrooted into THIS jail: SIGKILL what the scans
@@ -2042,28 +2108,37 @@ pub fn sweep_pass_verdict(
 /// caller among other users' processes) or signalled makes the sweep
 /// [`SweepVerdict::Undetermined`], naming the first such pid; a jail
 /// root that cannot be canonicalized, or an unreadable /proc, makes the
-/// whole sweep Undetermined. Consequence: on a host where the caller
-/// cannot read every process's root link (root is unaffected) a failed
-/// spawn never removes its artifacts once the jailer was started — they
-/// stay and the error names the pid.
+/// whole sweep Undetermined; and a NON-ROOT caller never gets an `Empty`
+/// pass ([`sweep_final_verdict`] — under hidepid other users' processes
+/// are invisible). Consequence: a non-root caller never has a failed
+/// spawn's (or a retiring jail's) artifacts removed once a jailer may
+/// have started; root is unaffected.
 #[cfg(target_os = "linux")]
 fn sweep_jail(jail_root: &Path) -> SweepVerdict {
     let canonical = match canonical_jail_root(std::fs::canonicalize(jail_root)) {
         Ok(canonical) => canonical,
         Err(verdict) => return verdict,
     };
+    // The euid is read ONCE per sweep: every pass judges with the same
+    // caller identity.
+    let euid = caller_euid();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let (residents, first_unreadable) = match classify_proc_roots(&canonical) {
             Ok(pass) => pass,
-            Err(_) => return SweepVerdict::Undetermined { pid: None },
+            Err(_) => {
+                return SweepVerdict::Undetermined {
+                    pid: None,
+                    reason: KeepReason::Unreadable,
+                };
+            }
         };
         for pid in &residents {
             // SAFETY: kill takes a pid and a signal number.
             unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
         }
-        if let Some(verdict) = sweep_pass_verdict(&residents, first_unreadable) {
-            return verdict;
+        if let Some(pass) = sweep_pass_verdict(&residents, first_unreadable) {
+            return sweep_final_verdict(euid, pass);
         }
         if std::time::Instant::now() >= deadline {
             return SweepVerdict::Occupied {
@@ -2118,11 +2193,19 @@ fn retire_previous_jails(
                     unretired.push(jail.clone());
                 }
             }
-            SweepVerdict::Occupied { pid } | SweepVerdict::Undetermined { pid } => {
+            SweepVerdict::Occupied { pid } => {
                 eprintln!(
-                    "spawn: the previous jail {} was kept: {} could not be provably stopped",
+                    "spawn: the previous jail {} was kept: {}",
                     jail_dir.display(),
-                    unprovable_pid_text(pid)
+                    kept_jail_reason_text(pid, KeepReason::Unreadable)
+                );
+                unretired.push(jail.clone());
+            }
+            SweepVerdict::Undetermined { pid, reason } => {
+                eprintln!(
+                    "spawn: the previous jail {} was kept: {}",
+                    jail_dir.display(),
+                    kept_jail_reason_text(pid, reason)
                 );
                 unretired.push(jail.clone());
             }
@@ -2143,12 +2226,11 @@ fn retire_previous_jails(
 /// removed. The remove-or-keep decision is the pure
 /// [`guard_verdict`]: when the jail cannot be proven empty, nothing is
 /// removed and the error names the blocking pid (or "an unreadable
-/// process"). On a host where the caller cannot read every process's
-/// root link (a non-root caller among other users' processes; root is
-/// unaffected) the sweep is Undetermined, so a failed spawn never
-/// removes its artifacts once the jailer was started — they stay and the
-/// error names the pid. Removal failures are ignored but NAMED in the
-/// error text.
+/// process"). A non-root caller never gets a removal once the jailer was
+/// started ([`sweep_final_verdict`]: other users' processes may be
+/// unreadable or invisible under hidepid; root is unaffected) — the jail
+/// stays and the error names the pid or the non-root reason. Removal
+/// failures are ignored but NAMED in the error text.
 #[cfg(target_os = "linux")]
 fn failed_spawn_guard(
     intent: &str,
@@ -2175,12 +2257,14 @@ fn failed_spawn_guard(
         // Then ALWAYS sweep /proc: the attempt directory was created
         // exclusively moments ago, so any process chrooted into it is
         // this spawn's. When the sweep cannot name a pid but the socket
-        // terminate already named one, that pid is the error's name.
+        // terminate already named one, that pid is the error's name (the
+        // reason is kept — a non-root caller keeps the non-root reason).
         let verdict = sweep_jail(&layout.jail_root);
         sweep = Some(match verdict {
-            SweepVerdict::Undetermined { pid: None } => {
-                SweepVerdict::Undetermined { pid: blocking_pid }
-            }
+            SweepVerdict::Undetermined { pid: None, reason } => SweepVerdict::Undetermined {
+                pid: blocking_pid,
+                reason,
+            },
             other => other,
         });
         // The guest console was live: a boot failure carries its head
@@ -2206,8 +2290,8 @@ fn failed_spawn_guard(
                 ));
             }
         }
-        GuardDecision::Keep { pid } => {
-            error.push_str(&kept_jail_text(&layout.attempt_dir, pid));
+        GuardDecision::Keep { pid, reason } => {
+            error.push_str(&kept_jail_text(&layout.attempt_dir, pid, reason));
         }
     }
     error
@@ -2217,20 +2301,32 @@ fn failed_spawn_guard(
 /// returned: names what failed, then how the started VMM was disposed of
 /// — stopped with its jail removed (the guard's Remove verdict), or the
 /// jail kept with the pid (or "an unreadable process") that could not be
-/// provably stopped. Pure: the wording is table-tested on every host.
+/// provably stopped, or with the non-root visibility reason
+/// ([`KeepReason::Invisible`]). Pure: the wording is table-tested on
+/// every host.
 pub fn supervisor_failure_message(what: &str, decision: GuardDecision) -> String {
     match decision {
         GuardDecision::Remove => format!(
             "{what}; the started VMM was stopped and its jail was removed; \
              no instance record was kept"
         ),
-        GuardDecision::Keep { pid: Some(pid) } => format!(
+        GuardDecision::Keep { pid: Some(pid), .. } => format!(
             "{what}; the started VMM (pid {pid}) was not provably stopped and the \
              jail was kept; no instance record was kept"
         ),
-        GuardDecision::Keep { pid: None } => format!(
+        GuardDecision::Keep {
+            pid: None,
+            reason: KeepReason::Unreadable,
+        } => format!(
             "{what}; an unreadable process was not provably stopped and the jail \
              was kept; no instance record was kept"
+        ),
+        GuardDecision::Keep {
+            pid: None,
+            reason: KeepReason::Invisible,
+        } => format!(
+            "{what}; the jail was kept: {INVISIBLE_PROCESSES_REASON}; \
+             no instance record was kept"
         ),
     }
 }
@@ -2251,8 +2347,9 @@ pub fn supervisor_spawn_failure(spawned: &SpawnedVmm, intent: &str, what: String
     // When the sweep cannot name a pid, the recorded one is the name.
     let verdict = sweep_jail(&spawned.jail_root);
     let sweep = Some(match verdict {
-        SweepVerdict::Undetermined { pid: None } => SweepVerdict::Undetermined {
+        SweepVerdict::Undetermined { pid: None, reason } => SweepVerdict::Undetermined {
             pid: Some(spawned.pid),
+            reason,
         },
         other => other,
     });
@@ -3604,11 +3701,14 @@ mod tests {
         );
 
         // A jail root that could not be canonicalized: the WHOLE sweep is
-        // Undetermined (no proof, no removal) and names no pid; a
-        // resolved root carries the sweep.
+        // Undetermined (no proof, no removal), names no pid, and carries
+        // the unreadable reason; a resolved root carries the sweep.
         assert_eq!(
             canonical_jail_root(Err(std::io::Error::from_raw_os_error(libc::EACCES))),
-            Err(SweepVerdict::Undetermined { pid: None })
+            Err(SweepVerdict::Undetermined {
+                pid: None,
+                reason: KeepReason::Unreadable
+            })
         );
         assert_eq!(
             canonical_jail_root(Ok(canonical.clone())),
@@ -3621,24 +3721,101 @@ mod tests {
         // unreadable proves the jail empty.
         assert_eq!(
             sweep_pass_verdict(&[7, 8], Some(9)),
-            Some(SweepVerdict::Undetermined { pid: Some(9) })
+            Some(SweepVerdict::Undetermined {
+                pid: Some(9),
+                reason: KeepReason::Unreadable
+            })
         );
         assert_eq!(
             sweep_pass_verdict(&[], Some(9)),
-            Some(SweepVerdict::Undetermined { pid: Some(9) })
+            Some(SweepVerdict::Undetermined {
+                pid: Some(9),
+                reason: KeepReason::Unreadable
+            })
         );
         assert_eq!(sweep_pass_verdict(&[7], None), None);
         assert_eq!(sweep_pass_verdict(&[], None), Some(SweepVerdict::Empty));
+    }
+
+    /// J4 (the review's S-1): the sweep's final verdict downgrades an
+    /// `Empty` pass to Undetermined for a NON-ROOT caller — under a
+    /// hidepid /proc mount other users' processes are invisible rather
+    /// than unreadable, so the empty listing proves nothing. Root keeps
+    /// the pass verdict; Occupied and Undetermined pass through either
+    /// way.
+    #[test]
+    fn sweep_final_verdict_downgrades_an_empty_pass_for_a_non_root_caller() {
+        use KeepReason::{Invisible, Unreadable};
+        // Root keeps every pass verdict.
+        assert_eq!(
+            sweep_final_verdict(0, SweepVerdict::Empty),
+            SweepVerdict::Empty
+        );
+        assert_eq!(
+            sweep_final_verdict(
+                0,
+                SweepVerdict::Undetermined {
+                    pid: Some(9),
+                    reason: Unreadable
+                }
+            ),
+            SweepVerdict::Undetermined {
+                pid: Some(9),
+                reason: Unreadable
+            }
+        );
+        assert_eq!(
+            sweep_final_verdict(
+                0,
+                SweepVerdict::Undetermined {
+                    pid: None,
+                    reason: Invisible
+                }
+            ),
+            SweepVerdict::Undetermined {
+                pid: None,
+                reason: Invisible
+            }
+        );
+        // A non-root caller: Empty becomes Undetermined with the
+        // non-root reason and no pid.
+        assert_eq!(
+            sweep_final_verdict(1000, SweepVerdict::Empty),
+            SweepVerdict::Undetermined {
+                pid: None,
+                reason: Invisible
+            }
+        );
+        // Anything else is already fail-closed and passes through.
+        assert_eq!(
+            sweep_final_verdict(1000, SweepVerdict::Occupied { pid: Some(4242) }),
+            SweepVerdict::Occupied { pid: Some(4242) }
+        );
+        assert_eq!(
+            sweep_final_verdict(
+                1000,
+                SweepVerdict::Undetermined {
+                    pid: Some(4243),
+                    reason: Unreadable
+                }
+            ),
+            SweepVerdict::Undetermined {
+                pid: Some(4243),
+                reason: Unreadable
+            }
+        );
     }
 
     /// G1: the guard's decision is a pure table over "did the jailer
     /// start" and the sweep verdict: before the jailer started the
     /// artifacts are removed; after it started ONLY a sweep that proved
     /// the jail empty removes — a live process or an undetermined sweep
-    /// keeps the jail (fail closed), naming the pid when one is known.
+    /// keeps the jail (fail closed), naming the pid when one is known and
+    /// the non-root reason when the sweep was downgraded (J4).
     #[test]
     fn guard_verdict_removes_only_when_the_jail_is_provably_empty() {
         use GuardDecision::{Keep, Remove};
+        use KeepReason::{Invisible, Unreadable};
         use SweepVerdict::{Empty, Occupied, Undetermined};
         // Before the jailer started nothing can be inside the jail; the
         // sweep was never run (None) and the artifacts go.
@@ -3649,32 +3826,82 @@ mod tests {
         // A live process keeps the jail, naming the pid when it has one.
         assert_eq!(
             guard_verdict(true, Some(Occupied { pid: Some(4242) })),
-            Keep { pid: Some(4242) }
+            Keep {
+                pid: Some(4242),
+                reason: Unreadable
+            }
         );
         assert_eq!(
             guard_verdict(true, Some(Occupied { pid: None })),
-            Keep { pid: None }
+            Keep {
+                pid: None,
+                reason: Unreadable
+            }
         );
-        // An undetermined sweep (an unreadable process) keeps the jail.
+        // An undetermined sweep (an unreadable process, or J4's
+        // non-root downgrade) keeps the jail with its own reason.
         assert_eq!(
-            guard_verdict(true, Some(Undetermined { pid: Some(4243) })),
-            Keep { pid: Some(4243) }
+            guard_verdict(
+                true,
+                Some(Undetermined {
+                    pid: Some(4243),
+                    reason: Unreadable
+                })
+            ),
+            Keep {
+                pid: Some(4243),
+                reason: Unreadable
+            }
         );
         assert_eq!(
-            guard_verdict(true, Some(Undetermined { pid: None })),
-            Keep { pid: None }
+            guard_verdict(
+                true,
+                Some(Undetermined {
+                    pid: None,
+                    reason: Invisible
+                })
+            ),
+            Keep {
+                pid: None,
+                reason: Invisible
+            }
         );
         // A missing verdict after the jailer started proves nothing.
-        assert_eq!(guard_verdict(true, None), Keep { pid: None });
+        assert_eq!(
+            guard_verdict(true, None),
+            Keep {
+                pid: None,
+                reason: Unreadable
+            }
+        );
 
-        // The kept-jail text names the pid, or an unreadable process.
+        // The kept-jail text names the pid, an unreadable process, or the
+        // non-root visibility reason (never misstating hidepid).
         let jail = Path::new("/state/firecracker/0123456789abcdef");
         assert!(
-            kept_jail_text(jail, Some(7)).contains("was kept: 7 could not be provably stopped")
+            kept_jail_text(jail, Some(7), Unreadable)
+                .contains("was kept: 7 could not be provably stopped")
         );
         assert!(
-            kept_jail_text(jail, None)
+            kept_jail_text(jail, None, Unreadable)
                 .contains("was kept: an unreadable process could not be provably stopped")
+        );
+        assert_eq!(
+            kept_jail_text(jail, None, Invisible),
+            format!(
+                "; the jail {} was kept: {}",
+                jail.display(),
+                INVISIBLE_PROCESSES_REASON
+            )
+        );
+        assert_eq!(
+            INVISIBLE_PROCESSES_REASON,
+            "the caller is not root; other users' processes may be invisible"
+        );
+        // A named pid wins over the reason text.
+        assert!(
+            kept_jail_text(jail, Some(9), Invisible)
+                .contains("was kept: 9 could not be provably stopped")
         );
     }
 

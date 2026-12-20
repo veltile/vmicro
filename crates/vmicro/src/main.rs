@@ -5586,11 +5586,14 @@ mod tests {
     /// G4: a supervisor failure after the provider spawn returned runs
     /// the same failure guard; the message names what failed and how the
     /// started VMM was disposed of — stopped with its jail removed, or
-    /// the jail kept with the pid (or "an unreadable process") that could
-    /// not be provably stopped — and never keeps an instance record.
+    /// the jail kept with the pid (or "an unreadable process", or J4's
+    /// non-root visibility reason) that could not be provably stopped —
+    /// and never keeps an instance record.
     #[test]
     fn supervisor_failure_message_names_what_failed_and_the_vmm_disposition() {
-        use crate::firecracker::{GuardDecision, supervisor_failure_message};
+        use crate::firecracker::{
+            GuardDecision, INVISIBLE_PROCESSES_REASON, KeepReason, supervisor_failure_message,
+        };
         let what = "state directory: No space left on device";
         assert_eq!(
             supervisor_failure_message(what, GuardDecision::Remove),
@@ -5598,14 +5601,39 @@ mod tests {
              its jail was removed; no instance record was kept"
         );
         assert_eq!(
-            supervisor_failure_message(what, GuardDecision::Keep { pid: Some(4242) }),
+            supervisor_failure_message(
+                what,
+                GuardDecision::Keep {
+                    pid: Some(4242),
+                    reason: KeepReason::Unreadable
+                }
+            ),
             "state directory: No space left on device; the started VMM (pid 4242) was \
              not provably stopped and the jail was kept; no instance record was kept"
         );
         assert_eq!(
-            supervisor_failure_message(what, GuardDecision::Keep { pid: None }),
+            supervisor_failure_message(
+                what,
+                GuardDecision::Keep {
+                    pid: None,
+                    reason: KeepReason::Unreadable
+                }
+            ),
             "state directory: No space left on device; an unreadable process was not \
              provably stopped and the jail was kept; no instance record was kept"
+        );
+        assert_eq!(
+            supervisor_failure_message(
+                what,
+                GuardDecision::Keep {
+                    pid: None,
+                    reason: KeepReason::Invisible
+                }
+            ),
+            format!(
+                "state directory: No space left on device; the jail was kept: \
+                 {INVISIBLE_PROCESSES_REASON}; no instance record was kept"
+            )
         );
     }
 
