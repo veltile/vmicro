@@ -423,6 +423,54 @@ exit 0
     helper
 }
 
+/// The same contract as `ownership_fake_helper`, but the create branch
+/// records the attempt id as the attached disk identity, so consecutive
+/// lifecycles of one name mint distinct disks.
+#[cfg(unix)]
+fn attempt_disk_fake_helper(root: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let helper = root.join("attempt-disk-helper.sh");
+    let script = r##"#!/bin/sh
+spec="$VMICRO_STATE_DIR/last-helper-spec.json"
+cat > "$spec"
+python3 - "$VMICRO_STATE_DIR" "$spec" <<'PY'
+import json, os, sys
+state, spec_path = sys.argv[1:]
+spec = json.load(open(spec_path))
+if spec['intent'] in ('create', 'resume'):
+    name = spec['name']
+    directory = os.path.join(state, name)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    if spec['intent'] == 'create':
+        disk_path = os.path.join(directory, 'disk.json')
+        json.dump({'disk_id': spec['attempt_id']}, open(disk_path, 'w'))
+        os.chmod(disk_path, 0o600)
+        overlay_path = os.path.join(directory, 'overlay.img')
+        open(overlay_path, 'wb').write(b'overlay')
+        os.chmod(overlay_path, 0o600)
+    record = {
+        'pid': os.getppid(), 'socket_path': spec['vsock_socket'], 'image': 'fake-image',
+        'created_unix': 1, 'generation': spec['generation'], 'attempt_id': spec['attempt_id'],
+        'disk_id': None, 'owner_run_id': spec['owner_run_id'], 'proc_start': None, 'forwards': []
+    }
+    json.dump(record, open(os.path.join(directory, 'instance.json'), 'w'))
+    if spec['attempt_id'] is not None:
+        terminal_dir = os.path.join(state, 'terminals', name)
+        os.makedirs(terminal_dir, exist_ok=True)
+        terminal = {
+            'schema': 1, 'name': name, 'generation': spec['generation'],
+            'attempt_id': spec['attempt_id'], 'monotonic_ns': 1,
+            'stop_reason': 'requested', 'flush_outcome': 'unknown'
+        }
+        json.dump(terminal, open(os.path.join(terminal_dir, spec['attempt_id'] + '.json'), 'w'))
+PY
+exit 0
+"##;
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    helper
+}
+
 #[cfg(unix)]
 fn spawn_with_fake_helper(
     relay: &Relay,
@@ -1773,6 +1821,148 @@ fn stop_resume_stop_retains_two_exact_receipts_and_the_same_disk() {
     assert_eq!(std::fs::read(&disk_path).unwrap(), disk_before);
     assert_eq!(std::fs::read(&first_receipt).unwrap(), first_bytes);
     assert!(second_receipt.exists());
+}
+
+/// A purged resume chain keeps its pointer as retained history: the next
+/// lifecycle of the same name must still be stoppable (the journal records
+/// that chain as retired), its bound purge must succeed, and the retirement
+/// it leaves behind must admit a third create.
+#[cfg(unix)]
+#[test]
+fn a_fresh_lifecycle_after_a_purged_resume_chain_is_stoppable() {
+    let relay = Relay::start();
+    let bundle = relay.root.join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bundle.join("vmlinux"), b"kernel").unwrap();
+    std::fs::write(bundle.join("rootfs.ext4"), b"rootfs").unwrap();
+    let helper = attempt_disk_fake_helper(&relay.root);
+    let name = "resume-vm";
+    let owner = "run-owner";
+    // The helper derives each create's disk from its attempt id, so every
+    // lifecycle below mints a distinct disk.
+    let (first_generation, first_attempt) = ("aaaa1111bbbb", "0123456789abcdef0123456789abcdef");
+    let second_attempt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let (second_generation, third_attempt) = ("bbbb2222cccc", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let (third_generation, fourth_attempt) = ("cccc3333dddd", "cccccccccccccccccccccccccccccccc");
+    let spawn = |intent: &str, generation: &str, attempt: &str, disk: Option<&str>| {
+        let mut spec = json!({
+            "intent": intent, "name": name, "image": bundle,
+            "overlay": relay.state.join(name).join("overlay.img"),
+            "generation": generation, "owner_run_id": owner,
+            "attempt_id": attempt, "cpu": 2, "memory_mb": 1024,
+            "vsock_socket": relay.state.join(name).join("rpc.sock")
+        });
+        if let Some(disk) = disk {
+            spec["disk_id"] = json!(disk);
+        }
+        spawn_with_fake_helper(&relay, &helper, &spec)
+    };
+    let stop = |generation: &str, attempt: &str| {
+        relay
+            .vmicro()
+            .args([
+                "stop",
+                "--name",
+                name,
+                "--generation",
+                generation,
+                "--attempt",
+                attempt,
+                "--owner",
+                owner,
+            ])
+            .output()
+            .unwrap()
+    };
+    let purge = |generation: &str, attempt: &str, disk: &str| {
+        relay
+            .vmicro()
+            .args([
+                "purge",
+                "--name",
+                name,
+                "--generation",
+                generation,
+                "--attempt",
+                attempt,
+                "--owner",
+                owner,
+                "--disk-id",
+                disk,
+            ])
+            .output()
+            .unwrap()
+    };
+    let expect_ok = |output: &std::process::Output| {
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    // First lifecycle: create (G1, A1, D1) -> stop -> resume (A2) -> stop
+    // -> purge bound to (G1, A2, D1). The purge keeps the receipts and the
+    // resume pointer as retained history and journals the retirement.
+    expect_ok(&spawn("create", first_generation, first_attempt, None));
+    expect_ok(&stop(first_generation, first_attempt));
+    let resumed = spawn(
+        "resume",
+        first_generation,
+        second_attempt,
+        Some(first_attempt),
+    );
+    expect_ok(&resumed);
+    expect_ok(&stop(first_generation, second_attempt));
+    expect_ok(&purge(first_generation, second_attempt, first_attempt));
+    // Second lifecycle: the pointer still names the retired chain.
+    let pointer: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(relay.state.join(format!("receipts/{name}/resume.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pointer["attempt_id"], second_attempt);
+    expect_ok(&spawn("create", second_generation, third_attempt, None));
+    // THE WEDGE: this stop used to refuse because the pointer's receipt
+    // belongs to the retired first lifecycle.
+    let stopped = stop(second_generation, third_attempt);
+    expect_ok(&stopped);
+    let receipt: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            relay
+                .state
+                .join(format!("receipts/{name}/{third_attempt}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["attempt_id"], third_attempt);
+    assert_eq!(receipt["generation"], second_generation);
+    assert_eq!(receipt["disk_id"], third_attempt);
+    let pointer: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(relay.state.join(format!("receipts/{name}/resume.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pointer["attempt_id"], third_attempt);
+    expect_ok(&purge(second_generation, third_attempt, third_attempt));
+    // The retirement the second purge left behind admits a third create.
+    let status = relay
+        .vmicro()
+        .args(["status", "--name", name])
+        .output()
+        .unwrap();
+    assert_eq!(
+        status.status.code(),
+        Some(129),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["state"], "absent");
+    assert_eq!(status["retired"]["attempt_id"], third_attempt);
+    assert_eq!(status["retired"]["generation"], second_generation);
+    assert_eq!(status["retired"]["disk_id"], third_attempt);
+    let third = spawn("create", third_generation, fourth_attempt, None);
+    expect_ok(&third);
 }
 
 #[cfg(unix)]
