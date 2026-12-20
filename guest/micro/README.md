@@ -59,8 +59,10 @@ separate `CONFIG_CGROUP2` option is required. The pids controller must be
 available to the unified hierarchy and not attached to a v1 hierarchy.
 
 The x86_64 image and kernel are CI-built but not live-verified because no
-x86_64 VZ host was available. Windows, Linux/Firecracker, STREAM opcode,
-cancel latency, guest memory, and restart/snapshot are also not verified live.
+x86_64 VZ host was available. Windows, STREAM opcode, cancel latency,
+guest memory, and restart/snapshot are also not verified live (the
+Linux/Firecracker transport was exercised live on 2026-12-20 in the
+laboratory — see vmicro's `docs/contract.md`).
 
 ## Agent as PID 1
 

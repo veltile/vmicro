@@ -389,24 +389,33 @@ no packet boundaries; a guest RST, a missing guest listener or the VMM's kill ti
 closes the stream, which the host reads as EOF. Older Firecracker releases that expected
 binary vsock packets over the UDS are **not supported** by this dialer. The handshake has
 unit coverage against an equivalent fake peer (request line, reply line and its error
-cases, and the raw stream); it is not live-verified on a Firecracker host.
+cases, and the raw stream) and was exercised live on 2026-12-20 in the laboratory:
+Firecracker v1.19.0 answered `OK <local_port>` to every text request, refused the old
+binary packet with `InvalidPortRequest`, and a nonce crossed the channel through the
+product path.
 Stop does not manage host network namespaces. Any namespace left by
 an older build is neither adopted nor removed.
 
 **Live evidence.** As of 2026-12-20 the jailed spawn path has been exercised only in a
-disposable nested-KVM laboratory during development, as root, in five runs; it has never
+disposable nested-KVM laboratory during development, as root, in six runs; it has never
 been run on a production KVM host. The fifth run (Firecracker and jailer v1.19.0, a
 CI-built guest kernel) reached, as product runs: the typed refusals, the failure guard, the
 VMM identity (peer credentials, start token and the directory identity of the jail),
 `spawn`, `stop` of a live VM, `purge`, auto-minted attempt ids and a `resume` (create →
-stop → resume → stop → purge). It also found three defects, each fixed afterwards with
-offline coverage only: the host side of the vsock spoke a binary framing that current
-Firecracker rejects — it now speaks the text handshake described above; after a lifecycle
-containing a resume was purged, the next lifecycle of the same name could not be stopped —
-on macOS the purge journal's retirement record now proves the old chain complete, while
-Linux production has no purge journal and the refusal stands there; and `exec` into the
-guest has therefore never completed on a Firecracker host — no nonce has crossed the
-channel. The capability path for non-root callers has never been exercised live. The
+stop → resume → stop → purge). It also found three defects, each fixed afterwards: the
+host side of the vsock spoke a binary framing that current Firecracker rejects — it now
+speaks the text handshake described above; after a lifecycle containing a resume was
+purged, the next lifecycle of the same name could not be stopped — on macOS the purge
+journal's retirement record now proves the old chain complete, while Linux production
+has no purge journal and the refusal stands there; and a standalone `exec` issued about
+one second after `spawn` fails while the guest agent is not listening yet (the product
+surface waits for readiness and is not affected). The sixth run (2026-12-20, same
+laboratory) then passed the product path's first lifecycle end to end — `apply`, `exec`
+with a fresh nonce, `stats`, `stop`, `destroy --confirm` — and reproduced the Linux
+limit: without the purge journal a purged name has no retirement evidence there, so
+neither a resume chain's next lifecycle nor a fresh create of the same project is
+admitted on Linux production. The capability path for non-root callers has never been
+exercised live. The
 verified status of the paired release is recorded in vmcrate's support matrix and release
 notes, not here.
 
