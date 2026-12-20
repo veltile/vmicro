@@ -1021,6 +1021,17 @@ fn run(command: Command) -> u8 {
                     return 1;
                 }
             }
+            // The instance's provider footprint (if any) goes before the
+            // generic directory purge: the receipt checks above proved the
+            // instance stopped, a still-chrooted process refuses here, and
+            // removing the jail and workspace first keeps the order
+            // retry-safe — a failed directory purge leaves a state where a
+            // second purge succeeds.
+            #[cfg(unix)]
+            if let Err(error) = remove_provider_artifacts(&paths.state_dir, &name) {
+                eprintln!("purge refused or failed: {error}");
+                return 1;
+            }
             if let Err(error) = purge_instance_directory(&dir) {
                 eprintln!("purge refused or failed: {error}");
                 return 1;
@@ -1038,6 +1049,49 @@ fn run(command: Command) -> u8 {
     }
 }
 
+/// Remove the Firecracker provider footprint of one instance, BEFORE the
+/// generic instance-directory purge: refuse with
+/// `firecracker_jail_still_in_use: <pid>` while a process is still
+/// chrooted into the jail, then remove the jail directory, then the
+/// workspace file (a regular file, never a symlink; both may already be
+/// gone — the retry path). An instance without a provider.json (every
+/// other provider) is a no-op. This order is retry-safe: a failure of the
+/// directory purge leaves a state where a second purge succeeds, and
+/// provider.json itself goes with the directory purge.
+#[cfg(unix)]
+fn remove_provider_artifacts(state: &std::path::Path, name: &str) -> Result<(), String> {
+    let manifest = state.join(name).join("provider.json");
+    let bytes = match std::fs::read(&manifest) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot read {}: {error}", manifest.display())),
+    };
+    let artifacts = firecracker::ProviderArtifacts::parse(&bytes, state, name)?;
+    firecracker::refuse_jail_in_use(&artifacts.jail)?;
+    // The jail directory is recursive: staged links, both sockets, and the
+    // kvm node. An already-removed jail is not an error (retry).
+    if let Err(error) = std::fs::remove_dir_all(&artifacts.jail)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!(
+            "cannot remove jail {}: {error}",
+            artifacts.jail.display()
+        ));
+    }
+    let workspace = state.join(&artifacts.workspace);
+    let Ok(workspace_meta) = std::fs::symlink_metadata(&workspace) else {
+        return Ok(()); // already gone: the retry path
+    };
+    if workspace_meta.file_type().is_symlink() || !workspace_meta.is_file() {
+        return Err(format!(
+            "workspace {} is not a regular file; refusing to remove it",
+            workspace.display()
+        ));
+    }
+    std::fs::remove_file(&workspace)
+        .map_err(|error| format!("cannot remove workspace {}: {error}", workspace.display()))
+}
+
 /// Remove only artifacts the native provider and its project registry create. Inspect
 /// the complete directory before the first mutation; unknown entries,
 /// directories, and symlinks are preserved and make purge fail closed.
@@ -1053,8 +1107,15 @@ fn purge_instance_directory(dir: &std::path::Path) -> std::io::Result<()> {
             "instance path is not a real directory",
         ));
     }
-    // instance.conf is the vmcrate project registry in the same instance slot.
-    let allowed = ["instance.conf", "instance.json", "disk.json", "overlay.img"];
+    // instance.conf is the vmcrate project registry in the same instance slot;
+    // provider.json is the provider's self-describing footprint.
+    let allowed = [
+        "instance.conf",
+        "instance.json",
+        "disk.json",
+        "overlay.img",
+        "provider.json",
+    ];
     let mut entries = Vec::new();
     let mut disk_proof = None;
     for entry in std::fs::read_dir(dir)? {
@@ -1106,7 +1167,13 @@ fn validate_instance_directory(dir: &std::path::Path) -> std::io::Result<()> {
             "instance path is not a real directory",
         ));
     }
-    let allowed = ["instance.conf", "instance.json", "disk.json", "overlay.img"];
+    let allowed = [
+        "instance.conf",
+        "instance.json",
+        "disk.json",
+        "overlay.img",
+        "provider.json",
+    ];
     let recorded_socket = std::fs::read(dir.join("instance.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -5575,6 +5642,79 @@ mod tests {
                 "published {name} must be readable by the VMM identity"
             );
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// F6: the provider footprint is removed BEFORE the generic directory
+    /// purge, in a retry-safe order: a forced purge_instance_directory
+    /// failure leaves a state where a second purge succeeds and nothing
+    /// is removed twice; a VZ-style directory without provider.json
+    /// purges exactly as before.
+    #[cfg(unix)]
+    #[test]
+    fn purge_removes_provider_artifacts_first_and_stays_retry_safe() {
+        // A short literal root: the unix socket below must fit into a
+        // sockaddr_un, and macOS default temp directories exceed it.
+        let root = std::path::PathBuf::from(format!("/tmp/vmicro-purge-fc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        let instance_dir = state.join("demo");
+        std::fs::create_dir_all(&instance_dir).unwrap();
+        std::fs::write(instance_dir.join("instance.json"), br#"{"pid":1}"#).unwrap();
+        std::fs::write(instance_dir.join("disk.json"), br#"{"disk_id":"d"}"#).unwrap();
+        std::fs::write(
+            instance_dir.join("provider.json"),
+            br#"{"provider":"firecracker","jail":"firecracker/0123456789abcdef","workspace":"workspace-demo-ab12cd34ef56.ext4"}"#,
+        )
+        .unwrap();
+        let workspace = state.join("workspace-demo-ab12cd34ef56.ext4");
+        std::fs::write(&workspace, b"disk").unwrap();
+        let jail = state.join("firecracker").join("0123456789abcdef");
+        std::fs::create_dir_all(jail.join("root/run")).unwrap();
+        std::fs::write(jail.join("root/vmlinux"), b"k").unwrap();
+        // A unix socket stands in for the sockets the jail held.
+        let listener = std::os::unix::net::UnixListener::bind(jail.join("root/run/api.sock")).map(
+            |listener| {
+                let _ = listener;
+            },
+        );
+        assert!(listener.is_ok());
+
+        // First pass: the provider artifacts go first; the generic purge
+        // refuses on the planted foreign file.
+        super::remove_provider_artifacts(&state, "demo").unwrap();
+        assert!(!jail.exists(), "the jail directory is removed first");
+        assert!(!workspace.exists(), "then the workspace file");
+        assert!(
+            instance_dir.join("provider.json").exists(),
+            "the manifest goes with the directory purge"
+        );
+        std::fs::write(instance_dir.join("stale.lock"), b"foreign").unwrap();
+        assert!(
+            super::purge_instance_directory(&instance_dir).is_err(),
+            "the forced failure"
+        );
+
+        // Second pass: the same sequence succeeds and removes nothing twice.
+        super::remove_provider_artifacts(&state, "demo").unwrap();
+        assert!(!jail.exists());
+        assert!(!workspace.exists());
+        assert!(
+            instance_dir.join("provider.json").exists(),
+            "still intact for the directory purge"
+        );
+        std::fs::remove_file(instance_dir.join("stale.lock")).unwrap();
+        super::purge_instance_directory(&instance_dir).unwrap();
+        assert!(!instance_dir.exists());
+
+        // A VZ-style instance (no provider.json) purges as before.
+        let vz_dir = state.join("vzdemo");
+        std::fs::create_dir_all(&vz_dir).unwrap();
+        std::fs::write(vz_dir.join("instance.json"), br#"{"pid":2}"#).unwrap();
+        std::fs::write(vz_dir.join("disk.json"), br#"{"disk_id":"v"}"#).unwrap();
+        super::remove_provider_artifacts(&state, "vzdemo").unwrap();
+        super::purge_instance_directory(&vz_dir).unwrap();
+        assert!(!vz_dir.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }
