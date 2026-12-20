@@ -74,3 +74,21 @@ The current record proves VM ownership only. Names, environment, candidate
 wire fields, mock constants, or echoing the BIND are not authority. A received
 OFFER is only neutral control availability, not VM readiness for routing.
 The release build and public capability JSON remain unchanged.
+
+### Trusted launch lineage (necessary, not sufficient for a grant)
+
+Child fd 3 and fd 4 must each be a distinct connected AF_UNIX stream
+created by the helper's directly observed live parent. The child checks
+kernel LOCAL_PEERPID and getpeereid for both, bracketed by getppid and
+the parent's proc_bsdinfo identity (PID, effective UID, birth sec/usec,
+not zombie). The kernel creator values are not the remote child's PID
+when read by the parent. Helper launch/refusal checks must therefore run
+in the child. The capture also pins the exact four in-process socket
+identities and rechecks the same proof on retention, before/after the
+fresh committed-attempt check on BIND. PID change, effective UID change,
+process replacement, unavailable identity, or a different socket pair is
+a refusal. Never read a PID/path from coordinator input.
+
+This is an inherited launch-lineage proof, not executable attestation or
+proof that any arbitrary same-UID process is trusted. It does not grant
+role/epoch or weaken the typed BIND refusal. No B1 wire is accepted here.

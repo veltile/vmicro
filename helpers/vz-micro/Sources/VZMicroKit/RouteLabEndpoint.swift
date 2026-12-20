@@ -8,7 +8,7 @@ import Virtualization
 // forward, change capabilities, or accept a public launch mode.
 enum RouteLabRefusal: Error, Equatable {
     case protectedState, uncommittedAttempt, invalidDescriptors, sameSocketPair
-    case unexpectedData, descriptorFlags, wrongVMOrPort, inheritedPairAlreadyClaimed, controlClock
+    case unexpectedData, descriptorFlags, wrongVMOrPort, inheritedPairAlreadyClaimed, controlClock, parentLineage
 }
 
 struct RouteLabAttemptBinding: Equatable {
@@ -213,10 +213,12 @@ package final class RouteLabLaunchPair {
     private var control: Int32?
     private var data: Int32?
     private var bound = false
+    private let parentLineage: RouteLabParentLineage
 
-    private init(control: Int32, data: Int32) {
+    private init(control: Int32, data: Int32, parentLineage: RouteLabParentLineage) {
         self.control = control
         self.data = data
+        self.parentLineage = parentLineage
     }
 
     static func requested(_ control: Presence, _ data: Presence) throws -> Bool {
@@ -240,9 +242,11 @@ package final class RouteLabLaunchPair {
         let data: Int32 = 4
         guard try requested(presence(control), presence(data)) else { return nil }
         try RouteLabDescriptorInspection.check(control, data)
+        let lineage = try RouteLabParentLineage.prove(controlFD: control, dataFD: data)
         try RouteLabDescriptorInspection.harden(control)
         try RouteLabDescriptorInspection.harden(data)
-        return RouteLabLaunchPair(control: control, data: data)
+        try lineage.revalidate(controlFD: control, dataFD: data)
+        return RouteLabLaunchPair(control: control, data: data, parentLineage: lineage)
     }
 
     fileprivate func claimControlForRetainedEndpoint() throws -> Int32 {
@@ -250,8 +254,15 @@ package final class RouteLabLaunchPair {
         guard !bound, let control, let data else { throw RouteLabRefusal.inheritedPairAlreadyClaimed }
         // Refuse input that arrived before the committed VM can be retained.
         try RouteLabDescriptorInspection.check(control, data)
+        try parentLineage.revalidate(controlFD: control, dataFD: data)
         bound = true
         return control
+    }
+
+    fileprivate func proveHeldParentLineage() throws {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let control, let data else { throw RouteLabRefusal.parentLineage }
+        try parentLineage.revalidate(controlFD: control, dataFD: data)
     }
 
     fileprivate func closeOwnedPair() {
@@ -305,8 +316,16 @@ final class RetainedRouteLabEndpoint {
         let endpoint = RetainedRouteLabEndpoint(binding: binding, transport: route, pair: pair)
         do {
             let control = try RouteLabControlEndpoint(fd: fd, attempt: binding.attempt,
-                ownsExactAttempt: { [weak machine] in
-                    machine?.state == .running && (try? RouteLabCommittedSnapshot.prove(resolved)) == binding
+                ownsExactAttempt: { [weak machine, weak pair] in
+                    guard let pair, machine?.state == .running else { return false }
+                    do {
+                        try pair.proveHeldParentLineage()
+                        guard try RouteLabCommittedSnapshot.prove(resolved) == binding else { return false }
+                        try pair.proveHeldParentLineage()
+                        return machine?.state == .running
+                    } catch {
+                        return false
+                    }
                 },
                 didEnd: { [weak endpoint] in endpoint?.invalidateBeforeVMStops() })
             endpoint.controlSession = control
