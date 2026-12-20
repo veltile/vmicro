@@ -4,12 +4,11 @@ import Dispatch
 import Foundation
 import Virtualization
 
-// This compartment has no VMRuntime or executable call site. Selecting the
-// private build compiles validation and ownership only; it does not arm,
+// The private helper retains a neutral control endpoint; it does not arm,
 // forward, change capabilities, or accept a public launch mode.
 enum RouteLabRefusal: Error, Equatable {
     case protectedState, uncommittedAttempt, invalidDescriptors, sameSocketPair
-    case unexpectedData, descriptorFlags, wrongVMOrPort, inheritedPairAlreadyClaimed
+    case unexpectedData, descriptorFlags, wrongVMOrPort, inheritedPairAlreadyClaimed, controlClock
 }
 
 struct RouteLabAttemptBinding: Equatable {
@@ -246,12 +245,13 @@ package final class RouteLabLaunchPair {
         return RouteLabLaunchPair(control: control, data: data)
     }
 
-    func bind() throws {
+    fileprivate func claimControlForRetainedEndpoint() throws -> Int32 {
         dispatchPrecondition(condition: .onQueue(.main))
         guard !bound, let control, let data else { throw RouteLabRefusal.inheritedPairAlreadyClaimed }
         // Refuse input that arrived before the committed VM can be retained.
         try RouteLabDescriptorInspection.check(control, data)
         bound = true
+        return control
     }
 
     fileprivate func closeOwnedPair() {
@@ -283,6 +283,7 @@ final class RetainedRouteLabEndpoint {
     let binding: RouteLabAttemptBinding
     private var transport: VZRouteTransport?
     private var pair: RouteLabLaunchPair?
+    private var controlSession: RouteLabControlEndpoint?
 
     private init(binding: RouteLabAttemptBinding, transport: VZRouteTransport, pair: RouteLabLaunchPair) {
         self.binding = binding
@@ -300,12 +301,27 @@ final class RetainedRouteLabEndpoint {
               let route = VZRouteTransport(
                 retainedMachine: machine, retainedDevice: device, managementPort: resolved.vsockPort
               ) else { throw RouteLabRefusal.wrongVMOrPort }
-        try pair.bind()
-        return RetainedRouteLabEndpoint(binding: binding, transport: route, pair: pair)
+        let fd = try pair.claimControlForRetainedEndpoint()
+        let endpoint = RetainedRouteLabEndpoint(binding: binding, transport: route, pair: pair)
+        do {
+            let control = try RouteLabControlEndpoint(fd: fd, attempt: binding.attempt,
+                ownsExactAttempt: { [weak machine] in
+                    machine?.state == .running && (try? RouteLabCommittedSnapshot.prove(resolved)) == binding
+                },
+                didEnd: { [weak endpoint] in endpoint?.invalidateBeforeVMStops() })
+            endpoint.controlSession = control
+            control.start()
+        } catch {
+            endpoint.invalidateBeforeVMStops()
+            throw error
+        }
+        return endpoint
     }
 
     func invalidateBeforeVMStops() {
         dispatchPrecondition(condition: .onQueue(.main))
+        controlSession?.invalidate()
+        controlSession = nil
         transport?.invalidate()
         transport = nil
         pair?.invalidate()

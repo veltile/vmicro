@@ -1,4 +1,4 @@
-# Private lab endpoint, retention only
+# Private lab endpoint and neutral V2 control offer
 The normal VZ helper still does not read fd 3/4 or advertise routing. The
 private build can retain a validated inherited pair at boot; it does not arm
 routes. CLI arguments, the environment contract, spawn JSON, capabilities,
@@ -32,7 +32,7 @@ stdin or opening runtime files. Both absent means the private build can run
 ordinary spawn without retaining an endpoint; any partial, unrelated,
 closed or preloaded pair refuses instead of falling back. A dedicated lab
 launcher must isolate unrelated inherited descriptors and not transmit until
-the endpoint is retained (there is presently no negotiated-ready message).
+the private helper sends the V2 OFFER described below.
 
 Normal reservation publication and release occur before VM boot and before
 retention. The successful start callback checks the exact retained VM and
@@ -45,8 +45,32 @@ The VM owner invalidates pending and retained endpoints before requested
 provider stop and on stopping/stopped/error/finish. A failed boot handoff
 cannot publish readiness; it requests stop only on the directly retained VM
 and reports failure. If that stop is not confirmed, it preserves registry
-and socket evidence without writing a success checkpoint. No arming,
-descriptor accessor, protocol or drain receipt exists here. Snapshot
-acceptance alone must not enable future forwarding: revalidate the
-committed attempt and bind the parent's future handshake before adding any
-route capability.
+and socket evidence without writing a success checkpoint. No arming, data
+descriptor accessor or drain receipt exists here. Snapshot acceptance alone
+does not enable forwarding.
+
+## Neutral boot-handshake steps (dedicated V2 FD only)
+
+OFFER (10), BIND (11), and ROLE_EPOCH_UNAVAILABLE (12) are private V2
+boot-handshake opcodes, not data-plane frames or production capabilities. On
+the already-held fd 3, main-queue nonblocking turns emit OFFER only after
+retaining the exact committed attempt. Fixed length 44: one length byte (43),
+version 2, opcode, role byte, epoch (u64 BE), raw 16-byte attempt (decoded from
+the exact 32 lowercase hexadecimal digits), host-issued tick and deadline
+(u64 BE each, CLOCK_UPTIME_RAW). OFFER has zero role and epoch; its ticks
+only bound the control handshake, not any future inbound route setup.
+On BIND, require exact attempt and unchanged tick/deadline fields, nonzero
+proposed epoch, role 1/2, and valid framing within the 2s initial budget;
+no mixed V1 fallback. Recheck the exact committed attempt and running VM
+before the reply. Malformed, late, foreign or stale input closes the pair
+without a reply. A well-formed current proposal receives
+ROLE_EPOCH_UNAVAILABLE (zero role/epoch), then the pair closes. No BOUND or
+guest data operations exist.
+
+Future BIND success requires provenance from a directly launched controller
+holding independent, exact private fd lineage, plus an explicit sealed
+role/epoch grant that binds the current committed attempt and product policy.
+The current record proves VM ownership only. Names, environment, candidate
+wire fields, mock constants, or echoing the BIND are not authority. A received
+OFFER is only neutral control availability, not VM readiness for routing.
+The release build and public capability JSON remain unchanged.
