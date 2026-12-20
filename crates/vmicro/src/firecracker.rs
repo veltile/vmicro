@@ -1260,13 +1260,22 @@ fn bundle_readable_by(path: &Path, fc_uid: u32, fc_gid: u32, what: &str) -> Resu
 /// Copy `source` to `staged` and accept it only when its digest matches
 /// the source's (the pinned object's bytes); a partial or mismatching copy
 /// is removed again. The copy is a NEW inode, so it alone is chmod'ed
-/// 0644 — the source's mode is never touched.
+/// 0644 — the source's mode is never touched. An existing destination is
+/// refused, never overwritten (the exclusive attempt directory makes this
+/// impossible in `spawn`, but the function itself must not overwrite).
 #[cfg(unix)]
 pub fn copy_verified(
     source: &Path,
     staged: &Path,
     file_digest: &dyn Fn(&Path) -> Result<String, String>,
 ) -> Result<(), String> {
+    if std::fs::symlink_metadata(staged).is_ok() {
+        return Err(format!(
+            "cannot stage {} as {}: already staged",
+            source.display(),
+            staged.display()
+        ));
+    }
     if let Err(error) = std::fs::copy(source, staged) {
         let _ = std::fs::remove_file(staged);
         return Err(format!("cannot copy {}: {error}", source.display()));
@@ -3062,6 +3071,30 @@ mod tests {
             0o600,
             "the copy branch never touches the source mode"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// F7: a copy never overwrites an existing destination — the old
+    /// bytes survive and the refusal names the staged path.
+    #[cfg(unix)]
+    #[test]
+    fn copy_verified_refuses_an_existing_destination_instead_of_overwriting() {
+        let root = PathBuf::from(format!("/tmp/vmicro-fc-copyx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("vmlinux");
+        std::fs::write(&source, b"new-bytes").unwrap();
+        let staged = root.join("staged-vmlinux");
+        std::fs::write(&staged, b"keep-me").unwrap();
+        let digest = |path: &Path| {
+            std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .map(|bytes| format!("len:{}", bytes.len()))
+        };
+        let error = copy_verified(&source, &staged, &digest).unwrap_err();
+        assert!(error.contains("already staged"), "{error}");
+        assert!(error.contains("staged-vmlinux"), "{error}");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"keep-me");
         let _ = std::fs::remove_dir_all(root);
     }
 
