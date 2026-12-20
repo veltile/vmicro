@@ -3,9 +3,12 @@
 **Status: implemented.** The macOS live runs of 2026-12-19 and 2026-12-20
 exercised protocol v2 (PING/EXEC/EXEC2/STATS/FLUSH_ROOT) over vsock on
 real VMs (vmcrate's `docs/support-matrix.md`, the `macos/arm64
-micro/micro` row); the Linux/Firecracker runtime remains not
-live-verified — shim- and fixture-tested only. Evidence labels follow
-vmcrate's `docs/support-matrix.md` conventions.
+micro/micro` row); the Linux/Firecracker runtime's transport was exercised
+live on 2026-12-20 in the laboratory — Firecracker v1.19.0 answered the
+text handshake on the VMM's vsock UDS, and protocol v2 carried a fresh
+nonce (`exec`, byte-exact) and a `stats` sample through vmicro's product
+path. Evidence labels follow vmcrate's `docs/support-matrix.md`
+conventions.
 
 This spec originated in the vmcrate (tartctl repo) framing docs — the
 `src/guest_transport.rs` `mod serial_rpc` module documentation and the
@@ -158,7 +161,8 @@ console mode keeps the relay's limitation). The vsock modes are sequential
 too, one connection at a time: in `--vsock` mode the guest dials the host
 (CID 2 — the macOS VZ helper bridge), while in `--vsock-listen` mode the
 guest listens and the host initiates the connection (the Firecracker
-runtime, whose host side dials the guest over the VMM's vsock UDS); the
+runtime, whose host side connects to the VMM's vsock UDS, performs the
+one-line `connect <port>` handshake, and then exchanges raw bytes); the
 framed protocol is identical in both. vmagent fails closed for STREAM
 with ERROR `stream op not supported by agent v2.0`; no partial stream
 behavior is implemented. One policy delta: the COPY_IN request carries no
