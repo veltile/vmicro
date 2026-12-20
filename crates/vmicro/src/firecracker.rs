@@ -2963,6 +2963,82 @@ impl VsockDialer {
     pub fn new(path: PathBuf, port: u32) -> Self {
         Self { path, port }
     }
+
+    // ONE handshake attempt over the vsock UDS: connect, write the request
+    // line, read and parse the reply line. The failure is classified for
+    // the retry loop in `dial`; both socket directions are bounded by the
+    // remaining dial deadline.
+    fn connect_once(&self, d: std::time::Instant) -> Result<VsockStream, VsockAttemptError> {
+        use std::io::{Read, Write};
+        let mut s = std::os::unix::net::UnixStream::connect(&self.path)
+            .map_err(VsockAttemptError::Connect)?;
+        let timeout = d
+            .saturating_duration_since(std::time::Instant::now())
+            .max(std::time::Duration::from_millis(1));
+        s.set_read_timeout(Some(timeout))
+            .map_err(VsockAttemptError::Fatal)?;
+        s.set_write_timeout(Some(timeout))
+            .map_err(VsockAttemptError::Fatal)?;
+        s.write_all(format!("connect {}\n", self.port).as_bytes())
+            .map_err(VsockAttemptError::Fatal)?;
+        // The reply is one line: at most 64 bytes, up to and including the
+        // newline, under the dial deadline.
+        let mut line = Vec::with_capacity(16);
+        let mut byte = [0u8; 1];
+        loop {
+            if line.len() == 64 {
+                return Err(VsockAttemptError::Fatal(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Firecracker vsock negotiation line has no newline within 64 bytes",
+                )));
+            }
+            match s.read(&mut byte) {
+                Ok(0) => {
+                    return Err(VsockAttemptError::Closed(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        format!(
+                            "Firecracker closed the vsock negotiation before a reply: the \
+                             guest agent is not listening on port {}, or Firecracker closed \
+                             the connection",
+                            self.port
+                        ),
+                    )));
+                }
+                Ok(_) => line.push(byte[0]),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Err(VsockAttemptError::Fatal(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "vsock dial deadline",
+                    )));
+                }
+                Err(error) => return Err(VsockAttemptError::Fatal(error)),
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
+        }
+        // Exactly `OK <decimal u32>\n`; any other line is refused (quoted,
+        // bounded at the 64 bytes read). The VMM's local port is accepted
+        // but not used: from here the stream is raw bytes in both
+        // directions.
+        let ok_port = line
+            .strip_suffix(b"\n")
+            .and_then(|l| l.strip_prefix(b"OK "))
+            .filter(|p| !p.is_empty() && p.iter().all(|b| b.is_ascii_digit()))
+            .and_then(|p| std::str::from_utf8(p).ok())
+            .and_then(|p| p.parse::<u32>().ok());
+        if ok_port.is_none() {
+            let quoted = String::from_utf8_lossy(&line);
+            return Err(VsockAttemptError::Fatal(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unexpected Firecracker vsock negotiation reply {quoted:?}"),
+            )));
+        }
+        Ok(VsockStream { socket: s })
+    }
 }
 pub struct VsockStream {
     socket: std::os::unix::net::UnixStream,
@@ -3004,80 +3080,56 @@ impl micro_rpc::ByteStream for VsockStream {
         Ok(())
     }
 }
+// One handshake attempt's failure, classified for the retry loop in `dial`:
+// a closed stream (the guest agent not listening yet) and a failed connect
+// are retried until the dial deadline; a present-but-wrong reply line, a
+// reply read that overran the deadline and a failed write fail at once, so
+// the retry never masks a real protocol error.
+enum VsockAttemptError {
+    Closed(std::io::Error),
+    Connect(std::io::Error),
+    Fatal(std::io::Error),
+}
 impl micro_rpc::ByteStreamDialer for VsockDialer {
     type Stream = VsockStream;
     fn dial(&self, d: std::time::Instant) -> std::io::Result<VsockStream> {
-        use std::io::{Read, Write};
+        // The pre-dial passed-deadline check stays first.
         if std::time::Instant::now() >= d {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "vsock dial deadline",
             ));
         }
-        let mut s = std::os::unix::net::UnixStream::connect(&self.path)?;
-        let timeout = d
-            .saturating_duration_since(std::time::Instant::now())
-            .max(std::time::Duration::from_millis(1));
-        s.set_read_timeout(Some(timeout))?;
-        s.set_write_timeout(Some(timeout))?;
-        s.write_all(format!("connect {}\n", self.port).as_bytes())?;
-        // The reply is one line: at most 64 bytes, up to and including the
-        // newline, under the dial deadline.
-        let mut line = Vec::with_capacity(16);
-        let mut byte = [0u8; 1];
+        // A command issued right after `spawn` finds the guest agent not
+        // listening yet: the VMM closes the negotiation stream, which one
+        // attempt reports as ConnectionReset at once (the R3-L6 sixth run).
+        // Retry the WHOLE handshake — connect again, write the line again,
+        // read the reply again — until the caller's deadline, with a short
+        // constant pause between attempts; the final wait is capped at the
+        // deadline, so it never overshoots it by more than the pause.
+        const ATTEMPT_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+        // The last closed-stream error: when the deadline is exhausted, the
+        // dial ends with it — byte-identical to the single-attempt error —
+        // so an agent that never listens still reports ConnectionReset
+        // naming the port, not the deadline. Connect errors are not kept:
+        // an exhausted deadline is reported as the deadline.
+        let mut last_closed: Option<std::io::Error> = None;
         loop {
-            if line.len() == 64 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Firecracker vsock negotiation line has no newline within 64 bytes",
-                ));
+            if std::time::Instant::now() >= d {
+                return Err(last_closed.unwrap_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "vsock dial deadline")
+                }));
             }
-            match s.read(&mut byte) {
-                Ok(0) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionReset,
-                        format!(
-                            "Firecracker closed the vsock negotiation before a reply: the \
-                             guest agent is not listening on port {}, or Firecracker closed \
-                             the connection",
-                            self.port
-                        ),
-                    ));
-                }
-                Ok(_) => line.push(byte[0]),
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "vsock dial deadline",
-                    ));
-                }
-                Err(error) => return Err(error),
+            match self.connect_once(d) {
+                Ok(stream) => return Ok(stream),
+                Err(VsockAttemptError::Fatal(error)) => return Err(error),
+                Err(VsockAttemptError::Closed(error)) => last_closed = Some(error),
+                Err(VsockAttemptError::Connect(_)) => {}
             }
-            if byte[0] == b'\n' {
-                break;
-            }
+            std::thread::sleep(
+                ATTEMPT_PAUSE.min(d.saturating_duration_since(std::time::Instant::now())),
+            );
         }
-        // Exactly `OK <decimal u32>\n`; any other line is refused (quoted,
-        // bounded at the 64 bytes read). The VMM's local port is accepted
-        // but not used: from here the stream is raw bytes in both
-        // directions.
-        let ok_port = line
-            .strip_suffix(b"\n")
-            .and_then(|l| l.strip_prefix(b"OK "))
-            .filter(|p| !p.is_empty() && p.iter().all(|b| b.is_ascii_digit()))
-            .and_then(|p| std::str::from_utf8(p).ok())
-            .and_then(|p| p.parse::<u32>().ok());
-        if ok_port.is_none() {
-            let quoted = String::from_utf8_lossy(&line);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("unexpected Firecracker vsock negotiation reply {quoted:?}"),
-            ));
-        }
-        Ok(VsockStream { socket: s })
     }
 }
 
@@ -4952,6 +5004,45 @@ mod tests {
         })
     }
 
+    // A fake VMM peer that takes EXACTLY `count` connections, one after
+    // another, handing each (0-based connection index, request line, stream)
+    // to `serve`. Every accepted connection increments `accepted`; after the
+    // last served connection any further queued connection is drained into
+    // the counter too, so a test can assert how many connections the dialer
+    // really made.
+    #[cfg(unix)]
+    fn fake_vsock_peer_seq(
+        path: &Path,
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        count: usize,
+        serve: impl Fn(usize, Vec<u8>, &mut std::os::unix::net::UnixStream) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::Read;
+        use std::sync::atomic::Ordering;
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            for i in 0..count {
+                let (mut s, _) = listener.accept().unwrap();
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let mut line = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    let n = s.read(&mut byte).unwrap();
+                    assert!(n > 0);
+                    line.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                serve(i, line, &mut s);
+            }
+            listener.set_nonblocking(true).unwrap();
+            while listener.accept().is_ok() {
+                accepted.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    }
+
     // The deterministic payload pattern the raw-stream fixtures check.
     #[cfg(unix)]
     fn payload_byte(i: usize) -> u8 {
@@ -5151,6 +5242,194 @@ mod tests {
         assert_eq!(Read::read(&mut s, &mut b).unwrap(), 0);
         let error = s.read_exact(&mut b).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        let _ = std::fs::remove_file(path);
+    }
+
+    // (g) The agent-not-listening-yet case (R3-L6 sixth run): the first
+    // connection is closed without a reply and the dial RETRIES the whole
+    // handshake — the second connection is answered `OK 52\n` and the raw
+    // stream echoes. Exactly 2 connections are made.
+    #[cfg(unix)]
+    #[test]
+    fn vsock_dial_retries_a_closed_stream_until_the_agent_answers() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        const PAYLOAD_LEN: usize = 4096;
+        let path = vsock_test_socket("retry-eof");
+        let _ = std::fs::remove_file(&path);
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer = fake_vsock_peer_seq(&path, accepted.clone(), 2, |i, line, s| {
+            assert_eq!(&line, b"connect 1024\n");
+            if i == 0 {
+                // The guest agent is not listening yet: the VMM closes the
+                // stream without a reply.
+                return;
+            }
+            s.write_all(b"OK 52\n").unwrap();
+            let mut request = vec![0u8; PAYLOAD_LEN];
+            s.read_exact(&mut request).unwrap();
+            assert!(
+                request
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| *b == payload_byte(i))
+            );
+            s.write_all(&request).unwrap();
+        });
+        let d = VsockDialer::new(path.clone(), 1024);
+        let mut s = micro_rpc::ByteStreamDialer::dial(
+            &d,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        use micro_rpc::ByteStream;
+        s.set_deadline(std::time::Instant::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        let request: Vec<u8> = (0..PAYLOAD_LEN).map(payload_byte).collect();
+        s.write_all(&request).unwrap();
+        let mut reply = vec![0u8; PAYLOAD_LEN];
+        s.read_exact(&mut reply).unwrap();
+        assert!(reply.iter().enumerate().all(|(i, b)| *b == payload_byte(i)));
+        peer.join().unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_file(path);
+    }
+
+    // (h) A peer that closes EVERY connection without a reply: the retries
+    // run until the deadline and the final error is byte-identical to the
+    // single-attempt behaviour — ConnectionReset naming the port. At least
+    // two accepted connections prove the dial really retried (the peer
+    // thread is detached, so the test only bounds its accept loop).
+    #[cfg(unix)]
+    #[test]
+    fn vsock_dial_always_closed_stream_keeps_the_connection_reset_message() {
+        use std::sync::atomic::Ordering;
+        let path = vsock_test_socket("retry-always-eof");
+        let _ = std::fs::remove_file(&path);
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _peer = fake_vsock_peer_seq(&path, accepted.clone(), 16, |_i, line, _s| {
+            assert_eq!(&line, b"connect 1024\n");
+            // The stream drops here: closed without a reply, every time.
+        });
+        let d = VsockDialer::new(path.clone(), 1024);
+        let error = micro_rpc::ByteStreamDialer::dial(
+            &d,
+            std::time::Instant::now() + std::time::Duration::from_millis(700),
+        )
+        .err()
+        .expect("dial must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            error.to_string(),
+            "Firecracker closed the vsock negotiation before a reply: the guest \
+             agent is not listening on port 1024, or Firecracker closed the connection"
+        );
+        assert!(
+            accepted.load(Ordering::SeqCst) >= 2,
+            "the dial must retry a closed stream"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    // (i) A present-but-wrong reply line is a protocol error: the dial fails
+    // AT ONCE on the first connection, with no retry to mask it — exactly
+    // 1 connection is made.
+    #[cfg(unix)]
+    #[test]
+    fn vsock_dial_bad_reply_line_fails_at_once_without_a_retry() {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+        let path = vsock_test_socket("retry-err-line");
+        let _ = std::fs::remove_file(&path);
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer = fake_vsock_peer_seq(&path, accepted.clone(), 1, |_i, line, s| {
+            assert_eq!(&line, b"connect 1024\n");
+            s.write_all(b"ERR nope\n").unwrap();
+        });
+        let d = VsockDialer::new(path.clone(), 1024);
+        let error = micro_rpc::ByteStreamDialer::dial(
+            &d,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .err()
+        .expect("dial must fail");
+        peer.join().unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("ERR nope"), "{error}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    // (j) A VMM socket nobody accepts (the dialer's connect lands in the
+    // listen backlog): the request write succeeds and the reply read runs
+    // out the deadline — TimedOut, byte-identical, with no retry, since a
+    // reply read that overran the deadline is not a closed stream. The
+    // holder thread outlives the test by at most its own sleep.
+    #[cfg(unix)]
+    #[test]
+    fn vsock_dial_times_out_when_the_peer_never_accepts() {
+        let path = vsock_test_socket("retry-no-accept");
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            // Holds the listener open and never accepts: connections queue
+            // in the backlog.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            drop(listener);
+        });
+        let d = VsockDialer::new(path.clone(), 1024);
+        let error = micro_rpc::ByteStreamDialer::dial(
+            &d,
+            std::time::Instant::now() + std::time::Duration::from_millis(300),
+        )
+        .err()
+        .expect("dial must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("vsock dial deadline"), "{error}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    // (k) The reply arriving in two delayed parts still passes: a mid-line
+    // wait is the split-read path, not a closed stream, so the retries must
+    // not restart a handshake whose reply is merely slow. The raw stream
+    // echoes after the handshake.
+    #[cfg(unix)]
+    #[test]
+    fn vsock_dial_reply_in_two_delayed_parts_still_passes() {
+        use std::io::{Read, Write};
+        const PAYLOAD_LEN: usize = 4096;
+        let path = vsock_test_socket("retry-split");
+        let _ = std::fs::remove_file(&path);
+        let peer = fake_vsock_peer(&path, |line, s| {
+            assert_eq!(&line, b"connect 1024\n");
+            s.write_all(b"OK ").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            s.write_all(b"52\n").unwrap();
+            let mut request = vec![0u8; PAYLOAD_LEN];
+            s.read_exact(&mut request).unwrap();
+            assert!(
+                request
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| *b == payload_byte(i))
+            );
+            s.write_all(&request).unwrap();
+        });
+        let d = VsockDialer::new(path.clone(), 1024);
+        let mut s = micro_rpc::ByteStreamDialer::dial(
+            &d,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        use micro_rpc::ByteStream;
+        s.set_deadline(std::time::Instant::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        let request: Vec<u8> = (0..PAYLOAD_LEN).map(payload_byte).collect();
+        s.write_all(&request).unwrap();
+        let mut reply = vec![0u8; PAYLOAD_LEN];
+        s.read_exact(&mut reply).unwrap();
+        assert!(reply.iter().enumerate().all(|(i, b)| *b == payload_byte(i)));
+        peer.join().unwrap();
         let _ = std::fs::remove_file(path);
     }
 }
