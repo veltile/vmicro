@@ -324,7 +324,9 @@ fn deadline_and_ordinary_protocol_failure_never_return_a_peer_flush_proof() {
     let deadline = Instant::now() + BUDGET;
     let worker = std::thread::spawn(move || {
         fixture_exchange(&mut other, deadline, false);
-        other.set_read_timeout(Some(BUDGET)).unwrap();
+        // The peer can already be closed here. The real UnixStream RPC
+        // deadline adapter handles Darwin's EINVAL on that expected EOF.
+        micro_rpc::ByteStream::set_deadline(&mut other, deadline).unwrap();
         assert_eq!(other.read(&mut [0]).unwrap(), 0);
     });
     let mut calls = 0;
