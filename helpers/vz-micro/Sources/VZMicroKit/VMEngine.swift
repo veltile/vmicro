@@ -204,6 +204,13 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     private var observation: NSKeyValueObservation?
     private var acceptSource: DispatchSourceRead?
     private var signalSources: [DispatchSourceSignal] = []
+    #if VELTILE_ROUTE_LAB
+    // Only the VM main queue reads or releases these after construction.
+    private var routeLabRequested = false
+    private var inheritedRoutePair: RouteLabLaunchPair?
+    private var routeLabEndpoint: RetainedRouteLabEndpoint?
+    private var routeLabBootRefused = false
+    #endif
 
     // Bridge pairing state (guarded by stateLock).
     private var activePair: BridgePair?
@@ -218,6 +225,66 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         self.guestDelegate = GuestAcceptDelegate()
         super.init()
     }
+
+    #if VELTILE_ROUTE_LAB
+    package convenience init(
+        resolved: ResolvedSpawn, listenerFd: Int32, inheritedRoutePair: RouteLabLaunchPair?,
+        onReady: @escaping () -> Void
+    ) {
+        self.init(resolved: resolved, listenerFd: listenerFd, onReady: onReady)
+        self.routeLabRequested = inheritedRoutePair != nil
+        self.inheritedRoutePair = inheritedRoutePair
+    }
+
+    private func invalidateRouteLab() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        routeLabEndpoint?.invalidateBeforeVMStops()
+        routeLabEndpoint = nil
+        inheritedRoutePair?.invalidate()
+        inheritedRoutePair = nil
+    }
+
+    private func preserveRejectedRouteLabBoot() -> Never {
+        invalidateRouteLab()
+        // The checked provider stop did not complete. Exit without claiming
+        // terminal proof or deleting the marker/socket; an independent
+        // reconciliation of this exact attempt owns the remaining evidence.
+        Self.log("route lab endpoint refused; VM stop uncertain, preserving instance evidence")
+        exit(ExitCode.generic)
+    }
+
+    private func rejectRouteLabBoot(_ machine: VZVirtualMachine) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        routeLabBootRefused = true
+        invalidateRouteLab()
+        // This VM is the direct, retained machine which just started.
+        // No readiness signal and no name/PID-based stop on refusal.
+        switch machine.state {
+        case .running, .paused:
+            machine.stop { [weak self, weak machine] error in
+                guard let self, let machine else { return }
+                if machine.state == .stopped {
+                    self.finish(ExitCode.generic, message: "route lab endpoint refused")
+                }
+                if error != nil { self.preserveRejectedRouteLabBoot() }
+                // Wait for the owner queue's actual .stopped observation.
+            }
+        case .stopped:
+            finish(ExitCode.generic, message: "route lab endpoint refused before readiness")
+        case .stopping:
+            break // existing provider stop is already in flight
+        default:
+            preserveRejectedRouteLabBoot()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(5)) { [weak self, weak machine] in
+            guard let self else { return }
+            if machine?.state == .stopped {
+                self.finish(ExitCode.generic, message: "route lab endpoint refused")
+            }
+            self.preserveRejectedRouteLabBoot()
+        }
+    }
+    #endif
 
     /// Installs signal handlers, arms the AF_UNIX accept loop, and boots the
     /// VM. On a successful start the vsock listener is armed and `onReady`
@@ -256,7 +323,12 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         machine.delegate = self
 
         observation = machine.observe(\.state, options: [.new], changeHandler: { [weak self] _, _ in
+            #if VELTILE_ROUTE_LAB
+            // Observe VM transitions on its owner queue before cleanup.
+            DispatchQueue.main.async { [weak self] in self?.stateChanged() }
+            #else
             self?.stateChanged()
+            #endif
         })
 
         machine.start { [weak self] result in
@@ -281,6 +353,27 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         else {
             finish(ExitCode.generic, message: "vsock device missing after boot")
         }
+        #if VELTILE_ROUTE_LAB
+        dispatchPrecondition(condition: .onQueue(.main))
+        stateLock.lock()
+        let canPublish = !finished && !intentionalStop && vm === machine
+        stateLock.unlock()
+        guard canPublish else { return }
+        if routeLabRequested {
+            // A stale boot completion must not turn a canceled lab launch
+            // into an ordinary ready helper after its pair was invalidated.
+            guard let pair = inheritedRoutePair else { return }
+            do {
+                routeLabEndpoint = try RetainedRouteLabEndpoint.retain(
+                    resolved: resolved, machine: machine, device: device, inherited: pair
+                )
+                inheritedRoutePair = nil
+            } catch {
+                rejectRouteLabBoot(machine)
+                return
+            }
+        }
+        #endif
         guestListener.delegate = guestDelegate // weak: kept alive by self
         device.setSocketListener(guestListener, forPort: resolved.vsockPort)
         Self.log(
@@ -394,13 +487,18 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     /// `vmicro stop` escalates to SIGKILL after 10s; stop+cleanup completes
     /// well inside that budget.
     private func gracefulStop() {
+        #if VELTILE_ROUTE_LAB
+        invalidateRouteLab()
+        // Refusal already requested an exact provider stop. Do not replace
+        // its terminal reason with a successful ordinary stop.
+        guard !routeLabBootRefused else { return }
+        #endif
         stateLock.lock()
         let already = finished
         intentionalStop = true
         let machine = vm
         stateLock.unlock()
         guard !already else { parkForever() }
-
         guard let machine else {
             finish(ExitCode.ok, message: nil) // VM not created yet: Never returns
         }
@@ -438,6 +536,17 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         let intentional = intentionalStop
         stateLock.unlock()
         guard !already else { return }
+        #if VELTILE_ROUTE_LAB
+        switch state {
+        case .stopping, .stopped, .error:
+            invalidateRouteLab()
+        default: break
+        }
+        if routeLabBootRefused {
+            if state == .stopped { finish(ExitCode.generic, message: "route lab endpoint refused") }
+            if state == .error { preserveRejectedRouteLabBoot() }
+        }
+        #endif
         switch state {
         case .stopped:
             if intentional {
@@ -464,6 +573,9 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     }
 
     public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+        #if VELTILE_ROUTE_LAB
+        invalidateRouteLab()
+        #endif
         let description = Self.describe(error)
         lastError = description
         Self.log("vm stopped with error: \(description)")
@@ -473,6 +585,9 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     /// is about to exit the process). Removes the bridge socket file and
     /// instance registry entry only after the terminal checkpoint succeeds.
     public func finish(_ code: Int32, message: String?) -> Never {
+        #if VELTILE_ROUTE_LAB
+        invalidateRouteLab()
+        #endif
         stateLock.lock()
         if finished {
             stateLock.unlock()

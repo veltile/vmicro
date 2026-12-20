@@ -49,6 +49,14 @@ enum Helper {
     /// Boots the VM on the main queue and keeps the main run loop alive for
     /// Virtualization callbacks. Never returns on success.
     static func spawn() throws -> Never {
+        #if VELTILE_ROUTE_LAB
+        let inheritedRoutePair: RouteLabLaunchPair?
+        do {
+            inheritedRoutePair = try RouteLabLaunchPair.captureInherited()
+        } catch {
+            throw HelperError.usage("invalid inherited route lab descriptor pair")
+        }
+        #endif
         let data = FileHandle.standardInput.readDataToEndOfFile()
         guard !data.isEmpty else {
             throw HelperError.usage("spawn expects a JSON spec on stdin")
@@ -129,12 +137,20 @@ enum Helper {
             ))
         }
 
-        let runtime = VMRuntime(resolved: resolved, listenerFd: listenerFd) {
+        let onReady = {
             // The contract's spawn success line: instance id + bridge socket.
             let out = FileHandle.standardOutput
             out.write(Data("\(resolved.name) \(resolved.socketPath)\n".utf8))
             out.closeFile()
         }
+        #if VELTILE_ROUTE_LAB
+        let runtime = VMRuntime(
+            resolved: resolved, listenerFd: listenerFd, inheritedRoutePair: inheritedRoutePair,
+            onReady: onReady
+        )
+        #else
+        let runtime = VMRuntime(resolved: resolved, listenerFd: listenerFd, onReady: onReady)
+        #endif
         DispatchQueue.main.async {
             do {
                 // VZ configuration and VM objects are created on main, as are

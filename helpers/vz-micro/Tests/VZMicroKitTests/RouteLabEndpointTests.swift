@@ -11,6 +11,19 @@ import Testing
         return pair
     }
 
+    @Test func presenceRequiresBothInheritedSlotsAndDoesNotSilentlyDowngrade() throws {
+        #expect(try !RouteLabLaunchPair.requested(.absent, .absent))
+        #expect(try RouteLabLaunchPair.requested(.present, .present))
+        for (control, data): (RouteLabLaunchPair.Presence, RouteLabLaunchPair.Presence) in [
+            (.present, .absent), (.absent, .present), (.invalid, .absent),
+            (.absent, .invalid), (.present, .invalid), (.invalid, .present), (.invalid, .invalid)
+        ] {
+            #expect(throws: RouteLabRefusal.invalidDescriptors) {
+                try RouteLabLaunchPair.requested(control, data)
+            }
+        }
+    }
+
     @Test func acceptsOnlyIndependentConnectedUnixStreamsAndHardensBoth() throws {
         let a = try socketPair()
         let b = try socketPair()
@@ -171,6 +184,15 @@ import Testing
         let diskURL = instance.appendingPathComponent("disk.json")
         try write(DiskRecord(disk_id: disk, image_digest: digest), to: diskURL)
         #expect(try RouteLabCommittedSnapshot.prove(resolved, state: root).attempt == attempt)
+        do {
+            let lock = open(root.appendingPathComponent("locks/probe.lifecycle").path, O_RDWR | O_CLOEXEC)
+            try #require(lock >= 0)
+            defer { close(lock) }
+            try #require(flock(lock, LOCK_EX | LOCK_NB) == 0)
+            #expect(throws: RouteLabRefusal.protectedState) {
+                try RouteLabCommittedSnapshot.prove(resolved, state: root)
+            }
+        }
 
         let pending = root.appendingPathComponent("reservations/probe.json")
         try write(reservation, to: pending)

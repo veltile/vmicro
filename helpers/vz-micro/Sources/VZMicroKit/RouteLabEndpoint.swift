@@ -200,28 +200,99 @@ enum RouteLabDescriptorInspection {
     }
 }
 
-/// Main-queue owner for the still-dormant private route endpoint. No
-/// descriptor accessor or arming operation is exposed pending the parent's
-/// launch/handshake contract. Caller must invalidate before VM teardown.
-final class RetainedRouteLabEndpoint {
-    private static var inheritedPairClaimed = false // VM main queue; never reset
-    let binding: RouteLabAttemptBinding
-    private var transport: VZRouteTransport?
+/// Child-local launch capabilities, captured before spawn-side work can
+/// recycle a slot. A compiled lab helper does not infer intent from JSON,
+/// process environment, or a flag. Both slots absent means no lab request.
+package final class RouteLabLaunchPair {
+    enum Presence: Equatable {
+        case absent
+        case present
+        case invalid
+    }
+
+    private static var captured = false // helper's main thread; never reset
     private var control: Int32?
     private var data: Int32?
+    private var bound = false
 
-    private init(
-        binding: RouteLabAttemptBinding, transport: VZRouteTransport,
-        control: Int32, data: Int32
-    ) {
-        self.binding = binding
-        self.transport = transport
+    private init(control: Int32, data: Int32) {
         self.control = control
         self.data = data
     }
 
+    static func requested(_ control: Presence, _ data: Presence) throws -> Bool {
+        switch (control, data) {
+        case (.absent, .absent): return false
+        case (.present, .present): return true
+        default: throw RouteLabRefusal.invalidDescriptors
+        }
+    }
+
+    private static func presence(_ fd: Int32) -> Presence {
+        if fcntl(fd, F_GETFD) >= 0 { return .present }
+        return errno == EBADF ? .absent : .invalid
+    }
+
+    package static func captureInherited() throws -> RouteLabLaunchPair? {
+        precondition(Thread.isMainThread)
+        guard !captured else { throw RouteLabRefusal.inheritedPairAlreadyClaimed }
+        captured = true
+        let control: Int32 = 3
+        let data: Int32 = 4
+        guard try requested(presence(control), presence(data)) else { return nil }
+        try RouteLabDescriptorInspection.check(control, data)
+        try RouteLabDescriptorInspection.harden(control)
+        try RouteLabDescriptorInspection.harden(data)
+        return RouteLabLaunchPair(control: control, data: data)
+    }
+
+    func bind() throws {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard !bound, let control, let data else { throw RouteLabRefusal.inheritedPairAlreadyClaimed }
+        // Refuse input that arrived before the committed VM can be retained.
+        try RouteLabDescriptorInspection.check(control, data)
+        bound = true
+    }
+
+    fileprivate func closeOwnedPair() {
+        let controlOwner = control
+        let dataOwner = data
+        control = nil
+        data = nil
+        if let controlOwner { close(controlOwner) }
+        if let dataOwner { close(dataOwner) }
+    }
+
+    func invalidate() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        closeOwnedPair()
+    }
+
+    // Also handles a preboot throw while Helper.spawn is still on the main
+    // thread. No VZ connection can be owned before Retained... is constructed.
+    deinit {
+        precondition(Thread.isMainThread)
+        closeOwnedPair()
+    }
+}
+
+/// Main-queue owner for the still-dormant private route endpoint. No
+/// descriptor accessor or arming operation is exposed pending the parent's
+/// launch/handshake contract.
+final class RetainedRouteLabEndpoint {
+    let binding: RouteLabAttemptBinding
+    private var transport: VZRouteTransport?
+    private var pair: RouteLabLaunchPair?
+
+    private init(binding: RouteLabAttemptBinding, transport: VZRouteTransport, pair: RouteLabLaunchPair) {
+        self.binding = binding
+        self.transport = transport
+        self.pair = pair
+    }
+
     static func retain(
-        resolved: ResolvedSpawn, machine: VZVirtualMachine, device: VZVirtioSocketDevice
+        resolved: ResolvedSpawn, machine: VZVirtualMachine, device: VZVirtioSocketDevice,
+        inherited pair: RouteLabLaunchPair
     ) throws -> RetainedRouteLabEndpoint {
         dispatchPrecondition(condition: .onQueue(.main))
         let binding = try RouteLabCommittedSnapshot.prove(resolved)
@@ -229,34 +300,16 @@ final class RetainedRouteLabEndpoint {
               let route = VZRouteTransport(
                 retainedMachine: machine, retainedDevice: device, managementPort: resolved.vsockPort
               ) else { throw RouteLabRefusal.wrongVMOrPort }
-
-        // Inherited capabilities, never socket paths/names or caller args.
-        // No mutation or ownership until BOTH descriptors validate.
-        guard !inheritedPairClaimed else { throw RouteLabRefusal.inheritedPairAlreadyClaimed }
-        inheritedPairClaimed = true
-        let control: Int32 = 3
-        let data: Int32 = 4
-        try RouteLabDescriptorInspection.check(control, data)
-        try RouteLabDescriptorInspection.harden(control)
-        try RouteLabDescriptorInspection.harden(data)
-        return RetainedRouteLabEndpoint(
-            binding: binding, transport: route,
-            control: control, data: data
-        )
+        try pair.bind()
+        return RetainedRouteLabEndpoint(binding: binding, transport: route, pair: pair)
     }
 
     func invalidateBeforeVMStops() {
         dispatchPrecondition(condition: .onQueue(.main))
         transport?.invalidate()
         transport = nil
-        let controlOwner = control
-        let dataOwner = data
-        control = nil
-        data = nil
-        // Consume exact owners even if close reports an error: this dormant
-        // compartment never fabricates a drain receipt or retries close.
-        if let controlOwner { close(controlOwner) }
-        if let dataOwner { close(dataOwner) }
+        pair?.invalidate()
+        pair = nil
     }
 
     deinit {
