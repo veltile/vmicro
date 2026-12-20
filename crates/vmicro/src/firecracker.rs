@@ -86,7 +86,7 @@ pub fn parse_version_output(output: &str) -> Option<String> {
 /// must be a CHARACTER DEVICE (never a regular file — the live run proved
 /// a regular-file stand-in still answers the open) AND the real open for
 /// read and write must succeed — the same probe the spawn path's
-/// [`kvm_available`] uses. Pure and table-tested.
+/// `kvm_available` uses. Pure and table-tested.
 pub fn kvm_accessible_from_probe(
     is_character_device: bool,
     read_write_open_succeeded: bool,
@@ -196,7 +196,7 @@ fn api_call(
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct FirecrackerLayout {
-    /// `<state>/<exec>/<jail id>/: the per-attempt jail directory. It is
+    /// `<state>/<exec>/<jail id>/`: the per-attempt jail directory. It is
     /// never reused: a spawn refuses when it already exists.
     pub attempt_dir: PathBuf,
     /// `<attempt_dir>/root`: the directory the jailer chroots to; the
@@ -677,9 +677,8 @@ pub struct VmmIdentity {
 /// gid in effect when the peer called `listen(2)` — for that socket, the
 /// VMM itself, because the jailer launcher exits on `--daemonize` and only
 /// the VMM binds. The filesystem socket entry and the sockfs socket live
-/// in two different inode spaces, so no stat() of the socket file can
-/// identify anything ([`socket_inode_from_metadata`] was removed for
-/// exactly that reason).
+/// in two different inode spaces. A filesystem `stat` cannot establish
+/// the identity of the socket peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerCred {
     pub pid: u32,
@@ -688,7 +687,7 @@ pub struct PeerCred {
 }
 
 /// The pure VMM-identity decision behind the Linux
-/// [`proc_identity::resolve_vmm_identity`]: the peer credentials of a
+/// `proc_identity::resolve_vmm_identity`: the peer credentials of a
 /// fresh connection to the API socket, the process's `/proc/<pid>/stat`
 /// start token, and the directory identity of its `/proc/<pid>/root`
 /// against the canonical jail root's must ALL hold, or nothing is
@@ -2248,7 +2247,7 @@ pub fn sweep_pass_verdict(
     None
 }
 
-/// The sweep's final verdict, pure and table-tested ([`sweep_jail`]'s
+/// The sweep's final verdict, pure and table-tested (`sweep_jail`'s
 /// single producer call): when the caller's euid is NOT 0, an `Empty`
 /// pass proves nothing — with a `hidepid` /proc mount other users'
 /// processes are invisible rather than unreadable, so the empty listing
