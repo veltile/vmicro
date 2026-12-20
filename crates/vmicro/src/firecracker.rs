@@ -23,6 +23,8 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::Child;
 
 #[cfg(unix)]
 const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -1401,6 +1403,88 @@ pub struct SpawnedVmm {
     pub vsock_socket: PathBuf,
 }
 
+/// The preflight verdict for a jailer running with its own stdio: a
+/// jailer that exits non-zero before daemonizing never produces a VMM,
+/// so the typed error carries the first bytes of its log and the failure
+/// is visible at once instead of as a socket timeout. An exit 0 (a
+/// daemonizing jailer hands off at once) or a jailer still running keeps
+/// the spawn on the normal socket wait; the child is never killed nor
+/// waited on here.
+pub fn jailer_exit_verdict(
+    status: Option<std::process::ExitStatus>,
+    log_head: &str,
+) -> Result<(), String> {
+    match status {
+        None => Ok(()),
+        Some(status) if status.success() => Ok(()),
+        Some(status) => Err(format!(
+            "firecracker-preflight: jailer exited with {status}: {}",
+            log_head.trim()
+        )),
+    }
+}
+
+/// How many leading bytes of the jailer log a preflight failure reports.
+#[cfg(target_os = "linux")]
+const JAILER_LOG_HEAD_BYTES: usize = 2048;
+
+/// Start the jailer with explicit stdio: stdin and stdout are null and
+/// stderr goes to `log_path` (created by vmicro, outside the chroot root,
+/// so it disappears with the attempt directory). The caller's stdio is
+/// never inherited — a daemonizing VMM must not hold vmicro's stdout or
+/// stderr open, or a caller that reads vmicro's output to the end could
+/// block until the VMM exits.
+#[cfg(target_os = "linux")]
+fn start_jailer(jailer: &Path, args: &[String], log_path: &Path) -> Result<Child, String> {
+    use std::process::{Command, Stdio};
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(|error| format!("cannot open jailer log {}: {error}", log_path.display()))?;
+    Command::new(jailer)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .spawn()
+        .map_err(|error| format!("cannot start jailer: {error}"))
+}
+
+/// Give a freshly started jailer up to [`API_TIMEOUT`] to either
+/// daemonize (exit 0 at once) or fail loudly: poll `try_wait()` every
+/// 50 ms and turn a non-zero exit into [`jailer_exit_verdict`]'s typed
+/// error carrying the head of its log. A jailer that is still running
+/// after the window keeps the normal socket wait — it is never killed
+/// and never blocked on.
+#[cfg(target_os = "linux")]
+fn wait_for_jailer_preflight(child: &mut Child, log_path: &Path) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + API_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let log = std::fs::read(log_path).unwrap_or_default();
+                let head_end = log.len().min(JAILER_LOG_HEAD_BYTES);
+                return jailer_exit_verdict(
+                    Some(status),
+                    &String::from_utf8_lossy(&log[..head_end]).into_owned(),
+                );
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "firecracker-preflight: cannot poll the jailer: {error}"
+                ));
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn(
@@ -1526,10 +1610,14 @@ pub fn spawn(
     stage_kvm_device(&layout.jail_root.join("dev/kvm"), uid, gid)?;
     verify_stage_access(&layout, uid, gid)?;
     let args = jailer_argv(&layout.short_id, &fc, state, uid, gid);
-    Command::new(&jailer)
-        .args(args)
-        .spawn()
-        .map_err(|e| format!("cannot start jailer: {e}"))?;
+    // The jailer runs with its own stdio and gets a bounded preflight
+    // window: a jailer that fails before daemonizing is a typed error at
+    // once, carrying the head of its log, instead of a 15-second socket
+    // timeout; a daemonizing jailer exits 0 and falls through to the
+    // socket wait. The child is never killed and never waited on here.
+    let jailer_log = layout.attempt_dir.join("jailer.log");
+    let mut jailer_child = start_jailer(&jailer, &args, &jailer_log)?;
+    wait_for_jailer_preflight(&mut jailer_child, &jailer_log)?;
     let fc_socket = layout.api_socket.clone();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     while !fc_socket.exists() {
@@ -2154,6 +2242,34 @@ mod tests {
                 "bit {bit} must be named alone: {error}"
             );
         }
+    }
+
+    /// F3: a jailer that exits non-zero before daemonizing is a typed
+    /// error carrying the (trimmed) head of its log; exit 0 and a jailer
+    /// still running fall through to the socket wait.
+    #[cfg(unix)]
+    #[test]
+    fn jailer_exit_verdict_passes_daemonize_and_running_and_reports_failures() {
+        use std::os::unix::process::ExitStatusExt;
+        let exited_zero = std::process::ExitStatus::from_raw(0);
+        let exited_one = std::process::ExitStatus::from_raw(1 << 8);
+        // Still running: not a failure, never killed, never blocked on.
+        assert_eq!(jailer_exit_verdict(None, "partial output"), Ok(()));
+        // A daemonizing jailer exits 0 at once.
+        assert_eq!(jailer_exit_verdict(Some(exited_zero), ""), Ok(()));
+        let logged = jailer_exit_verdict(Some(exited_one), "  cannot chroot: Permission denied\n")
+            .unwrap_err();
+        assert!(
+            logged.starts_with("firecracker-preflight: jailer exited with exit status: 1"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("cannot chroot: Permission denied"),
+            "{logged}"
+        );
+        // An empty log still names the typed failure.
+        let empty = jailer_exit_verdict(Some(exited_one), "").unwrap_err();
+        assert!(empty.ends_with("exit status: 1: "), "{empty}");
     }
 
     /// F3: access(2)-equivalent reasoning over a stat result, including the
