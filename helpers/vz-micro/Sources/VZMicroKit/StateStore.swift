@@ -79,6 +79,7 @@ public struct SpawnReservation: Codable, Equatable {
 struct TerminalEvent: Codable, Equatable {
     enum FlushOutcome: String, Codable { case confirmed, skipped, unknown }
     enum StopReason: String, Codable { case requested, stopped, helperExit = "helper_exit", unknown }
+    enum ProviderState: String, Codable { case stopped }
     let schema: UInt8
     let name: String
     let generation: String?
@@ -87,6 +88,7 @@ struct TerminalEvent: Codable, Equatable {
     let stop_reason: StopReason
     var spawn_claim_id: String? = nil
     let flush_outcome: FlushOutcome
+    var provider_state: ProviderState? = nil
 }
 
 public enum StateStore {
@@ -257,7 +259,8 @@ public enum StateStore {
         _ event: TerminalEvent, root: URL,
         syncDirectory: (Int32, URL) throws -> Void = syncTerminalDirectory
     ) throws {
-        guard event.schema == 1, event.monotonic_ns > 0 else {
+        guard event.schema == 1, event.monotonic_ns > 0,
+              (event.stop_reason == .requested) == (event.provider_state == .stopped) else {
             throw HelperError.runtime("invalid terminal proof")
         }
         let url = try terminalURL(root: root, name: event.name, attemptID: event.attempt_id)
@@ -266,6 +269,10 @@ public enum StateStore {
                 guard proof.name == event.name, proof.generation == event.generation,
                       proof.attempt_id == event.attempt_id, proof.spawn_claim_id == event.spawn_claim_id else {
                     throw HelperError.runtime("terminal proof belongs to another attempt")
+                }
+                if event.provider_state != nil,
+                   proof.provider_state != event.provider_state || proof.stop_reason != event.stop_reason {
+                    throw HelperError.runtime("cannot upgrade older terminal proof to observed provider stop")
                 }
                 try syncTerminalDescriptor(fd, subject: "payload")
             }

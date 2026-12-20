@@ -223,7 +223,7 @@ struct HelperTests {
         #expect(StateStore.processAlive(UInt32(ProcessInfo.processInfo.processIdentifier)))
         #expect(!StateStore.processAlive(UInt32.max))
 
-        try StateStore.writeTerminalEvent(TerminalEvent(schema: 1, name: "demo", generation: record.generation, attempt_id: record.attempt_id, monotonic_ns: 1, stop_reason: .requested, flush_outcome: .unknown), root: dir)
+        try StateStore.writeTerminalEvent(TerminalEvent(schema: 1, name: "demo", generation: record.generation, attempt_id: record.attempt_id, monotonic_ns: 1, stop_reason: .requested, flush_outcome: .unknown, provider_state: .stopped), root: dir)
 
         _ = StateStore.cleanupInstance(
             dir: dir.appendingPathComponent("demo"),
@@ -587,7 +587,7 @@ struct HelperTests {
             dir: instanceDir
         )
         try Data().write(to: socket)
-        try StateStore.writeTerminalEvent(TerminalEvent(schema: 1, name: "gen-demo", generation: "aaaa1111bbbb", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", monotonic_ns: 1, stop_reason: .requested, flush_outcome: .unknown), root: dir)
+        try StateStore.writeTerminalEvent(TerminalEvent(schema: 1, name: "gen-demo", generation: "aaaa1111bbbb", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", monotonic_ns: 1, stop_reason: .requested, flush_outcome: .unknown, provider_state: .stopped), root: dir)
         let result = StateStore.cleanupInstance(dir: instanceDir, socketPath: socket.path, generation: "aaaa1111bbbb", attemptID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         #expect(result == .confirmed)
         #expect(!FileManager.default.fileExists(atPath: socket.path))
@@ -638,7 +638,7 @@ struct HelperTests {
         try StateStore.writeInstance(InstanceRecord(pid: 1, socket_path: socket.path, image: "img", created_unix: 1, generation: "g1", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), dir: instanceDir)
         try Data().write(to: socket)
         #expect(StateStore.cleanupInstance(dir: instanceDir, socketPath: socket.path, generation: "g1", attemptID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == .cleanupFailed)
-        let proof = TerminalEvent(schema: 1, name: name, generation: "g1", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", monotonic_ns: 42, stop_reason: .requested, flush_outcome: .unknown)
+        let proof = TerminalEvent(schema: 1, name: name, generation: "g1", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", monotonic_ns: 42, stop_reason: .requested, flush_outcome: .unknown, provider_state: .stopped)
         try StateStore.writeTerminalEvent(proof, root: root)
         #expect(StateStore.cleanupInstance(dir: instanceDir, socketPath: socket.path, generation: "g1", attemptID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == .confirmed)
         let retained = try JSONDecoder().decode(TerminalEvent.self, from: Data(contentsOf: StateStore.terminalURL(root: root, name: name, attemptID: proof.attempt_id)))
@@ -649,11 +649,11 @@ struct HelperTests {
     @Test func terminalProofCannotBeDowngradedAndTwoAttemptsKeepSeparateProofs() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("vzmicro-proof-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let strong = TerminalEvent(schema: 1, name: "proof-demo", generation: "g1", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", monotonic_ns: 42, stop_reason: .requested, flush_outcome: .confirmed)
+        let strong = TerminalEvent(schema: 1, name: "proof-demo", generation: "g1", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", monotonic_ns: 42, stop_reason: .requested, flush_outcome: .confirmed, provider_state: .stopped)
         try StateStore.writeTerminalEvent(strong, root: root)
         try StateStore.writeTerminalEvent(TerminalEvent(schema: 1, name: "proof-demo", generation: "g1", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", monotonic_ns: 43, stop_reason: .unknown, flush_outcome: .unknown), root: root)
         let oldPath = try StateStore.terminalURL(root: root, name: strong.name, attemptID: strong.attempt_id)
-        let resumed = TerminalEvent(schema: 1, name: strong.name, generation: strong.generation, attempt_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", monotonic_ns: 44, stop_reason: .requested, flush_outcome: .unknown)
+        let resumed = TerminalEvent(schema: 1, name: strong.name, generation: strong.generation, attempt_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", monotonic_ns: 44, stop_reason: .requested, flush_outcome: .unknown, provider_state: .stopped)
         let instanceDir = StateStore.instanceDir(root: root, name: strong.name)
         let socket = root.appendingPathComponent("second.sock")
         try StateStore.writeInstance(InstanceRecord(pid: 1, socket_path: socket.path, image: "img", created_unix: 2, generation: resumed.generation, attempt_id: resumed.attempt_id), dir: instanceDir)
@@ -671,7 +671,7 @@ struct HelperTests {
         struct StorageSyncFailure: Error {}
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("vzmicro-sync-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let event = TerminalEvent(schema: 1, name: "proof-demo", generation: "g1", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", monotonic_ns: 42, stop_reason: .requested, flush_outcome: .unknown)
+        let event = TerminalEvent(schema: 1, name: "proof-demo", generation: "g1", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", monotonic_ns: 42, stop_reason: .requested, flush_outcome: .unknown, provider_state: .stopped)
         let url = try StateStore.terminalURL(root: root, name: event.name, attemptID: event.attempt_id)
         var visited: [String] = []
         #expect(throws: StorageSyncFailure.self) {
@@ -683,7 +683,7 @@ struct HelperTests {
         #expect(visited == [event.name, "terminals"])
         let firstBytes = try Data(contentsOf: url)
 
-        let retry = TerminalEvent(schema: 1, name: event.name, generation: event.generation, attempt_id: event.attempt_id, monotonic_ns: 43, stop_reason: .requested, flush_outcome: .unknown)
+        let retry = TerminalEvent(schema: 1, name: event.name, generation: event.generation, attempt_id: event.attempt_id, monotonic_ns: 43, stop_reason: .requested, flush_outcome: .unknown, provider_state: .stopped)
         visited.removeAll()
         try StateStore.writeTerminalEvent(retry, root: root) { _, directory in
             visited.append(directory.lastPathComponent)
@@ -695,7 +695,7 @@ struct HelperTests {
     @Test func malformedExactTerminalFileIsPreserved() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("vzmicro-proof-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let event = TerminalEvent(schema: 1, name: "malformed-proof", generation: "g1", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", monotonic_ns: 42, stop_reason: .requested, flush_outcome: .unknown)
+        let event = TerminalEvent(schema: 1, name: "malformed-proof", generation: "g1", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", monotonic_ns: 42, stop_reason: .requested, flush_outcome: .unknown, provider_state: .stopped)
         let path = try StateStore.terminalURL(root: root, name: event.name, attemptID: event.attempt_id)
         try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
         let contents = Data(#"{"fixture":"ordinary file with the wrong schema"}"#.utf8)
@@ -713,7 +713,7 @@ struct HelperTests {
         let socket = root.appendingPathComponent("relay.sock")
         try StateStore.writeInstance(InstanceRecord(pid: 1, socket_path: socket.path, image: "img", created_unix: 1, generation: "g1", attempt_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), dir: instanceDir)
         try Data().write(to: socket)
-        try StateStore.writeTerminalEvent(TerminalEvent(schema: 1, name: "proof-demo", generation: "g1", attempt_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", monotonic_ns: 42, stop_reason: .requested, flush_outcome: .unknown), root: root)
+        try StateStore.writeTerminalEvent(TerminalEvent(schema: 1, name: "proof-demo", generation: "g1", attempt_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", monotonic_ns: 42, stop_reason: .requested, flush_outcome: .unknown, provider_state: .stopped), root: root)
         #expect(StateStore.cleanupInstance(dir: instanceDir, socketPath: socket.path, generation: "g1", attemptID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") == .generationMismatch)
         #expect(FileManager.default.fileExists(atPath: socket.path))
         #expect(FileManager.default.fileExists(atPath: instanceDir.appendingPathComponent("instance.json").path))

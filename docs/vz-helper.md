@@ -96,6 +96,16 @@ distinguishes alive, finished, and unknown process identity. Unknown identity
 refuses without signaling or cleanup. The lifecycle lock is stored outside
 the deletable instance directory at `<root>/locks/<name>.lifecycle`.
 
+A checked requested stop requires the exact `VZVirtualMachine` to report
+`.stopped` on its owner queue and its own stop completion to succeed, in
+either callback order, within five seconds. The schema-1 terminal checkpoint
+then records `stop_reason: "requested"` with `provider_state: "stopped"`.
+A request, helper exit, timeout, unknown state or callback error is not
+provider evidence. The runtime keeps its marker, socket path and attempt
+metadata on unconfirmed requested stop; it does not publish a terminal
+checkpoint. Older checkpoints can be read but are never upgraded in place.
+The provider checkpoint does not attest guest flush or route drain.
+
 The VZ configuration uses `VZLinuxBootLoader` with the fixed command line
 
     console=hvc0 quiet root=/dev/vda rw init=/vmagent --vsock
