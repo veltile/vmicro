@@ -52,6 +52,9 @@ mod purge_history;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod purge_journal;
 mod receipt_storage;
+#[cfg(unix)]
+#[allow(dead_code)] // Internal reactor; production adapters are not wired yet.
+mod route_broker;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod transfer;
 #[cfg(target_os = "macos")]

@@ -474,5 +474,7 @@ fn deadline_after(budget: Duration, message: &'static str) -> Result<Instant> {
         .ok_or_else(|| anyhow!(message))
 }
 
-#[cfg(test)]
-mod route_experiment;
+/// Nonblocking Unix socket relay primitives for the internal route broker.
+#[cfg(any(unix, test))]
+#[path = "route_experiment.rs"]
+pub mod route_transport;

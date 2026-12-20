@@ -19,13 +19,15 @@ use std::{
 use super::{BUFFER_BYTES_PER_DIRECTION, BudgetError, Direction, RelayBudget, SetupBudget};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Epoch {
-    incarnation: NonZeroU128,
-    revision: NonZeroU64,
+#[allow(missing_docs)]
+pub struct Epoch {
+    pub incarnation: NonZeroU128,
+    pub revision: NonZeroU64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum End {
+#[allow(missing_docs)]
+pub enum End {
     Complete,
     Revoked,
     Budget(BudgetError),
@@ -45,20 +47,23 @@ impl From<io::Error> for End {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Turn {
+#[allow(missing_docs)]
+pub enum Turn {
     Progress,
     Waiting,
     Closed(End),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Fenced {
+#[allow(missing_docs)]
+pub struct Fenced {
     epoch: Epoch,
     closed_with: End,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct StaleFence;
+#[allow(missing_docs)]
+pub struct StaleFence;
 
 struct Half {
     buffer: Box<[u8; BUFFER_BYTES_PER_DIRECTION]>,
@@ -174,7 +179,8 @@ enum Phase {
     Closed(End),
 }
 
-struct Relay {
+#[allow(missing_docs)]
+pub struct Relay {
     epoch: Epoch,
     phase: Phase,
 }
@@ -182,7 +188,7 @@ struct Relay {
 impl Relay {
     /// Take sole ownership of both endpoints after the synthetic setup.
     /// No clone or other writer may outlive this actor in a future adapter.
-    fn new(
+    pub fn new(
         caller: UnixStream,
         service: UnixStream,
         epoch: Epoch,
@@ -206,7 +212,7 @@ impl Relay {
 
     /// The broker supplies the current epoch after handling queued control.
     /// Any loss, uncertainty or supersession of policy fences before I/O.
-    fn turn(&mut self, active: Option<Epoch>, clock: impl FnMut() -> Instant) -> Turn {
+    pub fn turn(&mut self, active: Option<Epoch>, clock: impl FnMut() -> Instant) -> Turn {
         let turn = match &mut self.phase {
             Phase::Closed(why) => return Turn::Closed(*why),
             Phase::Live(_) if active != Some(self.epoch) => {
@@ -222,7 +228,7 @@ impl Relay {
 
     /// A reactor must wake even if no descriptor becomes ready:
     /// poll no later than this deadline and drive another data turn.
-    fn next_deadline(&self, now: Instant) -> Result<Instant, End> {
+    pub fn next_deadline(&self, now: Instant) -> Result<Instant, End> {
         match &self.phase {
             Phase::Live(live) => live.budget.deadline(now).map_err(End::from),
             Phase::Closed(why) => Err(*why),
@@ -231,7 +237,7 @@ impl Relay {
 
     /// A fence for another incarnation/revision cannot close this relay.
     /// A successful receipt is returned only after both owned fds dropped.
-    fn revoke(&mut self, exact_epoch: Epoch) -> Result<Fenced, StaleFence> {
+    pub fn revoke(&mut self, exact_epoch: Epoch) -> Result<Fenced, StaleFence> {
         if exact_epoch != self.epoch {
             return Err(StaleFence);
         }
@@ -240,6 +246,29 @@ impl Relay {
             epoch: exact_epoch,
             closed_with,
         })
+    }
+
+    /// The owned streams and their current read/write readiness interests.
+    /// Returned descriptors are borrowed and never authorize new I/O.
+    pub fn poll_interests(&self) -> Option<[(std::os::fd::BorrowedFd<'_>, bool, bool); 2]> {
+        use std::os::fd::AsFd as _;
+        let Phase::Live(live) = &self.phase else {
+            return None;
+        };
+        let read = |half: &Half| !half.write_closed && half.pending.is_empty();
+        let write = |half: &Half| !half.write_closed && !half.pending.is_empty();
+        Some([
+            (
+                live.caller.as_fd(),
+                read(&live.to_service),
+                write(&live.to_caller),
+            ),
+            (
+                live.service.as_fd(),
+                read(&live.to_caller),
+                write(&live.to_service),
+            ),
+        ])
     }
 
     fn close(&mut self, requested: End) -> End {
@@ -260,4 +289,6 @@ impl Relay {
     }
 }
 
+#[cfg(test)]
+#[path = "relay/tests.rs"]
 mod tests;

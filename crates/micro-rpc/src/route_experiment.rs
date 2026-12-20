@@ -1,5 +1,5 @@
-//! Test-only route-open codec and monotonic relay budgets. These do not
-//! authenticate a connection, write a socket, or enable a runtime feature.
+//! Internal monotonic relay budgets and a test-only route-open codec.
+//! These do not authenticate a connection or enable a runtime feature.
 //!
 //! The proposed, separate ingress stream begins with exactly one header:
 //! "VLTR" | version (1) | destination length | service length | both names.
@@ -10,13 +10,20 @@
 
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 const MAGIC: &[u8; 4] = b"VLTR";
+#[cfg(test)]
 const VERSION: u8 = 1;
+#[cfg(test)]
 const PREFIX_BYTES: usize = MAGIC.len() + 3;
+#[cfg(test)]
 const MAX_DESTINATION_BYTES: usize = 128;
+#[cfg(test)]
 const MAX_SERVICE_BYTES: usize = 32;
+#[cfg(test)]
 const MAX_OPEN_BYTES: usize = PREFIX_BYTES + MAX_DESTINATION_BYTES + MAX_SERVICE_BYTES;
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HeaderError {
     Truncated,
@@ -29,12 +36,14 @@ enum HeaderError {
     TrailingBytes,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct OpenRequest<'a> {
     destination: &'a str,
     service: &'a str,
 }
 
+#[cfg(test)]
 impl<'a> OpenRequest<'a> {
     fn new(destination: &'a str, service: &'a str) -> Result<Self, HeaderError> {
         let dest = destination.as_bytes();
@@ -97,6 +106,7 @@ impl<'a> OpenRequest<'a> {
 
 /// Validate the entire fixed prefix before allocating or reading anything
 /// after it. The result includes the prefix itself.
+#[cfg(test)]
 fn frame_length(prefix: &[u8; PREFIX_BYTES]) -> Result<usize, HeaderError> {
     if &prefix[..MAGIC.len()] != MAGIC {
         return Err(HeaderError::WrongRouteProtocol);
@@ -107,6 +117,7 @@ fn frame_length(prefix: &[u8; PREFIX_BYTES]) -> Result<usize, HeaderError> {
     declared_length(usize::from(prefix[5]), usize::from(prefix[6]))
 }
 
+#[cfg(test)]
 fn declared_length(destination: usize, service: usize) -> Result<usize, HeaderError> {
     if !(1..=MAX_DESTINATION_BYTES).contains(&destination) {
         return Err(HeaderError::DestinationLength);
@@ -125,8 +136,10 @@ const TOTAL_TIME: Duration = Duration::from_secs(60);
 const BUFFER_BYTES_PER_DIRECTION: usize = 16 * 1024;
 const PAYLOAD_BYTES_PER_DIRECTION: usize = 4 * 1024 * 1024;
 
+/// Refusal or completion reason from monotonic route accounting.
+#[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BudgetError {
+pub enum BudgetError {
     ClockOutOfRange,
     ClockWentBack,
     SetupExpired,
@@ -143,14 +156,15 @@ fn deadline_after(now: Instant, duration: Duration) -> Result<Instant, BudgetErr
 
 /// One non-renewing budget for header read, admission, outbound dial and
 /// successful open acknowledgement. Passing it along must not reset it.
-struct SetupBudget {
+pub struct SetupBudget {
     accepted_at: Instant,
     open_deadline: Instant,
     final_deadline: Instant,
 }
 
 impl SetupBudget {
-    fn new(accepted_at: Instant) -> Result<Self, BudgetError> {
+    /// Start the non-renewing setup budget at trusted ingress.
+    pub fn new(accepted_at: Instant) -> Result<Self, BudgetError> {
         Ok(Self {
             accepted_at,
             open_deadline: deadline_after(accepted_at, SETUP_TIME)?,
@@ -158,7 +172,8 @@ impl SetupBudget {
         })
     }
 
-    fn deadline(&self, now: Instant) -> Result<Instant, BudgetError> {
+    /// Inspect the existing setup deadline without extending it.
+    pub fn deadline(&self, now: Instant) -> Result<Instant, BudgetError> {
         if now < self.accepted_at {
             return Err(BudgetError::ClockWentBack);
         }
@@ -251,7 +266,12 @@ impl RelayBudget {
     }
 }
 
+#[cfg(test)]
+#[path = "route_experiment/tests.rs"]
 mod tests;
 
 #[cfg(unix)]
+#[path = "route_experiment/relay.rs"]
 mod relay;
+#[cfg(unix)]
+pub use relay::{End, Epoch, Fenced, Relay, StaleFence, Turn};

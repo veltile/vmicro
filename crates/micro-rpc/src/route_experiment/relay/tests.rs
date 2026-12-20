@@ -1,5 +1,5 @@
 use super::*;
-use crate::route_experiment::{IDLE_TIME, SETUP_TIME, TOTAL_TIME};
+use crate::route_transport::{IDLE_TIME, SETUP_TIME, TOTAL_TIME};
 use std::time::Duration;
 
 fn epoch(incarnation: u128, revision: u64) -> Epoch {
