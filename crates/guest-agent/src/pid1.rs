@@ -26,6 +26,12 @@
 //!
 //! None of this runs when the agent is not PID 1 (host builds, tests): the
 //! platform init already reaps orphans, and mounts would be hostile.
+//!
+//! Nor does a PID-1 agent ever exit because a transport ended or could not
+//! start: every end of every serving mode goes through
+//! [`transport_end_decision`], which parks the process ([`park`]) instead
+//! of returning an exit code — the kernel kills the whole VM when init
+//! exits, so only the SIGTERM handler may end a PID-1 agent.
 
 use crate::exec;
 use std::fmt;
@@ -109,6 +115,51 @@ pub fn log_start_failure(args: fmt::Arguments<'_>) {
         log_line(args);
     } else {
         eprintln!("{args}");
+    }
+}
+
+/// What the agent does when a transport ends (or could not start): exit
+/// with the serving code, or — as PID 1 — park forever.
+///
+/// A PID-1 agent never exits because a transport ended: the kernel kills
+/// the whole VM when its init exits, so one broken stream must not decide
+/// over the machine. A PID-1 agent ends only through its SIGTERM handler
+/// (kill every tracked child process group, exit 0) — never through a
+/// transport return code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportEnd {
+    /// Not PID 1: the transport may end the process; propagate the code
+    /// the serving loop returned.
+    Exit(i32),
+    /// PID 1: log one line and park ([`park`]) — the zombie reaper thread
+    /// keeps running and only the SIGTERM handler ends the process.
+    Park,
+}
+
+/// The pure end-of-transport decision applied at every end of every
+/// serving mode: as PID 1 the agent parks whatever the transport reported;
+/// any other process propagates the serving code. See [`TransportEnd`],
+/// [`park`], and the SIGTERM note there.
+pub fn transport_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
+    if is_pid1 {
+        TransportEnd::Park
+    } else {
+        TransportEnd::Exit(code)
+    }
+}
+
+/// The park tick of [`park`]: one-second sleeps keep the loop cheap while
+/// a signal between ticks still reaches the handlers immediately.
+const PARK_TICK: Duration = Duration::from_secs(1);
+
+/// Park the PID-1 agent forever: a sleep loop with one-second ticks. Never
+/// returns — a PID-1 agent only ends by its SIGTERM handler (which kills
+/// every tracked child process group and exits 0) — while the zombie
+/// reaper thread keeps reaping in the background and the host decides the
+/// VM's fate (its readiness timeout, its stop request).
+pub fn park() -> ! {
+    loop {
+        std::thread::sleep(PARK_TICK);
     }
 }
 
@@ -374,7 +425,11 @@ fn clamp_pids() {}
 
 #[cfg(test)]
 mod tests {
-    use super::{AGENT_CGROUP, CGROUP_ROOT, format_log_line, pids_setup_plan};
+    use super::{
+        AGENT_CGROUP, CGROUP_ROOT, PARK_TICK, TransportEnd, format_log_line, pids_setup_plan,
+        transport_end_decision,
+    };
+    use std::time::Duration;
 
     #[test]
     fn pids_setup_paths_and_order_are_stable() {
@@ -404,5 +459,38 @@ mod tests {
         );
         assert_eq!(format_log_line(format_args!("")), "\n");
         assert_eq!(format_log_line(format_args!("a\n")), "a\n\n");
+    }
+
+    /// The end-of-transport decision table: as PID 1 the agent parks
+    /// whatever the transport reported (clean exit 0, protocol error 1,
+    /// usage-style 2, any other code); every other process propagates the
+    /// serving code unchanged. A PID-1 agent ends only by its SIGTERM
+    /// handler, never by a transport return code.
+    #[test]
+    fn transport_end_decision_table() {
+        let table: &[(bool, i32, TransportEnd)] = &[
+            (true, 0, TransportEnd::Park),
+            (true, 1, TransportEnd::Park),
+            (true, 2, TransportEnd::Park),
+            (true, 255, TransportEnd::Park),
+            (true, -1, TransportEnd::Park),
+            (false, 0, TransportEnd::Exit(0)),
+            (false, 1, TransportEnd::Exit(1)),
+            (false, 2, TransportEnd::Exit(2)),
+            (false, 255, TransportEnd::Exit(255)),
+            (false, -1, TransportEnd::Exit(-1)),
+        ];
+        for &(is_pid1, code, expected) in table {
+            assert_eq!(
+                transport_end_decision(is_pid1, code),
+                expected,
+                "is_pid1 = {is_pid1}, code = {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn park_tick_is_one_second() {
+        assert_eq!(PARK_TICK, Duration::from_secs(1));
     }
 }
