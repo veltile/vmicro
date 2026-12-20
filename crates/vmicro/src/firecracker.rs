@@ -471,10 +471,13 @@ pub fn retired_manifest_entries(this_jail: String, unretired: Vec<String>) -> Ve
 /// Refuse while a process is still chrooted into ANY jail the manifest
 /// names: the typed `firecracker_jail_still_in_use: <pid>` names the
 /// first blocking pid. A jail whose root cannot be canonicalized is
-/// already gone (nothing can be in use — the retry path). Without /proc
-/// (a non-Linux host) no Firecracker jail can be running, so nothing
-/// blocks here; the jail directory removal below still proves the
-/// footprint gone or fails.
+/// already gone (nothing can be in use — the retry path); one whose
+/// canonical directory cannot be stat-ed fails the refusal closed
+/// through the same "cannot inspect /proc" channel — residency is
+/// decided by directory ids, never by how the root link renders.
+/// Without /proc (a non-Linux host) no Firecracker jail can be running,
+/// so nothing blocks here; the jail directory removal below still
+/// proves the footprint gone or fails.
 #[cfg(unix)]
 pub fn refuse_jail_in_use(jails: &[PathBuf]) -> Result<(), String> {
     // Without /proc (a non-Linux host) no Firecracker jail can be running,
@@ -1883,44 +1886,18 @@ pub fn failed_spawn_cleanup_plan(intent: &str, created: &CreatedArtifacts) -> Ve
     plan
 }
 
-/// Whether a `/proc/<pid>/root` readlink target identifies a process
-/// chrooted into THIS jail. The kernel returns the resolved path, so the
-/// comparison must run against the canonical jail root: a state directory
-/// reached through a symlink would otherwise never match. The per-pid
-/// classification is [`classify_root_link`]; this is the exact-equality
-/// core.
-fn root_link_is_jail(link: &std::ffi::OsStr, jail_root_canonical: &Path) -> bool {
-    link.as_encoded_bytes() == jail_root_canonical.as_os_str().as_encoded_bytes()
-}
-
 /// The verdict for one process's `/proc/<pid>/root` against THIS jail,
 /// inside the jail, provably elsewhere, provably gone, or unknown
-/// ([`RootLinkClass::Unknown`] fails the sweep closed). Two classifiers
-/// produce it: [`classify_root`] compares directory identities, and
-/// [`classify_root_link`] compares the readlink string (the sweep's
-/// path until it is rewired to ids).
+/// ([`RootLinkClass::Unknown`] fails the sweep closed). Produced by
+/// [`classify_root`] from directory identities — never from the
+/// readlink string, which renders `/` for a jailer-launched VMM on
+/// this lab's kernel while the VMM's root directory IS the jail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootLinkClass {
     InJail,
     Outside,
     Gone,
     Unknown,
-}
-
-pub fn classify_root_link(
-    result: std::io::Result<PathBuf>,
-    jail_root_canonical: &Path,
-) -> RootLinkClass {
-    let link = match result {
-        Ok(link) => link,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return RootLinkClass::Gone,
-        Err(_) => return RootLinkClass::Unknown,
-    };
-    if root_link_is_jail(link.as_os_str(), jail_root_canonical) {
-        RootLinkClass::InJail
-    } else {
-        RootLinkClass::Outside
-    }
 }
 
 /// The directory identity one `stat(2)` reports: the device and inode
@@ -2193,22 +2170,23 @@ pub fn remove_created_artifacts(plan: &[PathBuf], attempt_dir: Option<&Path>) ->
     failures
 }
 
-/// One /proc pass over the canonical jail root: the pids PROVEN chrooted
-/// into the jail, and the FIRST pid whose root link cannot be read at
-/// all ([`classify_root_link`]'s `Unknown`). An unreadable /proc itself
-/// is an error, never an empty jail.
+/// One /proc pass over THIS jail's directory id: the pids PROVEN
+/// chrooted into the jail, and the FIRST pid whose root cannot be
+/// stat-ed at all ([`classify_root`]'s `Unknown`). An unreadable /proc
+/// itself is an error, never an empty jail. Ids and never path strings:
+/// with the old readlink-string comparison a jailer-launched VMM (whose
+/// root link renders `/` on this lab's kernel, r3l4 boots 2/2b/2c) was
+/// never classified InJail, so the sweep proved a live jail "Empty" and
+/// the guard removed the attempt directory underneath it.
 #[cfg(target_os = "linux")]
-fn classify_proc_roots(jail_root_canonical: &Path) -> std::io::Result<(Vec<u32>, Option<u32>)> {
+fn classify_proc_roots(jail: DirectoryId) -> std::io::Result<(Vec<u32>, Option<u32>)> {
     let mut residents = Vec::new();
     let mut first_unreadable = None;
     for entry in std::fs::read_dir("/proc")?.flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        match classify_root_link(
-            std::fs::read_link(format!("/proc/{pid}/root")),
-            jail_root_canonical,
-        ) {
+        match classify_root(proc_root_id(pid), jail) {
             RootLinkClass::InJail => residents.push(pid),
             RootLinkClass::Unknown if first_unreadable.is_none() => first_unreadable = Some(pid),
             _ => {}
@@ -2217,22 +2195,29 @@ fn classify_proc_roots(jail_root_canonical: &Path) -> std::io::Result<(Vec<u32>,
     Ok((residents, first_unreadable))
 }
 
-/// The pids PROVEN chrooted into the jail: their root link resolves
-/// exactly to the canonical jail root. Used by the purge-time in-use
-/// refusal (defense in depth behind the stop receipts): pids whose root
-/// link cannot be read are invisible here, and an unreadable /proc is an
-/// error, never an empty jail. The spawn guard's sweep ([`sweep_jail`])
-/// fails closed on unreadable links instead.
+/// The pids PROVEN chrooted into the jail: their root directory's id
+/// equals the jail root's. The jail root's id is read ONCE from the
+/// canonical path the caller resolved — ids and never path strings,
+/// because the jailer-launched VMM's root link readlinks as `/` on this
+/// lab's kernel (r3l4 boots 2/2b/2c) while its root directory IS the
+/// jail, so the string comparison never found a resident in a live
+/// jail. Used by the purge-time in-use refusal (defense in depth behind
+/// the stop receipts): a jail root that cannot be stat-ed, pids whose
+/// root cannot be read, and an unreadable /proc are all errors here,
+/// never an empty jail. The spawn guard's sweep ([`sweep_jail`]) fails
+/// closed on unreadable roots instead.
 #[cfg(target_os = "linux")]
 fn pids_chrooted_into(jail_root_canonical: &Path) -> std::io::Result<Vec<u32>> {
-    Ok(classify_proc_roots(jail_root_canonical)?.0)
+    Ok(classify_proc_roots(directory_id(jail_root_canonical)?)?.0)
 }
 
 /// The sweep's first step, pure so the fail-closed rule is testable on
 /// every host: a jail root that cannot be canonicalized (it just
 /// vanished, or the path cannot be resolved at all) makes the WHOLE
 /// sweep [`SweepVerdict::Undetermined`] — nothing about the jail can be
-/// proven, so nothing may be removed.
+/// proven, so nothing may be removed. Callers read the resolved
+/// directory's [`DirectoryId`] once next to this call (the
+/// canonicalization stays for this fail-closed "cannot resolve" case).
 pub fn canonical_jail_root(
     canonicalized: std::io::Result<PathBuf>,
 ) -> Result<PathBuf, SweepVerdict> {
@@ -2242,7 +2227,7 @@ pub fn canonical_jail_root(
     })
 }
 
-/// One sweep pass's verdict, pure: the first unreadable root link fails
+/// One sweep pass's verdict, pure: the first unreadable proc root fails
 /// the pass closed ([`SweepVerdict::Undetermined`], the pid named); no
 /// proven resident and nothing unreadable proves the jail empty; a
 /// proven resident returns None so the sweep kills and re-reads.
@@ -2290,24 +2275,41 @@ pub fn sweep_final_verdict(euid: u32, pass: SweepVerdict) -> SweepVerdict {
 /// verdict fails CLOSED: a process that cannot be read (an unprivileged
 /// caller among other users' processes) or signalled makes the sweep
 /// [`SweepVerdict::Undetermined`], naming the first such pid; a jail
-/// root that cannot be canonicalized, or an unreadable /proc, makes the
-/// whole sweep Undetermined; and a NON-ROOT caller never gets an `Empty`
-/// pass ([`sweep_final_verdict`] — under hidepid other users' processes
-/// are invisible). Consequence: a non-root caller never has a failed
-/// spawn's (or a retiring jail's) artifacts removed once a jailer may
-/// have started; root is unaffected.
+/// root that cannot be canonicalized or stat-ed, or an unreadable
+/// /proc, makes the whole sweep Undetermined; and a NON-ROOT caller
+/// never gets an `Empty` pass ([`sweep_final_verdict`] — under hidepid
+/// other users' processes are invisible). Consequence: a non-root
+/// caller never has a failed spawn's (or a retiring jail's) artifacts
+/// removed once a jailer may have started; root is unaffected.
 #[cfg(target_os = "linux")]
 fn sweep_jail(jail_root: &Path) -> SweepVerdict {
     let canonical = match canonical_jail_root(std::fs::canonicalize(jail_root)) {
         Ok(canonical) => canonical,
         Err(verdict) => return verdict,
     };
+    // The jail root's directory id is read ONCE per sweep, next to the
+    // canonicalization: the passes compare ids and never path strings,
+    // because the jailer-launched VMM's `/proc/<pid>/root` readlinks as
+    // `/` on this lab's kernel (r3l4 boots 2/2b/2c) while its root
+    // directory IS this jail — the string comparison classified every
+    // live jail "Empty" and the guard removed the attempt directory
+    // underneath the running VMM. A root that cannot be stat-ed proves
+    // nothing, so the whole sweep is Undetermined.
+    let jail = match directory_id(&canonical) {
+        Ok(jail) => jail,
+        Err(_) => {
+            return SweepVerdict::Undetermined {
+                pid: None,
+                reason: KeepReason::Unreadable,
+            };
+        }
+    };
     // The euid is read ONCE per sweep: every pass judges with the same
     // caller identity.
     let euid = caller_euid();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
-        let (residents, first_unreadable) = match classify_proc_roots(&canonical) {
+        let (residents, first_unreadable) = match classify_proc_roots(jail) {
             Ok(pass) => pass,
             Err(_) => {
                 return SweepVerdict::Undetermined {
@@ -3756,7 +3758,7 @@ mod tests {
     /// leftover (K3), kept silently when only the co-tenant's
     /// `instance.conf` registry remains. Jail membership is a pure
     /// classification of its own: see
-    /// `classify_root_link_and_sweep_passes_fail_closed`.
+    /// `classify_root_and_sweep_passes_fail_closed`.
     #[test]
     fn failed_spawn_cleanup_plan_and_removal_are_scoped_and_symlink_safe() {
         let attempt_dir = PathBuf::from("/state/firecracker/0123456789abcdef");
@@ -4060,51 +4062,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// G2: the sweep fails CLOSED on a root link it cannot read. The
-    /// per-pid classification is a pure table: the canonical jail root
-    /// proves the process is inside THIS jail, a different path proves it
-    /// is elsewhere, NotFound proves it is gone, and every other read
+    /// G2: the sweep fails CLOSED on a proc root it cannot read. The
+    /// per-pid classification is a pure table: equal directory ids prove
+    /// the process is inside THIS jail, a different id proves it is
+    /// elsewhere, NotFound proves it is gone, and every other read
     /// error (a VMM running as another uid the caller may not inspect)
     /// proves NOTHING. A jail root that could not be canonicalized makes
-    /// the WHOLE sweep Undetermined, and a pass with an unreadable link
+    /// the WHOLE sweep Undetermined, and a pass with an unreadable root
     /// is Undetermined naming the first such pid.
     #[test]
-    fn classify_root_link_and_sweep_passes_fail_closed() {
+    fn classify_root_and_sweep_passes_fail_closed() {
         let canonical = PathBuf::from("/srv/vmicro/firecracker/0123456789abcdef/root");
-        // Equal to the canonical jail root: in the jail. (The kernel
-        // returns resolved paths, so the comparison is exact bytes.)
+        let jail = DirectoryId { dev: 3, ino: 646 };
+        // Equal ids: in the jail. (The readlink string plays no part.)
+        assert_eq!(classify_root(Ok(jail), jail), RootLinkClass::InJail);
+        // A different root directory: outside.
         assert_eq!(
-            classify_root_link(Ok(canonical.clone()), &canonical),
-            RootLinkClass::InJail
-        );
-        // A different root: outside.
-        assert_eq!(
-            classify_root_link(Ok(PathBuf::from("/srv/vmicro/other/root")), &canonical),
+            classify_root(Ok(DirectoryId { dev: 3, ino: 647 }), jail),
             RootLinkClass::Outside
         );
         // NotFound: the process exited between the listing and the
-        // readlink — gone, not unknown.
+        // stat — gone, not unknown.
         assert_eq!(
-            classify_root_link(
-                Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
-                &canonical
-            ),
+            classify_root(Err(std::io::Error::from_raw_os_error(libc::ENOENT)), jail),
             RootLinkClass::Gone
         );
         // EACCES/EPERM: a process the caller may not inspect — unknown,
         // never "outside".
         assert_eq!(
-            classify_root_link(
-                Err(std::io::Error::from_raw_os_error(libc::EACCES)),
-                &canonical
-            ),
+            classify_root(Err(std::io::Error::from_raw_os_error(libc::EACCES)), jail),
             RootLinkClass::Unknown
         );
         assert_eq!(
-            classify_root_link(
-                Err(std::io::Error::from_raw_os_error(libc::EPERM)),
-                &canonical
-            ),
+            classify_root(Err(std::io::Error::from_raw_os_error(libc::EPERM)), jail),
             RootLinkClass::Unknown
         );
 
@@ -4123,7 +4113,7 @@ mod tests {
             Ok(canonical.clone())
         );
 
-        // One /proc pass: an unreadable link fails the pass closed even
+        // One /proc pass: an unreadable root fails the pass closed even
         // when residents were also seen (they were killed first), a
         // resident keeps the sweep going, and nothing to kill and nothing
         // unreadable proves the jail empty.
