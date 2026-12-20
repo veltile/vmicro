@@ -10,10 +10,14 @@
 //! whose host side dials the guest over the VMM's vsock UDS) — replacing
 //! console stdio serving while active, with the console kept as
 //! diagnostics-out via stderr. As PID 1 the agent installs its hardening
-//! (signals, zombie reaper, mounts); argv parsing never fails open: any
-//! unrecognized argument is a usage error.
+//! (signals, zombie reaper, mounts); every end of every mode goes through
+//! the same decision (`pid1::transport_end_decision`): as PID 1 the agent
+//! never exits because a transport ended or could not start — it logs one
+//! line and parks, and only its SIGTERM handler ends it. argv parsing
+//! never fails open: any unrecognized argument is a usage error.
 
 use guest_agent::{Agent, DEFAULT_WORKSPACE, forward, hypervsock, pid1, serve_stream, vsock};
+use std::fmt;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -211,6 +215,26 @@ fn main() -> ExitCode {
     }
 }
 
+/// Apply the end-of-transport decision
+/// ([`pid1::transport_end_decision`]) at any end of any serving mode —
+/// a mode return, a mode's early return, or a console fallback's return.
+/// A process that is not PID 1 exits with the serving code; as PID 1 the
+/// agent logs one line — `vmagent: <transport> ended (<reason>); PID 1
+/// stays up, the host decides` — and parks forever: it never exits
+/// because a transport ended or could not start, and ends only by its
+/// SIGTERM handler.
+fn transport_end(transport: &str, reason: fmt::Arguments<'_>, code: i32) -> ExitCode {
+    match pid1::transport_end_decision(pid1::is_pid1(), code) {
+        pid1::TransportEnd::Exit(code) => ExitCode::from(code as u8),
+        pid1::TransportEnd::Park => {
+            pid1::log_line(format_args!(
+                "vmagent: {transport} ended ({reason}); PID 1 stays up, the host decides"
+            ));
+            pid1::park()
+        }
+    }
+}
+
 fn hypervsock_mode(agent: &Agent, vmid: [u8; 16], service: [u8; 16]) -> ExitCode {
     loop {
         let stream = match hypervsock::connect(vmid, service) {
@@ -234,7 +258,7 @@ fn hypervsock_mode(agent: &Agent, vmid: [u8; 16], service: [u8; 16]) -> ExitCode
         let mut writer = stream;
         let code = serve_stream(agent, &mut reader, &mut writer);
         if code != 0 {
-            return ExitCode::from(code as u8);
+            return transport_end("hypervsock", format_args!("serve code {code}"), code);
         }
     }
 }
@@ -248,14 +272,16 @@ fn hypervsock_mode(agent: &Agent, vmid: [u8; 16], service: [u8; 16]) -> ExitCode
 /// Each dial is bounded-retry (the helper arms its listener after the VM
 /// starts, so pre-listener refusals are expected); on exhaustion the agent
 /// logs to stderr and serves the console for the rest of its lifetime — as
-/// PID 1 it must never exit on a dial failure. Because the host dials one
+/// PID 1 it never exits on a dial failure. Because the host dials one
 /// request per connection, every clean frame-boundary EOF (`serve_stream`
-/// returning 0) is followed by a fresh dial. A framing violation keeps the
-/// fail-closed stdio semantics: exit non-zero, which as PID 1 kills the VM
-/// rather than risk desynchronization with its peer. Exiting on a framing
-/// violation is the single-stream policy: the per-connection modes
-/// (`--listen`, `--vsock-listen`) drop the connection and keep serving —
-/// each one is a fresh frame boundary.
+/// returning 0) is followed by a fresh dial. A framing violation still
+/// ends the stream fail-closed (`serve_stream` returning non-zero): the
+/// process exits with that code when it is not PID 1; as PID 1 it parks
+/// instead ([`transport_end`]) — it stops reading the broken stream
+/// entirely, so no further frames are read or written and no
+/// desynchronization can arise, and only its SIGTERM handler ends it.
+/// The per-connection modes (`--listen`, `--vsock-listen`) drop the broken
+/// connection and keep serving — each one is a fresh frame boundary.
 fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> ExitCode {
     let mut forwards_started = false;
     loop {
@@ -294,7 +320,7 @@ fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> Exit
         let mut writer = stream;
         let code = serve_stream(agent, &mut reader, &mut writer);
         if code != 0 {
-            return ExitCode::from(code as u8);
+            return transport_end("vsock", format_args!("serve code {code}"), code);
         }
         // Clean frame-boundary EOF: the host closed its side; dial again
         // for the next request.
@@ -389,10 +415,12 @@ fn vsock_listen_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) 
 
 /// The console stdio mode — the default transport and the fallback of
 /// every dial-out transport (`--vsock`, `--vsock-listen`,
-/// `--hypervsock`; identical serving loop).
+/// `--hypervsock`; identical serving loop). Its end goes through
+/// [`transport_end`] like every other mode end: non-PID-1 exits with the
+/// serving code, PID 1 logs and parks.
 fn console_mode(agent: &Agent) -> ExitCode {
     let code = serve_stream(agent, &mut std::io::stdin(), &mut std::io::stdout());
-    ExitCode::from(code as u8)
+    transport_end("console", format_args!("serve code {code}"), code)
 }
 
 fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
@@ -401,7 +429,7 @@ fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
         pid1::log_start_failure(format_args!(
             "vmagent: invalid AF_UNIX listen path {path:?}"
         ));
-        return ExitCode::from(2);
+        return transport_end("listen", format_args!("invalid AF_UNIX listen path"), 2);
     }
     // Remove a stale socket left by a previous run (bind would fail).
     let _ = std::fs::remove_file(path);
@@ -409,7 +437,7 @@ fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
         Ok(listener) => listener,
         Err(error) => {
             pid1::log_start_failure(format_args!("vmagent: cannot bind {path:?}: {error}"));
-            return ExitCode::from(1);
+            return transport_end("listen", format_args!("bind failed"), 1);
         }
     };
     let permissions = std::fs::Permissions::from_mode(0o600);
@@ -437,5 +465,5 @@ fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
     }
     let _ = std::fs::remove_file(path);
     let _ = std::io::stderr().flush();
-    ExitCode::SUCCESS
+    transport_end("listen", format_args!("listener ended"), 0)
 }

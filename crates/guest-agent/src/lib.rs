@@ -26,8 +26,10 @@
 //!   While vsock mode is active the console stdio is not served (the
 //!   console stays diagnostics-out via stderr). Every clean frame-boundary
 //!   EOF is followed by a fresh dial, because the host dials one request
-//!   per connection; a framing violation still exits non-zero (fail-closed —
-//!   single-stream modes exit, per-connection modes drop the connection).
+//!   per connection; a framing violation still ends the stream non-zero
+//!   (fail-closed — a single-stream mode exits the process when it is not
+//!   PID 1 and parks when it is, reading no further frames;
+//!   per-connection modes drop the connection).
 //! - `--vsock-listen [port]` **AF_VSOCK listen mode** (linux only): the
 //!   same loop served to HOST-initiated connections on a bound guest vsock
 //!   port (default 1024, wildcard CID `VMADDR_CID_ANY` — see `vsock`) —
@@ -66,9 +68,12 @@
 //! - `STREAM` fails closed: `stream op not supported by agent v2.0`.
 //! - Unknown opcodes, an announced frame above the cap, and a frame
 //!   truncated by EOF each answer with one ERROR frame (where alignment
-//!   still allows) and stop serving with a non-zero exit — fail-closed, as
-//!   the relay does: single-stream modes exit the process (PID 1, so the
-//!   VM dies rather than desynchronize); per-connection modes drop the connection.
+//!   still allows) and stop serving the stream with a non-zero code —
+//!   fail-closed, as the relay does: single-stream modes exit the process
+//!   with that code when they are not PID 1, and as PID 1 park instead
+//!   (a PID-1 agent never exits because a transport ended — it stops
+//!   reading, so nothing can desynchronize, and only its SIGTERM handler
+//!   ends it); per-connection modes drop the connection.
 //!
 //! # Policy deltas vs the reference relay (fail-closed)
 //!
