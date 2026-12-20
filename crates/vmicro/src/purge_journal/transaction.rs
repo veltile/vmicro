@@ -405,7 +405,111 @@ pub(crate) fn recreation_evidence(
     new_binding: Option<(&str, &str, &str)>,
 ) -> io::Result<PurgeBinding> {
     let scope = HistoryScope::open(state_dir, name, libc::LOCK_SH)?;
+    let (binding, completed) = retained_pointer_chain(state_dir, &scope, name)?;
+    if let Some((owner, generation, attempt)) = new_binding
+        && (owner != binding.owner_run_id
+            || generation == binding.generation
+            || attempt.eq_ignore_ascii_case(&binding.attempt_id)
+            || scope
+                .read_checkpoint(PurgePhase::Prepared, name, generation)?
+                .is_some()
+            || scope
+                .read_checkpoint(PurgePhase::Completed, name, generation)?
+                .is_some())
+    {
+        return Err(invalid_journal(
+            "new create binding conflicts with retained retirement",
+        ));
+    }
+    purge_guard::verify_recreation_slot(
+        state_dir,
+        &completed,
+        &scope._guard,
+        false,
+        new_binding.is_some(),
+    )?;
     verify_namespace_paths(state_dir, &scope)?;
+    Ok(binding)
+}
+
+/// The same retirement proof for the stop checkpoint writer, which already
+/// holds the name's lifecycle lock exclusively (the same permanent lock
+/// inode every journal reader and writer must take, so no concurrent
+/// journal transition can be in flight). A fresh descriptor of a file this
+/// process holds exclusively could only refuse a second flock — flock binds
+/// to the open file description, not the process — so the scope is opened
+/// here with the same identity checks and NO additional lock. Unlike the
+/// create-admission query above, this asks only whether the pointer's chain
+/// is journaled as completed, not whether the (necessarily live, currently
+/// stopping) instance slot may be reused. Read-only: nothing is created,
+/// modified, or removed.
+pub(crate) fn retirement_record_under_held_lifecycle_lock(
+    state_dir: &Path,
+    name: &str,
+) -> io::Result<PurgeBinding> {
+    let lower_name = name.to_ascii_lowercase();
+    crate::validate_name(&lower_name).map_err(invalid_journal)?;
+    let machine = CString::new(name).map_err(io::Error::other)?;
+    let lock_name = CString::new(format!("{name}.lifecycle")).map_err(io::Error::other)?;
+    let state_root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(state_dir)?;
+    let root_id = purge_history::private_directory(&state_root)?;
+    let locks = open_directory_at(&state_root, c"locks")?;
+    let locks_id = purge_history::owned_lock_directory(&locks)?;
+    if locks_id.device != root_id.device {
+        return Err(invalid_journal(
+            "lock directory is not on the state filesystem",
+        ));
+    }
+    let guard = open_at(&locks, &lock_name, libc::O_RDONLY, 0)?;
+    let guard_id = purge_history::private_file(&guard)?;
+    if guard_id.device != root_id.device {
+        return Err(invalid_journal("lock file is not on the state filesystem"));
+    }
+    let receipts = open_directory_at(&state_root, c"receipts")?;
+    let receipts_id = purge_history::private_directory(&receipts)?;
+    if receipts_id.device != root_id.device {
+        return Err(invalid_journal("receipts are not on the state filesystem"));
+    }
+    let scope = open_directory_at(&receipts, &machine)?;
+    let context = purge_history::JournalScope {
+        root: root_id,
+        locks: locks_id,
+        guard: guard_id,
+        receipts: receipts_id,
+        machine: purge_history::private_directory(&scope)?,
+    };
+    if context.machine.device != context.root.device {
+        return Err(invalid_journal(
+            "purge scope is not on the state filesystem",
+        ));
+    }
+    let scope = HistoryScope {
+        _guard: guard,
+        name: machine,
+        state_root,
+        receipts,
+        locks,
+        scope,
+        context,
+    };
+    let (binding, _completed) = retained_pointer_chain(state_dir, &scope, name)?;
+    Ok(binding)
+}
+
+/// The proof both retirement queries share: the resume receipt pointer and
+/// the exact receipt it names must identify a completed attempt for which
+/// prepared AND completed journal checkpoints exist with the same stamp and
+/// the same binding. Read-only under the already-open scope; no slot
+/// verdict and no new-binding comparison.
+fn retained_pointer_chain(
+    state_dir: &Path,
+    scope: &HistoryScope,
+    name: &str,
+) -> io::Result<(PurgeBinding, PurgeStamp)> {
+    verify_namespace_paths(state_dir, scope)?;
     scope.require_no_singleton()?;
     let read_proof = |leaf: &std::ffi::CStr| -> io::Result<Vec<u8>> {
         let file = open_at(&scope.scope, leaf, libc::O_RDONLY, 0)?;
@@ -464,30 +568,7 @@ pub(crate) fn recreation_evidence(
             "retained purge proof differs from last stop",
         ));
     }
-    if let Some((owner, generation, attempt)) = new_binding
-        && (owner != binding.owner_run_id
-            || generation == binding.generation
-            || attempt.eq_ignore_ascii_case(&binding.attempt_id)
-            || scope
-                .read_checkpoint(PurgePhase::Prepared, name, generation)?
-                .is_some()
-            || scope
-                .read_checkpoint(PurgePhase::Completed, name, generation)?
-                .is_some())
-    {
-        return Err(invalid_journal(
-            "new create binding conflicts with retained retirement",
-        ));
-    }
-    purge_guard::verify_recreation_slot(
-        state_dir,
-        &completed.record.stamp,
-        &scope._guard,
-        false,
-        new_binding.is_some(),
-    )?;
-    verify_namespace_paths(state_dir, &scope)?;
-    Ok(binding)
+    Ok((binding, completed.record.stamp))
 }
 
 fn publish_prepared(

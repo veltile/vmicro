@@ -316,4 +316,7 @@ mod tests;
 mod transaction;
 
 #[cfg(target_os = "macos")]
-pub(crate) use transaction::{acknowledge_completed, execute, recreation_evidence, retry};
+pub(crate) use transaction::{
+    acknowledge_completed, execute, recreation_evidence,
+    retirement_record_under_held_lifecycle_lock, retry,
+};
