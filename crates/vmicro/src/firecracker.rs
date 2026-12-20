@@ -2981,12 +2981,27 @@ impl std::io::Write for VsockStream {
     }
 }
 impl micro_rpc::ByteStream for VsockStream {
+    // EINVAL (22) is tolerated silently, exactly as in
+    // `micro_rpc::unix::ByteStream for UnixStream`: macOS rejects the
+    // socket timeouts on a Unix socket whose peer already closed. That
+    // state is fail-closed anyway — the pending read/write surfaces EOF
+    // immediately instead of blocking.
     fn set_deadline(&mut self, d: std::time::Instant) -> std::io::Result<()> {
+        const EINVAL: i32 = 22;
         let t = d
             .saturating_duration_since(std::time::Instant::now())
             .max(std::time::Duration::from_millis(1));
-        self.socket.set_read_timeout(Some(t))?;
-        self.socket.set_write_timeout(Some(t))
+        if let Err(error) = self.socket.set_read_timeout(Some(t))
+            && error.raw_os_error() != Some(EINVAL)
+        {
+            return Err(error);
+        }
+        if let Err(error) = self.socket.set_write_timeout(Some(t))
+            && error.raw_os_error() != Some(EINVAL)
+        {
+            return Err(error);
+        }
+        Ok(())
     }
 }
 impl micro_rpc::ByteStreamDialer for VsockDialer {
@@ -4902,17 +4917,26 @@ mod tests {
     // Firecracker v1.19.0 (src/vmm/src/devices/virtio/vsock/unix/muxer.rs):
     // a host-initiated connection over the vsock UDS is ONE text line —
     // `connect <port>\n` — the VMM answers `OK <local_port>\n`, and from
-    // then on the stream is RAW bytes in both directions.
+    // then on the stream is RAW bytes in both directions. The fake peers
+    // below speak exactly that protocol.
+
+    // A unique per-test UDS path: tests run in parallel in one process.
     #[cfg(unix)]
-    #[test]
-    fn vsock_connect_text_handshake_then_raw_stream() {
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixListener;
-        let path =
-            std::env::temp_dir().join(format!("vmicro-fc-vsock-text-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).unwrap();
-        let peer = std::thread::spawn(move || {
+    fn vsock_test_socket(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("vmicro-fc-vsock-{tag}-{}.sock", std::process::id()))
+    }
+
+    // A fake VMM peer: accepts one connection, reads the ONE request line
+    // byte-by-byte up to its newline, then hands the line and the stream to
+    // `serve` (raw bytes from here on).
+    #[cfg(unix)]
+    fn fake_vsock_peer(
+        path: &Path,
+        serve: impl FnOnce(Vec<u8>, &mut std::os::unix::net::UnixStream) + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::Read;
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let mut line = Vec::new();
             let mut byte = [0u8; 1];
@@ -4924,12 +4948,194 @@ mod tests {
                     break;
                 }
             }
+            serve(line, &mut s);
+        })
+    }
+
+    // The deterministic payload pattern the raw-stream fixtures check.
+    #[cfg(unix)]
+    fn payload_byte(i: usize) -> u8 {
+        (i % 251) as u8
+    }
+
+    // (a) The happy path: the request line, `OK 52\n` (split across two
+    // peer writes so the dialer must reassemble the line across reads),
+    // then raw bytes in both directions with a payload larger than one
+    // underlying write.
+    #[cfg(unix)]
+    #[test]
+    fn vsock_connect_text_handshake_then_raw_stream() {
+        use std::io::{Read, Write};
+        const REQUEST_LEN: usize = 32 * 1024;
+        const REPLY_LEN: usize = 12 * 1024;
+        let path = vsock_test_socket("text");
+        let _ = std::fs::remove_file(&path);
+        let peer = fake_vsock_peer(&path, |line, s| {
             assert_eq!(&line, b"connect 1024\n");
-            s.write_all(b"OK 52\n").unwrap();
-            let mut b = [0; 4];
-            s.read_exact(&mut b).unwrap();
-            assert_eq!(&b, b"ping");
-            s.write_all(b"pong").unwrap();
+            s.write_all(b"OK ").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            s.write_all(b"52\n").unwrap();
+            let mut request = vec![0u8; REQUEST_LEN];
+            s.read_exact(&mut request).unwrap();
+            assert!(
+                request
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| *b == payload_byte(i))
+            );
+            let half = REPLY_LEN / 2;
+            s.write_all(&vec![b'a'; half]).unwrap();
+            s.write_all(&vec![b'b'; REPLY_LEN - half]).unwrap();
+        });
+        let d = VsockDialer::new(path.clone(), 1024);
+        let mut s = micro_rpc::ByteStreamDialer::dial(
+            &d,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        use micro_rpc::ByteStream;
+        s.set_deadline(std::time::Instant::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        let request: Vec<u8> = (0..REQUEST_LEN).map(payload_byte).collect();
+        s.write_all(&request).unwrap();
+        let mut reply = vec![0u8; REPLY_LEN];
+        s.read_exact(&mut reply).unwrap();
+        assert!(reply[..REPLY_LEN / 2].iter().all(|b| *b == b'a'));
+        assert!(reply[REPLY_LEN / 2..].iter().all(|b| *b == b'b'));
+        peer.join().unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // (b) A peer that closes before any reply line: the dial fails with
+    // ConnectionReset and the message names the port (the likely causes:
+    // the guest agent is not listening on it, or Firecracker closed the
+    // connection).
+    #[cfg(unix)]
+    #[test]
+    fn vsock_dial_eof_before_reply_is_connection_reset_naming_the_port() {
+        let path = vsock_test_socket("eof");
+        let _ = std::fs::remove_file(&path);
+        let peer = fake_vsock_peer(&path, |line, _s| {
+            assert_eq!(&line, b"connect 1024\n");
+        });
+        let d = VsockDialer::new(path.clone(), 1024);
+        let error = micro_rpc::ByteStreamDialer::dial(
+            &d,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .err()
+        .expect("dial must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(
+            error.to_string().contains("not listening on port 1024"),
+            "{error}"
+        );
+        peer.join().unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // (c) Any reply line that is not exactly `OK <decimal u32>` is refused
+    // with InvalidData quoting the line — including a line that never
+    // terminates within 64 bytes.
+    #[cfg(unix)]
+    #[test]
+    fn vsock_dial_refuses_lines_that_are_not_ok_decimal_port() {
+        use std::io::Write;
+        let err_path = vsock_test_socket("err-line");
+        let _ = std::fs::remove_file(&err_path);
+        let err_peer = fake_vsock_peer(&err_path, |line, s| {
+            assert_eq!(&line, b"connect 1024\n");
+            s.write_all(b"ERR nope\n").unwrap();
+        });
+        let d = VsockDialer::new(err_path.clone(), 1024);
+        let error = micro_rpc::ByteStreamDialer::dial(
+            &d,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .err()
+        .expect("dial must fail");
+        err_peer.join().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("ERR nope"), "{error}");
+        let _ = std::fs::remove_file(err_path);
+
+        let long_path = vsock_test_socket("long-line");
+        let _ = std::fs::remove_file(&long_path);
+        let long_peer = fake_vsock_peer(&long_path, |line, s| {
+            assert_eq!(&line, b"connect 1024\n");
+            s.write_all(&[b'A'; 70]).unwrap();
+        });
+        let d = VsockDialer::new(long_path.clone(), 1024);
+        let error = micro_rpc::ByteStreamDialer::dial(
+            &d,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .err()
+        .expect("dial must fail");
+        long_peer.join().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("64 bytes"), "{error}");
+        let _ = std::fs::remove_file(long_path);
+    }
+
+    // (d) A peer that accepts but never answers: the dial fails with
+    // TimedOut under a short deadline, never an unbounded block (the fake
+    // peer thread outlives the test by at most its own sleep).
+    #[cfg(unix)]
+    #[test]
+    fn vsock_dial_times_out_when_the_peer_never_answers() {
+        let path = vsock_test_socket("silent");
+        let _ = std::fs::remove_file(&path);
+        let _peer = fake_vsock_peer(&path, |line, _s| {
+            assert_eq!(&line, b"connect 1024\n");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+        let d = VsockDialer::new(path.clone(), 1024);
+        let error = micro_rpc::ByteStreamDialer::dial(
+            &d,
+            std::time::Instant::now() + std::time::Duration::from_millis(300),
+        )
+        .err()
+        .expect("dial must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("vsock dial deadline"), "{error}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    // (e) The request port appears in the line verbatim — a dialer bound
+    // to a port other than 1024 sends exactly `connect <that port>\n`.
+    #[cfg(unix)]
+    #[test]
+    fn vsock_dial_request_line_carries_the_dialed_port_verbatim() {
+        use std::io::Write;
+        let path = vsock_test_socket("port");
+        let _ = std::fs::remove_file(&path);
+        let peer = fake_vsock_peer(&path, |line, s| {
+            assert_eq!(&line, b"connect 7654\n");
+            s.write_all(b"OK 9\n").unwrap();
+        });
+        let d = VsockDialer::new(path.clone(), 7654);
+        let _stream = micro_rpc::ByteStreamDialer::dial(
+            &d,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        peer.join().unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    // (f) After the handshake a peer close surfaces as EOF (`read` yields
+    // 0, `read_exact` an UnexpectedEof error) under an armed deadline —
+    // never a hang.
+    #[cfg(unix)]
+    #[test]
+    fn vsock_stream_peer_close_after_handshake_is_eof_not_a_hang() {
+        use std::io::{Read, Write};
+        let path = vsock_test_socket("close");
+        let _ = std::fs::remove_file(&path);
+        let peer = fake_vsock_peer(&path, |line, s| {
+            assert_eq!(&line, b"connect 1024\n");
+            s.write_all(b"OK 5\n").unwrap();
         });
         let d = VsockDialer::new(path.clone(), 1024);
         let mut s = micro_rpc::ByteStreamDialer::dial(
@@ -4937,14 +5143,14 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         )
         .unwrap();
+        peer.join().unwrap();
         use micro_rpc::ByteStream;
         s.set_deadline(std::time::Instant::now() + std::time::Duration::from_secs(2))
             .unwrap();
-        s.write_all(b"ping").unwrap();
-        let mut b = [0; 4];
-        s.read_exact(&mut b).unwrap();
-        assert_eq!(&b, b"pong");
-        peer.join().unwrap();
+        let mut b = [0u8; 16];
+        assert_eq!(Read::read(&mut s, &mut b).unwrap(), 0);
+        let error = s.read_exact(&mut b).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
         let _ = std::fs::remove_file(path);
     }
 }
