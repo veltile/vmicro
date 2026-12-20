@@ -346,7 +346,9 @@ impl Iterator for Accepted<'_> {
             let stream = match self.listener.accept() {
                 Ok(stream) => stream,
                 Err(error) => {
-                    eprintln!("vmagent: vsock accept failed: {error} (continuing)");
+                    pid1::log_start_failure(format_args!(
+                        "vmagent: vsock accept failed: {error} (continuing)"
+                    ));
                     // A persistent failure (EMFILE, a bad listener fd) must
                     // not spin the loop at full CPU and starve the workload:
                     // back off like the dial mode does between attempts.
@@ -357,9 +359,9 @@ impl Iterator for Accepted<'_> {
             match stream.try_clone() {
                 Ok(reader) => return Some((reader, stream)),
                 Err(error) => {
-                    eprintln!(
+                    pid1::log_start_failure(format_args!(
                         "vmagent: cannot duplicate the vsock connection: {error} (continuing)"
-                    );
+                    ));
                     std::thread::sleep(vsock::RETRY_INTERVAL);
                 }
             }
@@ -442,7 +444,9 @@ fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
     };
     let permissions = std::fs::Permissions::from_mode(0o600);
     if let Err(error) = std::fs::set_permissions(path, permissions) {
-        eprintln!("vmagent: cannot chmod {path:?}: {error} (continuing)");
+        pid1::log_start_failure(format_args!(
+            "vmagent: cannot chmod {path:?}: {error} (continuing)"
+        ));
     }
     for stream in listener.incoming() {
         match stream {
@@ -460,7 +464,9 @@ fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
                     serve_stream(&agent, &mut reader, &mut writer);
                 });
             }
-            Err(error) => eprintln!("vmagent: accept failed: {error} (continuing)"),
+            Err(error) => pid1::log_start_failure(format_args!(
+                "vmagent: accept failed: {error} (continuing)"
+            )),
         }
     }
     let _ = std::fs::remove_file(path);

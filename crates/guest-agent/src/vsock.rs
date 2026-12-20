@@ -31,7 +31,7 @@
 //! compiled and unit-tested on every unix host. No other platform dials
 //! AF_VSOCK at runtime (`SUPPORTED` is false there).
 
-use crate::{Agent, serve_stream};
+use crate::{Agent, pid1, serve_stream};
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -177,11 +177,14 @@ pub fn connect(cid: u32, port: u32) -> io::Result<UnixStream> {
             Err(error) => {
                 if !logged_first {
                     logged_first = true;
-                    eprintln!(
+                    // The dial-retry notice is on the PID-1 startup path
+                    // (before the first successful connect), so it must
+                    // not depend on a working stderr.
+                    pid1::log_start_failure(format_args!(
                         "vmagent: vsock CID {cid} port {port} not answering yet ({error}); \
                          retrying every {:?} for up to {:?}",
                         RETRY_INTERVAL, CONNECT_BUDGET
-                    );
+                    ));
                 }
                 last = Some(error);
             }
