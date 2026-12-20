@@ -3990,8 +3990,8 @@ fn resume_chain_provably_retired(
     false
 }
 
-/// The VZ helper's terminal checkpoint payload. Only the macOS VZ finish
-/// path consumes it; Linux Firecracker records carry no helper terminal.
+/// The VZ helper's terminal checkpoint. Schema 1 remains readable, but
+/// legacy records without explicit provider state cannot mint a new receipt.
 #[cfg(not(target_os = "linux"))]
 #[derive(serde::Deserialize)]
 struct VzTerminalEvent {
@@ -4000,42 +4000,74 @@ struct VzTerminalEvent {
     generation: Option<String>,
     attempt_id: Option<String>,
     monotonic_ns: u64,
-    stop_reason: String,
+    stop_reason: VzTerminalReason,
     spawn_claim_id: Option<String>,
     flush_outcome: String,
+    provider_state: Option<VzTerminalProviderState>,
 }
 
-/// Decode and identity-check the helper terminal event for this instance.
-/// `Ok(false)` means the evidence is absent — never treat it as proof of a
-/// stop (D3 keeps this honest: absence refuses the finish).
 #[cfg(not(target_os = "linux"))]
-fn validate_vz_terminal_event(
+#[derive(serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum VzTerminalReason {
+    Requested,
+    Stopped,
+    HelperExit,
+    Unknown,
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum VzTerminalProviderState {
+    Stopped,
+    Unknown,
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq)]
+enum VzTerminalProof {
+    Missing,
+    HistoricalOnly,
+    UnexpectedStop,
+    ObservedRequestedStop,
+}
+
+/// Decode and identity-check terminal evidence. A historical helper event
+/// might corroborate that the helper exited; it is never promoted into a
+/// new successful checked-stop receipt. Exact historical *runner receipts*
+/// are still read/acknowledged by stop_absent_attempt.
+#[cfg(not(target_os = "linux"))]
+fn read_vz_terminal_proof(
     name: &str,
     instance: &Instance,
     paths: &ResolvedPaths,
-) -> Result<bool, String> {
+) -> Result<VzTerminalProof, String> {
     let path = evidence_path(
         &paths.state_dir,
         "terminals",
         name,
         instance.attempt_id.as_deref(),
     )?;
-    let event: VzTerminalEvent = match evidence_bytes(&path)? {
-        Some(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|error| format!("invalid helper terminal proof: {error}"))?,
+    let (event, legacy_path): (VzTerminalEvent, bool) = match evidence_bytes(&path)? {
+        Some(bytes) => (
+            serde_json::from_slice(&bytes)
+                .map_err(|error| format!("invalid helper terminal proof: {error}"))?,
+            false,
+        ),
         None if instance.attempt_id.is_some() => {
             let legacy = evidence_path(&paths.state_dir, "terminals", name, None)?;
             let Some(bytes) = evidence_bytes(&legacy)? else {
-                return Ok(false);
+                return Ok(VzTerminalProof::Missing);
             };
             let legacy: VzTerminalEvent = serde_json::from_slice(&bytes)
                 .map_err(|error| format!("invalid legacy helper terminal proof: {error}"))?;
             if legacy.attempt_id != instance.attempt_id {
-                return Ok(false);
+                return Ok(VzTerminalProof::Missing);
             }
-            legacy
+            (legacy, true)
         }
-        None => return Ok(false),
+        None => return Ok(VzTerminalProof::Missing),
     };
     if event.schema != 1
         || event.name != name
@@ -4043,12 +4075,17 @@ fn validate_vz_terminal_event(
         || event.attempt_id != instance.attempt_id
         || event.generation != instance.generation
         || event.spawn_claim_id != instance.spawn_claim_id
-        || event.stop_reason.is_empty()
         || !["unknown", "confirmed", "skipped"].contains(&event.flush_outcome.as_str())
     {
         return Err("helper terminal proof identity or fields mismatch".into());
     }
-    Ok(true)
+    if event.stop_reason != VzTerminalReason::Requested {
+        return Ok(VzTerminalProof::UnexpectedStop);
+    }
+    if legacy_path || event.provider_state != Some(VzTerminalProviderState::Stopped) {
+        return Ok(VzTerminalProof::HistoricalOnly);
+    }
+    Ok(VzTerminalProof::ObservedRequestedStop)
 }
 
 /// The Hyper-V PowerShell executable: the `hyperv_powershell` config key
@@ -4528,21 +4565,30 @@ fn finish_confirmed_dead(
             eprintln!("{error}; preserving marker and reservation");
             return 1;
         }
-        // Evidence absence (`Ok(false)`) is a refusal, never a pass: the
-        // finish proceeds only on a positively validated terminal event.
-        match validate_vz_terminal_event(name, instance, paths) {
-            Ok(true) => {}
-            Ok(false) => {
-                eprintln!(
-                    "instance {name}: no terminal evidence from the VZ helper; finish \
-                     refused, preserving marker and reservation"
-                );
-                return 1;
+        let dead =
+            i32::try_from(instance.pid).is_ok_and(|pid| pid > 1 && process_confirmed_dead(pid));
+        if !dead {
+            eprintln!(
+                "instance {name}: exact helper death not independently confirmed; finish refused, preserving marker and reservation"
+            );
+            return 1;
+        }
+        let refusal = match read_vz_terminal_proof(name, instance, paths) {
+            Ok(VzTerminalProof::ObservedRequestedStop) => None,
+            Ok(VzTerminalProof::Missing) => Some("no terminal evidence from the VZ helper".into()),
+            Ok(VzTerminalProof::HistoricalOnly) => Some(
+                "historical VZ terminal evidence has no positive requested provider stop".into(),
+            ),
+            Ok(VzTerminalProof::UnexpectedStop) => {
+                Some("VZ terminal evidence does not describe a requested stop".into())
             }
-            Err(error) => {
-                eprintln!("{error}; preserving marker and reservation");
-                return 1;
-            }
+            Err(error) => Some(error),
+        };
+        if let Some(reason) = refusal {
+            eprintln!(
+                "instance {name}: {reason}; finish refused, preserving marker and reservation"
+            );
+            return 1;
         }
     }
     // A failed payload or namespace sync must not advance runner cleanup.
@@ -5405,7 +5451,7 @@ mod tests {
         let socket = state.join("demo").join("relay.sock");
         std::fs::write(&socket, b"socket placeholder").unwrap();
         let instance = Instance {
-            pid: 4242,
+            pid: i32::MAX as u32,
             socket_path: socket.clone(),
             image: "image".into(),
             created_unix: 1,
@@ -5441,11 +5487,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(state);
     }
 
-    /// D3 positive control: a strictly matching helper terminal event lets
-    /// the finish proceed and clean up.
+    /// New receipt requires an exact requested VZ provider stop, independent
+    /// of legacy terminal events, helpers that failed and signal delivery.
     #[cfg(all(test, unix, not(target_os = "linux")))]
     #[test]
-    fn vz_finish_with_matching_terminal_evidence_cleans_up() {
+    fn vz_finish_requires_requested_positive_provider_state_and_exact_death() {
         let state = std::env::temp_dir().join(format!("vmicro-d3-present-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(state.join("demo")).unwrap();
@@ -5457,8 +5503,8 @@ mod tests {
         let socket = state.join("demo").join("relay.sock");
         std::fs::write(&socket, b"socket placeholder").unwrap();
         let attempt = "0123456789abcdef0123456789abcdef";
-        let instance = Instance {
-            pid: 4242,
+        let mut instance = Instance {
+            pid: i32::MAX as u32,
             socket_path: socket.clone(),
             image: "image".into(),
             created_unix: 1,
@@ -5476,21 +5522,74 @@ mod tests {
         };
         std::fs::write(state.join("demo").join("instance.json"), b"{}").unwrap();
         std::fs::create_dir_all(state.join("terminals").join("demo")).unwrap();
-        std::fs::write(
-            state
-                .join("terminals")
-                .join("demo")
-                .join(format!("{attempt}.json")),
-            serde_json::json!({
-                "schema": 1, "name": "demo", "generation": null,
-                "attempt_id": attempt, "monotonic_ns": 1,
-                "stop_reason": "requested", "spawn_claim_id": null,
-                "flush_outcome": "unknown"
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let scoped = state
+            .join("terminals")
+            .join("demo")
+            .join(format!("{attempt}.json"));
+        let legacy = state.join("terminals").join("demo.json");
+        let mut valid = serde_json::json!({
+            "schema": 1, "name": "demo", "generation": null,
+            "attempt_id": attempt, "monotonic_ns": 1,
+            "stop_reason": "requested", "spawn_claim_id": null,
+            "flush_outcome": "unknown", "provider_state": "stopped"
+        });
         let held = lock_instance_lifecycle(&state, "demo").unwrap();
+        let refused = |instance: &Instance, expected: &str| {
+            assert_eq!(
+                finish_confirmed_dead(
+                    "demo",
+                    &state.join("demo"),
+                    instance,
+                    false,
+                    true,
+                    &paths,
+                    &held
+                ),
+                1,
+                "{expected} must not create a receipt"
+            );
+            assert!(state.join("demo/instance.json").exists());
+            assert!(socket.exists());
+            assert!(!state.join("receipts").exists());
+        };
+        std::fs::write(&legacy, valid.to_string()).unwrap();
+        refused(&instance, "flat legacy evidence for an attempt-bound run");
+        std::fs::remove_file(&legacy).unwrap();
+
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("provider_state");
+        std::fs::write(&scoped, missing.to_string()).unwrap();
+        refused(&instance, "legacy requested/no provider state");
+        for (field, value) in [
+            ("provider_state", serde_json::json!(null)),
+            ("provider_state", serde_json::json!("unknown")),
+            ("provider_state", serde_json::json!("running")),
+            ("stop_reason", serde_json::json!("stopped")),
+            ("stop_reason", serde_json::json!("helper_exit")),
+            ("stop_reason", serde_json::json!("misspelled_exit")),
+            ("name", serde_json::json!("other")),
+            ("generation", serde_json::json!("1234abcd")),
+            (
+                "attempt_id",
+                serde_json::json!("ffffffffffffffffffffffffffffffff"),
+            ),
+            (
+                "spawn_claim_id",
+                serde_json::json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            ),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = value;
+            std::fs::write(&scoped, bad.to_string()).unwrap();
+            refused(&instance, field);
+        }
+
+        // A provider terminal from this helper cannot itself prove death.
+        valid["flush_outcome"] = serde_json::json!("confirmed");
+        std::fs::write(&scoped, valid.to_string()).unwrap();
+        instance.pid = std::process::id();
+        refused(&instance, "the recorded process is still alive");
+        instance.pid = i32::MAX as u32;
         let code = finish_confirmed_dead(
             "demo",
             &state.join("demo"),
@@ -5511,6 +5610,13 @@ mod tests {
         assert!(
             !socket.exists(),
             "a positively evidenced finish removes the socket"
+        );
+        let receipt = super::read_exact_receipt("demo", attempt, &paths)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            receipt.flush, "skipped",
+            "only the runner can prove a flush"
         );
         let _ = std::fs::remove_dir_all(state);
     }

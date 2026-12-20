@@ -243,6 +243,7 @@ while True:
             "attempt_id": record.get("attempt_id").cloned().unwrap_or(json!(null)),
             "monotonic_ns": 1,
             "stop_reason": "requested",
+            "provider_state": "stopped",
             "spawn_claim_id": record.get("spawn_claim_id").cloned().unwrap_or(json!(null)),
             "flush_outcome": "unknown",
         });
@@ -412,7 +413,7 @@ if spec['intent'] in ('create', 'resume'):
         terminal = {
             'schema': 1, 'name': name, 'generation': spec['generation'],
             'attempt_id': spec['attempt_id'], 'monotonic_ns': 1,
-            'stop_reason': 'requested', 'flush_outcome': 'unknown'
+            'stop_reason': 'requested', 'provider_state': 'stopped', 'flush_outcome': 'unknown'
         }
         json.dump(terminal, open(os.path.join(terminal_dir, spec['attempt_id'] + '.json'), 'w'))
 PY
@@ -460,7 +461,7 @@ if spec['intent'] in ('create', 'resume'):
         terminal = {
             'schema': 1, 'name': name, 'generation': spec['generation'],
             'attempt_id': spec['attempt_id'], 'monotonic_ns': 1,
-            'stop_reason': 'requested', 'flush_outcome': 'unknown'
+            'stop_reason': 'requested', 'provider_state': 'stopped', 'flush_outcome': 'unknown'
         }
         json.dump(terminal, open(os.path.join(terminal_dir, spec['attempt_id'] + '.json'), 'w'))
 PY
@@ -2261,7 +2262,7 @@ def finish(*_):
     terminal = {
         "schema": 1, "name": "self-cleanup", "generation": "1234abcd",
         "attempt_id": None, "monotonic_ns": time.monotonic_ns(),
-        "stop_reason": "stopped", "flush_outcome": "unknown"
+        "stop_reason": "requested", "provider_state": "stopped", "flush_outcome": "unknown"
     }
     with open(sys.argv[2], "w") as event:
         json.dump(terminal, event)
