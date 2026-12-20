@@ -512,7 +512,12 @@ generation and disk. A resume requires a fresh attempt and an absent runtime
 marker and reservation. The VZ helper rechecks the receipt and the named
 overlay while holding the same lifecycle lock used for its new claim.
 The reference never grants stop or purge; the current reference can
-veto purge using a historical exact receipt. A modern purge with an absent
+veto purge using a historical exact receipt. A retained pointer whose chain
+the purge journal records as the name's completed retirement — owner,
+generation, attempt and disk equal to the pointed-to receipt — does not
+block the next lifecycle of the name: its first stop checkpoint proceeds
+and republishes the pointer for the new attempt. A pointer to any other
+binding still refuses the stop checkpoint unchanged. A modern purge with an absent
 marker also refuses while a reservation is outstanding. Existing flat `<root>/receipts/<name>.json` files remain in place.
 They may prove their recorded exact attempt; without an attempt they are
 generation-only legacy evidence. A partial modern publication cannot fall
