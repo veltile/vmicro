@@ -2204,9 +2204,9 @@ fn classify_proc_roots(jail: DirectoryId) -> std::io::Result<(Vec<u32>, Option<u
 /// jail. Used by the purge-time in-use refusal (defense in depth behind
 /// the stop receipts): a jail root that cannot be stat-ed and an
 /// unreadable /proc are errors here; pids whose root cannot be stat-ed
-/// are invisible here (defense in depth behind the stop receipts) —
-/// never an empty jail on that account alone. The spawn guard's sweep
-/// ([`sweep_jail`]) fails closed on unreadable roots instead.
+/// are invisible here — never an empty jail on that account alone. The
+/// spawn guard's sweep ([`sweep_jail`]) fails closed on unreadable roots
+/// instead.
 #[cfg(target_os = "linux")]
 fn pids_chrooted_into(jail_root_canonical: &Path) -> std::io::Result<Vec<u32>> {
     Ok(classify_proc_roots(directory_id(jail_root_canonical)?)?.0)
