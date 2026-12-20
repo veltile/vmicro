@@ -2419,7 +2419,6 @@ fn failed_spawn_guard(
     intent: &str,
     created: &CreatedArtifacts,
     layout: &FirecrackerLayout,
-    api_socket: &Path,
     jailer_started: bool,
     uid: u32,
     gid: u32,
@@ -2431,14 +2430,14 @@ fn failed_spawn_guard(
         // When the API socket already answers, the identified VMM goes
         // first: the peer credentials prove which process it is, and a
         // signed signal beats a blind sweep.
+        let api_socket = &layout.api_socket;
         if probe_api_socket(api_socket) == ApiProbe::Answering {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             if let Ok(identity) =
                 resolve_vmm_identity(api_socket, &layout.jail_root, uid, gid, deadline)
+                && !terminate_vmm(identity.pid)
             {
-                if !terminate_vmm(identity.pid) {
-                    blocking_pid = Some(identity.pid);
-                }
+                blocking_pid = Some(identity.pid);
             }
         }
         // Then ALWAYS sweep /proc: the attempt directory was created
@@ -2936,7 +2935,6 @@ pub fn spawn(
             &spec.intent,
             &created,
             &layout,
-            &layout.api_socket,
             jailer_started,
             uid,
             gid,

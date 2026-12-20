@@ -426,7 +426,7 @@ exit 0
 /// The same contract as `ownership_fake_helper`, but the create branch
 /// records the attempt id as the attached disk identity, so consecutive
 /// lifecycles of one name mint distinct disks.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn attempt_disk_fake_helper(root: &std::path::Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let helper = root.join("attempt-disk-helper.sh");
@@ -2827,6 +2827,9 @@ fn modern_bound_guest_operations_reuse_the_existing_lifecycle_lock() {
         String::from_utf8_lossy(&refused.stderr).contains("cannot hold existing lifecycle lock")
     );
     assert!(refused.stdout.is_empty());
+    // A parallel test may fork before exec closes its inherited descriptor.
+    // Explicitly release the flock before asserting that readers are admitted.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
     drop(lock);
     assert_eq!(stats()["status"], "unsupported");
     let admitted = exec();

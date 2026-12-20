@@ -44,8 +44,8 @@ jobs:
       - run: typos
 
   test-macos:
-    name: tests + inventory (macos-14, aarch64)
-    runs-on: macos-14
+    name: tests + inventory (macos-15, aarch64)
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
@@ -59,7 +59,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: test-log-macos-14
+          name: test-log-macos-15
           path: test-log.txt
           if-no-files-found: error
           retention-days: 7

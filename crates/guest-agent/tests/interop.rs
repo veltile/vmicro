@@ -9,6 +9,7 @@
 #![cfg(unix)]
 
 use micro_rpc::{ExecLimits, SerialRpcClient, UnixSocketDialer};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,26 +53,40 @@ impl VmAgent {
             root,
             stderr_path,
         };
+        // bind can publish the socket before listen. Keep the existing
+        // startup budget and retry only the readiness PING during that gap.
+        let probe = agent.client();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while std::time::Instant::now() < deadline {
-            if socket.exists() {
-                return agent;
-            }
+        loop {
             if let Ok(Some(status)) = agent.child.try_wait() {
                 panic!(
-                    "vmagent exited ({status}) before binding {}:\n{}",
+                    "vmagent exited ({status}) before serving {}:\n{}",
                     socket.display(),
                     agent.stderr_tail()
                 );
             }
-            std::thread::sleep(Duration::from_millis(10));
+            match probe.probe(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Ok(()) => return agent,
+                Err(error)
+                    if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                        )
+                    }) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(
+                        Duration::from_millis(10)
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                }
+                Err(error) => panic!(
+                    "vmagent did not answer PING on {}: {error}:\n{}",
+                    socket.display(),
+                    agent.stderr_tail()
+                ),
+            }
         }
-        let status = agent.child.try_wait().ok().flatten();
-        panic!(
-            "vmagent socket did not appear (status: {:?}):\n{}",
-            status,
-            agent.stderr_tail()
-        )
     }
 
     fn stderr_tail(&self) -> String {
