@@ -1637,12 +1637,23 @@ pub fn resolve_launch_tools(
 }
 
 /// The outcome of one successful Firecracker spawn: the long-lived VMM
-/// process identity plus the guest control socket for this attempt.
+/// process identity plus the guest control socket for this attempt, and
+/// everything the supervisor's failure guard needs to stop and remove
+/// the attempt when a LATER supervisor step — the instance directory,
+/// the record write, the identity re-verification — fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnedVmm {
     pub pid: u32,
     pub proc_start: u64,
     pub vsock_socket: PathBuf,
+    /// This attempt's jail directory (`<state>/<exec>/<jail id>`).
+    pub attempt_dir: PathBuf,
+    /// `<attempt_dir>/root`: what the /proc sweep matches against.
+    pub jail_root: PathBuf,
+    /// What this spawn created (the `create`-only files plus the attempt
+    /// directory for a `create`; the attempt directory alone for a
+    /// `resume`).
+    pub created: CreatedArtifacts,
 }
 
 /// What one spawn attempt created so far. The failure guard removes
@@ -2040,6 +2051,64 @@ fn failed_spawn_guard(
     error
 }
 
+/// The message for a failure of the supervisor AFTER the provider spawn
+/// returned: names what failed, then how the started VMM was disposed of
+/// — stopped with its jail removed (the guard's Remove verdict), or the
+/// jail kept with the pid (or "an unreadable process") that could not be
+/// provably stopped. Pure: the wording is table-tested on every host.
+pub fn supervisor_failure_message(what: &str, decision: GuardDecision) -> String {
+    match decision {
+        GuardDecision::Remove => format!(
+            "{what}; the started VMM was stopped and its jail was removed; \
+             no instance record was kept"
+        ),
+        GuardDecision::Keep { pid: Some(pid) } => format!(
+            "{what}; the started VMM (pid {pid}) was not provably stopped and the \
+             jail was kept; no instance record was kept"
+        ),
+        GuardDecision::Keep { pid: None } => format!(
+            "{what}; an unreadable process was not provably stopped and the jail \
+             was kept; no instance record was kept"
+        ),
+    }
+}
+
+/// The supervisor's cleanup for a failure AFTER the provider spawn
+/// returned: stop the recorded provider pid first, then the same
+/// fail-closed /proc sweep, then remove exactly the recorded artifacts
+/// per the guard verdict ([`guard_verdict`] with the jailer started —
+/// a VMM was running). Returns the informative message
+/// ([`supervisor_failure_message`]); removal failures are ignored but
+/// NAMED in it. Linux glue only; the decision and its wording are pure
+/// and tested.
+#[cfg(target_os = "linux")]
+pub fn supervisor_spawn_failure(spawned: &SpawnedVmm, intent: &str, what: String) -> String {
+    // The recorded provider identity goes first: a signed signal beats a
+    // blind sweep.
+    terminate_vmm(spawned.pid);
+    // When the sweep cannot name a pid, the recorded one is the name.
+    let verdict = sweep_jail(&spawned.jail_root);
+    let sweep = Some(match verdict {
+        SweepVerdict::Undetermined { pid: None } => SweepVerdict::Undetermined {
+            pid: Some(spawned.pid),
+        },
+        other => other,
+    });
+    let decision = guard_verdict(true, sweep);
+    let mut message = supervisor_failure_message(&what, decision.clone());
+    if let GuardDecision::Remove = decision {
+        let plan = failed_spawn_cleanup_plan(intent, &spawned.created);
+        let failures = remove_created_artifacts(&plan, spawned.created.attempt_dir.as_deref());
+        if !failures.is_empty() {
+            message.push_str(&format!(
+                "; cleanup could not remove {}",
+                failures.join("; ")
+            ));
+        }
+    }
+    message
+}
+
 /// The preflight verdict for a jailer running with its own stdio: a
 /// jailer that exits non-zero before daemonizing never produces a VMM,
 /// so the typed error carries the first bytes of its log and the failure
@@ -2371,6 +2440,9 @@ pub fn spawn(
             pid: identity.pid,
             proc_start: identity.proc_start,
             vsock_socket: vsock,
+            attempt_dir: layout.attempt_dir.clone(),
+            jail_root: layout.jail_root.clone(),
+            created: created.clone(),
         })
     })();
     match outcome {

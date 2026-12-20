@@ -1951,64 +1951,65 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
     match result {
         Ok(spawned) => {
             let dir = paths.state_dir.join(&spec.name);
-            if let Err(e) = std::fs::create_dir_all(&dir) {
-                eprintln!("spawn: state directory: {e}");
-                return 2;
-            }
-            let instance = Instance {
-                pid: spawned.pid,
-                socket_path: spawned.vsock_socket.clone(),
-                image: kernel.parent().unwrap_or(&kernel).display().to_string(),
-                created_unix: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-                generation: Some(generation),
-                attempt_id: Some(attempt_id),
-                disk_id: Some(disk_id),
-                spawn_claim_id: None,
-                service_id: None,
-                hyperv_vmid: None,
-                owner_run_id: spec.owner_run_id.clone(),
-                proc_start: Some(spawned.proc_start),
-                transport: Some(Transport::Vsock),
-                vsock_cid: Some(cid),
-                forwards: spec.forwards.clone(),
-            };
-            let bytes = match serde_json::to_vec(&instance) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("spawn: write instance registry: {e}");
-                    return 2;
+            // Every failure of the supervisor AFTER the provider spawn
+            // returned runs the same failure guard: the started VMM is
+            // stopped, the jail is swept fail-closed, and the recorded
+            // artifacts are removed per the verdict — never an unmanaged
+            // VM with no record.
+            let recorded = (|| -> Result<(), String> {
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    return Err(format!("state directory: {e}"));
                 }
-            };
-            if let Err(e) = std::fs::write(dir.join("instance.json"), &bytes) {
-                eprintln!("spawn: write instance registry: {e}");
-                return 2;
+                let instance = Instance {
+                    pid: spawned.pid,
+                    socket_path: spawned.vsock_socket.clone(),
+                    image: kernel.parent().unwrap_or(&kernel).display().to_string(),
+                    created_unix: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                    generation: Some(generation),
+                    attempt_id: Some(attempt_id),
+                    disk_id: Some(disk_id),
+                    spawn_claim_id: None,
+                    service_id: None,
+                    hyperv_vmid: None,
+                    owner_run_id: spec.owner_run_id.clone(),
+                    proc_start: Some(spawned.proc_start),
+                    transport: Some(Transport::Vsock),
+                    vsock_cid: Some(cid),
+                    forwards: spec.forwards.clone(),
+                };
+                let bytes = serde_json::to_vec(&instance)
+                    .map_err(|e| format!("write instance registry: {e}"))?;
+                std::fs::write(dir.join("instance.json"), &bytes)
+                    .map_err(|e| format!("write instance registry: {e}"))?;
+                // The recorded identity must re-derive immediately after the
+                // record exists: the same start token must still answer for the
+                // recorded pid, or this spawn fails and the started VMM is
+                // cleaned up instead of leaking an unmanaged provider.
+                let verified = instance.proc_start.is_some()
+                    && process_start_token(spawned.pid) == instance.proc_start
+                    && non_running_process_state(spawned.pid).is_none();
+                if !verified {
+                    return Err("recorded provider identity failed verification".into());
+                }
+                Ok(())
+            })();
+            match recorded {
+                Ok(()) => 0,
+                Err(what) => {
+                    // No instance record survives a failed spawn — not
+                    // even a partial one; the jail removal takes the
+                    // vsock socket with it.
+                    let _ = std::fs::remove_file(dir.join("instance.json"));
+                    eprintln!(
+                        "spawn: {}",
+                        firecracker::supervisor_spawn_failure(&spawned, &spec.intent, what)
+                    );
+                    2
+                }
             }
-            // The recorded identity must re-derive immediately after the
-            // record exists: the same start token must still answer for the
-            // recorded pid, or this spawn fails and the started VMM is
-            // cleaned up instead of leaking an unmanaged provider.
-            let verified = instance.proc_start.is_some()
-                && process_start_token(spawned.pid) == instance.proc_start
-                && non_running_process_state(spawned.pid).is_none();
-            if !verified {
-                let terminated = firecracker::terminate_vmm(spawned.pid);
-                let _ = std::fs::remove_file(dir.join("instance.json"));
-                let _ = std::fs::remove_file(&spawned.vsock_socket);
-                eprintln!(
-                    "spawn: recorded provider identity failed verification; the started VMM \
-                     was {} and no instance record was kept",
-                    if terminated {
-                        "stopped"
-                    } else {
-                        "not provably stopped"
-                    }
-                );
-                return 2;
-            }
-            0
         }
         Err(e) => {
             eprintln!("spawn: {e}");
@@ -5562,6 +5563,32 @@ mod tests {
         assert_eq!(
             jail_short_id("0000000199a7b3c4d5e6f7a8"),
             "5c105b804f0f5b45"
+        );
+    }
+
+    /// G4: a supervisor failure after the provider spawn returned runs
+    /// the same failure guard; the message names what failed and how the
+    /// started VMM was disposed of — stopped with its jail removed, or
+    /// the jail kept with the pid (or "an unreadable process") that could
+    /// not be provably stopped — and never keeps an instance record.
+    #[test]
+    fn supervisor_failure_message_names_what_failed_and_the_vmm_disposition() {
+        use crate::firecracker::{GuardDecision, supervisor_failure_message};
+        let what = "state directory: No space left on device";
+        assert_eq!(
+            supervisor_failure_message(what, GuardDecision::Remove),
+            "state directory: No space left on device; the started VMM was stopped and \
+             its jail was removed; no instance record was kept"
+        );
+        assert_eq!(
+            supervisor_failure_message(what, GuardDecision::Keep { pid: Some(4242) }),
+            "state directory: No space left on device; the started VMM (pid 4242) was \
+             not provably stopped and the jail was kept; no instance record was kept"
+        );
+        assert_eq!(
+            supervisor_failure_message(what, GuardDecision::Keep { pid: None }),
+            "state directory: No space left on device; an unreadable process was not \
+             provably stopped and the jail was kept; no instance record was kept"
         );
     }
 
