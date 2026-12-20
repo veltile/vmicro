@@ -75,6 +75,14 @@
 //!   reading, so nothing can desynchronize, and only its SIGTERM handler
 //!   ends it); per-connection modes drop the connection.
 //!
+//! Argument parsing never ends a PID-1 agent either: a usage error or
+//! `-h`/`--help` logs the usage text through the panic-free
+//! `pid1::log_line` (never `println!`) and parks, exactly like a
+//! transport end (`pid1::usage_end_decision`) — a cmdline typo must not
+//! kill the VM. At parse time the PID-1 hardening is not installed yet,
+//! so that park is a plain sleep loop; the host stopping the VM reclaims
+//! it.
+//!
 //! # Policy deltas vs the reference relay (fail-closed)
 //!
 //! - The `COPY_IN` request carries no allow-hidden flag byte, so vmagent
