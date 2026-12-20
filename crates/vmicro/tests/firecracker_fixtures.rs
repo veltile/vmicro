@@ -157,7 +157,9 @@ fn staged_jail_passes_access_verification_for_the_vmm_identity() {
             .map_err(|e| e.to_string())
             .map(|bytes| format!("sha256-fixture:{}", bytes.len()))
     };
-    firecracker::prepare_jail_dirs(&layout).unwrap();
+    let mut created = firecracker::CreatedArtifacts::default();
+    firecracker::create_attempt_dir_exclusively(&layout, &mut created).unwrap();
+    firecracker::prepare_jail_skeleton(&layout).unwrap();
     for (pin, staged_name) in &pins {
         firecracker::stage_bundle_asset(pin, &layout.jail_root.join(staged_name), &digest).unwrap();
     }

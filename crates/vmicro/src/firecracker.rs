@@ -1162,15 +1162,20 @@ fn set_file_mode(path: &Path, mode: u32) -> Result<(), String> {
         .map_err(|error| format!("cannot set mode {mode:o} on {}: {error}", path.display()))
 }
 
-/// Create the jail directory skeleton with fixed 0755 modes: the VMM's
-/// uid must traverse every level below the state root, whatever the
-/// caller's umask is. The attempt directory is created EXCLUSIVELY
-/// (`create_dir`): a jail is never reused, so an existing directory is
-/// the typed `firecracker_jail_already_exists` refusal, never a merge
-/// into someone else's jail — this closes the check-then-act race of a
-/// separate existence check.
+/// Create the attempt directory EXCLUSIVELY (`create_dir`): a jail is
+/// never reused, so an existing directory is the typed
+/// `firecracker_jail_already_exists` refusal, never a merge into someone
+/// else's jail — this closes the check-then-act race of a separate
+/// existence check. The directory is recorded in `created` the moment
+/// the create succeeds: from that moment it is a guarded artifact, so a
+/// failure of any later step — including the rest of the jail skeleton —
+/// goes through the failure guard instead of leaving the state root
+/// bricked with an attempt directory every retry refuses on.
 #[cfg(unix)]
-pub fn prepare_jail_dirs(layout: &FirecrackerLayout) -> Result<(), String> {
+pub fn create_attempt_dir_exclusively(
+    layout: &FirecrackerLayout,
+    created: &mut CreatedArtifacts,
+) -> Result<(), String> {
     let exec_dir = layout
         .attempt_dir
         .parent()
@@ -1196,6 +1201,17 @@ pub fn prepare_jail_dirs(layout: &FirecrackerLayout) -> Result<(), String> {
             )
         }
     })?;
+    created.attempt_dir = Some(layout.attempt_dir.clone());
+    Ok(())
+}
+
+/// The rest of the jail skeleton with fixed 0755 modes: the attempt
+/// directory itself, then `root`, `run` and `dev` — the VMM's uid must
+/// traverse every level below the state root, whatever the caller's
+/// umask is. Runs AFTER [`create_attempt_dir_exclusively`], inside the
+/// guard: an error here cleans the attempt directory it finds recorded.
+#[cfg(unix)]
+pub fn prepare_jail_skeleton(layout: &FirecrackerLayout) -> Result<(), String> {
     set_file_mode(&layout.attempt_dir, 0o755)?;
     for dir in [
         layout.jail_root.clone(),
@@ -2220,14 +2236,12 @@ pub fn spawn(
     } else {
         open_workspace_disk(&workspace, &metadata, &identity)?;
     }
-    // (2) the jail skeleton; the attempt directory is created EXCLUSIVELY
-    // (`create_dir`), so the never-reused rule is atomic against races.
-    prepare_jail_dirs(&layout)?;
-    // (3) from here the failure guard runs on ANY failure: it stops what
+    // (2) from here the failure guard runs on ANY failure: it stops what
     // the jailer may have left in this jail and removes what this spawn
-    // created, so the same command can be retried.
+    // created, so the same command can be retried. Everything the guard
+    // may have to remove is recorded up front; the attempt directory
+    // itself is recorded the moment its exclusive create succeeds.
     let mut created = CreatedArtifacts {
-        attempt_dir: Some(layout.attempt_dir.clone()),
         instance_dir: Some(instance_dir),
         ..Default::default()
     };
@@ -2238,6 +2252,12 @@ pub fn spawn(
     }
     let mut jailer_started = false;
     let outcome = (|| -> Result<SpawnedVmm, String> {
+        // The attempt directory is created EXCLUSIVELY (`create_dir`) —
+        // the never-reused rule stays atomic against races — and is a
+        // guarded artifact from that moment, so a failure of the
+        // skeleton below (an ENOSPC, a mode) cannot leave it behind.
+        create_attempt_dir_exclusively(&layout, &mut created)?;
+        prepare_jail_skeleton(&layout)?;
         // (4) the workspace create/mkfs. Generation-suffixed working
         // files: two generations of one name never share (or destroy)
         // each other's disks.
@@ -3086,6 +3106,51 @@ mod tests {
             drop(listener);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    /// G3: the attempt directory is a guarded artifact from the moment
+    /// its exclusive create succeeds — a refused create records nothing,
+    /// and the skeleton that runs afterwards prepares the attempt
+    /// directory itself plus root/run/dev at the fixed 0755 modes.
+    #[cfg(unix)]
+    #[test]
+    fn attempt_dir_is_guarded_the_moment_its_exclusive_create_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(format!("/tmp/vmicro-fc-arm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = firecracker_layout(&root, "firecracker", "0123456789abcdef").unwrap();
+        let mut created = CreatedArtifacts::default();
+        create_attempt_dir_exclusively(&layout, &mut created).unwrap();
+        assert_eq!(
+            created.attempt_dir.as_deref(),
+            Some(layout.attempt_dir.as_path()),
+            "recorded the moment the create succeeds"
+        );
+        prepare_jail_skeleton(&layout).unwrap();
+        let exec_mode = std::fs::metadata(layout.attempt_dir.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(exec_mode & 0o777, 0o755, "the exec dir mode");
+        for dir in [
+            layout.attempt_dir.clone(),
+            layout.jail_root.clone(),
+            layout.jail_root.join("run"),
+            layout.jail_root.join("dev"),
+        ] {
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{}", dir.display());
+        }
+        // The never-reused rule stays atomic: a second exclusive create
+        // is the typed refusal and records nothing.
+        let mut again = CreatedArtifacts::default();
+        let error = create_attempt_dir_exclusively(&layout, &mut again).unwrap_err();
+        assert!(error.contains("firecracker_jail_already_exists"), "{error}");
+        assert!(
+            again.attempt_dir.is_none(),
+            "a refused create records nothing"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// G2: the sweep fails CLOSED on a root link it cannot read. The
