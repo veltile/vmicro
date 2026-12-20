@@ -309,7 +309,7 @@ and `finished` may be cleaned up.
 `project_flush` is advertised only after a bounded `vz-micro capabilities`
 handshake returns schema version 1 and `owner_generation: true`; it also
 advertises `process_identity`, `disk_id`, and `intent`. Missing or
-legacy helpers report the capability as false; Linux reports false for this
-VZ-specific contract. Reservation removal is generation-scoped: vmicro removes
+legacy helpers report the capability as false. Reservation removal is
+generation-scoped: vmicro removes
 one only when its generation matches the stopped record, or when an absent
 record is paired with the same explicit stop generation.
