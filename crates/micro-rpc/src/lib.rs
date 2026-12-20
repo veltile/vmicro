@@ -473,3 +473,6 @@ fn deadline_after(budget: Duration, message: &'static str) -> Result<Instant> {
         .checked_add(budget)
         .ok_or_else(|| anyhow!(message))
 }
+
+#[cfg(test)]
+mod route_experiment;
