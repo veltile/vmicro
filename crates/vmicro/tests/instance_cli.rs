@@ -219,6 +219,50 @@ while True:
         relay.publish_terminal_checkpoint("test");
         relay
     }
+    fn make_standalone(&self, name: &str) {
+        let path = self.state.join(name).join("instance.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let fields = record.as_object_mut().unwrap();
+        for field in ["owner_run_id", "attempt_id", "spawn_claim_id"] {
+            fields.remove(field);
+        }
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        self.publish_terminal_checkpoint(name);
+    }
+
+    fn publish_committed_claim(&self, name: &str, disk: Option<&str>) {
+        let path = self.state.join(name).join("instance.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(record["generation"].is_string());
+        assert!(record["attempt_id"].is_string());
+        assert!(record["owner_run_id"].is_string());
+        assert!(
+            record["proc_start"]
+                .as_u64()
+                .is_some_and(|birth| birth != 0)
+        );
+        record["spawn_claim_id"] = json!("cccccccccccccccccccccccccccccccc");
+        record["disk_id"] = json!(disk);
+        if let Some(disk) = disk {
+            std::fs::write(
+                self.state.join(name).join("disk.json"),
+                serde_json::to_vec(&json!({"disk_id": disk})).unwrap(),
+            )
+            .unwrap();
+        }
+        assert!(
+            !self
+                .state
+                .join("reservations")
+                .join(format!("{name}.json"))
+                .exists()
+        );
+        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        self.publish_terminal_checkpoint(name);
+    }
+
     fn vmicro(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vmicro"));
         command.env("VMICRO_STATE_DIR", &self.state);
@@ -243,6 +287,7 @@ while True:
             "attempt_id": record.get("attempt_id").cloned().unwrap_or(json!(null)),
             "monotonic_ns": 1,
             "stop_reason": "requested",
+            "provider_state": "stopped",
             "spawn_claim_id": record.get("spawn_claim_id").cloned().unwrap_or(json!(null)),
             "flush_outcome": "unknown",
         });
@@ -400,10 +445,12 @@ if spec['intent'] in ('create', 'resume'):
     if spec['intent'] == 'create':
         disk_id = 'fedcba9876543210fedcba9876543210'
         json.dump({'disk_id': disk_id}, open(os.path.join(directory, 'disk.json'), 'w'))
+    disk = json.load(open(os.path.join(directory, 'disk.json')))['disk_id']
+    claim = spec['attempt_id']  # deterministic test-only claim per attempt
     record = {
         'pid': os.getppid(), 'socket_path': spec['vsock_socket'], 'image': 'fake-image',
         'created_unix': 1, 'generation': spec['generation'], 'attempt_id': spec['attempt_id'],
-        'disk_id': None, 'owner_run_id': spec['owner_run_id'], 'proc_start': None, 'forwards': []
+        'disk_id': disk, 'owner_run_id': spec['owner_run_id'], 'proc_start': 1, 'spawn_claim_id': claim, 'forwards': []
     }
     json.dump(record, open(os.path.join(directory, 'instance.json'), 'w'))
     if spec['attempt_id'] is not None:
@@ -412,7 +459,7 @@ if spec['intent'] in ('create', 'resume'):
         terminal = {
             'schema': 1, 'name': name, 'generation': spec['generation'],
             'attempt_id': spec['attempt_id'], 'monotonic_ns': 1,
-            'stop_reason': 'requested', 'flush_outcome': 'unknown'
+            'stop_reason': 'requested', 'provider_state': 'stopped', 'flush_outcome': 'unknown', 'spawn_claim_id': claim
         }
         json.dump(terminal, open(os.path.join(terminal_dir, spec['attempt_id'] + '.json'), 'w'))
 PY
@@ -448,10 +495,12 @@ if spec['intent'] in ('create', 'resume'):
         overlay_path = os.path.join(directory, 'overlay.img')
         open(overlay_path, 'wb').write(b'overlay')
         os.chmod(overlay_path, 0o600)
+    disk = json.load(open(os.path.join(directory, 'disk.json')))['disk_id']
+    claim = spec['attempt_id']  # deterministic test-only claim per attempt
     record = {
         'pid': os.getppid(), 'socket_path': spec['vsock_socket'], 'image': 'fake-image',
         'created_unix': 1, 'generation': spec['generation'], 'attempt_id': spec['attempt_id'],
-        'disk_id': None, 'owner_run_id': spec['owner_run_id'], 'proc_start': None, 'forwards': []
+        'disk_id': disk, 'owner_run_id': spec['owner_run_id'], 'proc_start': 1, 'spawn_claim_id': claim, 'forwards': []
     }
     json.dump(record, open(os.path.join(directory, 'instance.json'), 'w'))
     if spec['attempt_id'] is not None:
@@ -460,7 +509,7 @@ if spec['intent'] in ('create', 'resume'):
         terminal = {
             'schema': 1, 'name': name, 'generation': spec['generation'],
             'attempt_id': spec['attempt_id'], 'monotonic_ns': 1,
-            'stop_reason': 'requested', 'flush_outcome': 'unknown'
+            'stop_reason': 'requested', 'provider_state': 'stopped', 'flush_outcome': 'unknown', 'spawn_claim_id': claim
         }
         json.dump(terminal, open(os.path.join(terminal_dir, spec['attempt_id'] + '.json'), 'w'))
 PY
@@ -561,6 +610,7 @@ fn bin(name: &str) -> String {
 #[test]
 fn exec_status_stop_and_deadline_contract() {
     let relay = Relay::start();
+    relay.make_standalone("test");
     let status = relay
         .vmicro()
         .args(["status", "--name", "test"])
@@ -658,6 +708,7 @@ fn exec_status_stop_and_deadline_contract() {
 #[test]
 fn stop_with_a_foreign_generation_preserves_the_record() {
     let mut relay = Relay::start();
+    relay.make_standalone("test");
     let record = relay.state.join("test/instance.json");
     let mut data: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
@@ -712,6 +763,7 @@ fn stop_with_a_foreign_generation_preserves_the_record() {
 #[test]
 fn stop_with_matching_generation_removes_socket_and_record() {
     let relay = Relay::start();
+    relay.make_standalone("test");
     let record = relay.state.join("test/instance.json");
     let mut data: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
@@ -739,6 +791,7 @@ fn stop_with_matching_generation_removes_socket_and_record() {
 #[test]
 fn stop_refuses_wrong_process_identity_without_signaling_or_cleanup() {
     let mut relay = Relay::start();
+    relay.make_standalone("test");
     let record = relay.state.join("test/instance.json");
     let mut data: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
@@ -760,6 +813,7 @@ fn stop_refuses_wrong_process_identity_without_signaling_or_cleanup() {
 #[test]
 fn stop_refuses_live_legacy_record_without_process_identity() {
     let mut relay = Relay::start();
+    relay.make_standalone("test");
     let record = relay.state.join("test/instance.json");
     let mut data: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
@@ -781,6 +835,40 @@ fn stop_refuses_live_legacy_record_without_process_identity() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn historical_managed_stop_without_committed_claim_remains_hold() {
+    let mut relay = Relay::start();
+    let marker = relay.state.join("test/instance.json");
+    let before = std::fs::read(&marker).unwrap();
+    let socket = relay.state.join("test/relay.sock");
+    let result = relay
+        .vmicro()
+        .args([
+            "stop",
+            "--name",
+            "test",
+            "--generation",
+            "aaaa1111bbbb",
+            "--attempt",
+            "0123456789abcdef0123456789abcdef",
+            "--owner",
+            "run-1",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("requires a committed claim"),
+        "{:?}",
+        result.stderr
+    );
+    assert!(relay.child.try_wait().unwrap().is_none());
+    assert!(socket.exists());
+    assert_eq!(std::fs::read(&marker).unwrap(), before);
+    assert!(!relay.state.join("receipts/test").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn stop_flush_shim_confirmed_skipped_and_failed_outcomes() {
     let generation = "aaaa1111bbbb";
     let attempt = "0123456789abcdef0123456789abcdef";
@@ -794,6 +882,7 @@ fn stop_flush_shim_confirmed_skipped_and_failed_outcomes() {
     data["attempt_id"] = json!(attempt);
     data["owner_run_id"] = json!(owner);
     std::fs::write(&confirmed_record, serde_json::to_vec(&data).unwrap()).unwrap();
+    confirmed.publish_committed_claim("test", None);
     let output = confirmed
         .vmicro()
         .args([
@@ -834,8 +923,8 @@ fn stop_flush_shim_confirmed_skipped_and_failed_outcomes() {
     data["generation"] = json!(generation);
     data.as_object_mut().unwrap().remove("attempt_id");
     std::fs::write(&skipped_record, serde_json::to_vec(&data).unwrap()).unwrap();
-    // Legacy flat checkpoint for the attempt-less record shape.
-    skipped.publish_terminal_checkpoint("test");
+    // True standalone legacy checkpoint has no owner or attempt.
+    skipped.make_standalone("test");
     let output = skipped
         .vmicro()
         .args(["stop", "--name", "test", "--generation", generation])
@@ -860,6 +949,7 @@ fn stop_flush_shim_confirmed_skipped_and_failed_outcomes() {
     data["attempt_id"] = json!(attempt);
     data["owner_run_id"] = json!(owner);
     std::fs::write(&failed_record, serde_json::to_vec(&data).unwrap()).unwrap();
+    failed.publish_committed_claim("test", None);
     let before = std::fs::read(&failed_record).unwrap();
     let output = failed
         .vmicro()
@@ -950,6 +1040,7 @@ fn absent_record_foreign_reservation_is_preserved() {
 
 #[test]
 fn purge_removes_only_allowlisted_instance_artifacts_after_confirmed_stop() {
+    use std::os::unix::fs::PermissionsExt as _;
     let relay = Relay::start();
     let dir = relay.state.join("test");
     let record = dir.join("instance.json");
@@ -965,6 +1056,12 @@ fn purge_removes_only_allowlisted_instance_artifacts_after_confirmed_stop() {
         br#"{"disk_id":"0123456789abcdef0123456789abcdef","image_digest":"sha256:test"}"#,
     )
     .unwrap();
+    let disk = "0123456789abcdef0123456789abcdef";
+    relay.publish_committed_claim("test", Some(disk));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for path in ["disk.json", "instance.json", "instance.conf", "overlay.img"] {
+        std::fs::set_permissions(dir.join(path), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let result = relay
         .vmicro()
         .args([
@@ -974,7 +1071,11 @@ fn purge_removes_only_allowlisted_instance_artifacts_after_confirmed_stop() {
             "--generation",
             generation,
             "--attempt",
-            "0123456789abcdef0123456789abcdef",
+            disk,
+            "--owner",
+            "run-1",
+            "--disk-id",
+            disk,
         ])
         .output()
         .unwrap();
@@ -1377,6 +1478,7 @@ fn confirmed_finished_stop_writes_receipt() {
         serde_json::to_vec(&json!({"disk_id":disk_id})).unwrap(),
     )
     .unwrap();
+    relay.publish_committed_claim("test", Some(disk_id));
     relay.child.kill().unwrap();
     let _ = relay.child.wait();
     let result = relay
@@ -1389,6 +1491,8 @@ fn confirmed_finished_stop_writes_receipt() {
             generation,
             "--attempt",
             "0123456789abcdef0123456789abcdef",
+            "--owner",
+            "run-1",
         ])
         .output()
         .unwrap();
@@ -1420,13 +1524,14 @@ fn stop_checkpoint_refusal_preserves_metadata_then_a_normal_retry_finishes() {
     let mut relay = Relay::start();
     let generation = "aaaa1111bbbb";
     let attempt = "0123456789abcdef0123456789abcdef";
-    let reservation = relay.reservation("test", generation);
+    relay.publish_committed_claim("test", None);
+    let reservation = relay.state.join("reservations/test.json");
     let marker = relay.state.join("test/instance.json");
     let socket = relay.state.join("test/relay.sock");
     let overlay = relay.state.join("test/overlay.img");
     std::fs::write(&overlay, b"fixture disk").unwrap();
     let marker_before = std::fs::read(&marker).unwrap();
-    let reservation_before = std::fs::read(&reservation).unwrap();
+    assert!(!reservation.exists(), "handoff was already committed");
     let scope = relay.state.join("receipts/test");
     let reference = scope.join("resume.json");
     std::fs::create_dir_all(&reference).unwrap(); // Local mock storage refusal.
@@ -1459,7 +1564,7 @@ fn stop_checkpoint_refusal_preserves_metadata_then_a_normal_retry_finishes() {
     );
     assert!(diagnostic.contains("no runner cleanup"), "{diagnostic}");
     assert_eq!(std::fs::read(&marker).unwrap(), marker_before);
-    assert_eq!(std::fs::read(&reservation).unwrap(), reservation_before);
+    assert!(!reservation.exists());
     assert!(reference.is_dir());
     assert!(socket.exists());
     assert_eq!(std::fs::read(&overlay).unwrap(), b"fixture disk");
@@ -1636,6 +1741,7 @@ fn observed_vz_binding_survives_owned_stop_as_an_exact_receipt() {
 #[test]
 fn confirmed_finished_stop_omits_disk_id_for_legacy_instance() {
     let mut relay = Relay::start();
+    relay.make_standalone("test");
     let generation = "aaaa1111bbbb";
     let record = relay.state.join("test/instance.json");
     let mut data: serde_json::Value =
@@ -2260,8 +2366,8 @@ def finish(*_):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     terminal = {
         "schema": 1, "name": "self-cleanup", "generation": "1234abcd",
-        "attempt_id": None, "monotonic_ns": time.monotonic_ns(),
-        "stop_reason": "stopped", "flush_outcome": "unknown"
+        "attempt_id": None, "spawn_claim_id": "c" * 32, "monotonic_ns": time.monotonic_ns(),
+        "stop_reason": "requested", "provider_state": "stopped", "flush_outcome": "unknown"
     }
     with open(sys.argv[2], "w") as event:
         json.dump(terminal, event)
@@ -2281,7 +2387,7 @@ while True:
         .unwrap();
     let binding = json!({
         "pid": helper.id(), "socket_path": socket, "image": "fake",
-        "created_unix": 1, "generation": "1234abcd",
+        "created_unix": 1, "generation": "1234abcd", "spawn_claim_id": "c".repeat(32),
         "proc_start": fixture_process_start_token(helper.id())
     });
     std::fs::write(&record, serde_json::to_vec(&binding).unwrap()).unwrap();

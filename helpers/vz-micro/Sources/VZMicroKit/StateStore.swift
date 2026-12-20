@@ -44,6 +44,26 @@ public struct InstanceRecord: Codable, Equatable {
     }
 }
 
+extension InstanceRecord {
+    /// The standalone helper stop has only a name, not the managed
+    /// owner/attempt binding. Treat even a partial managed marker as owned.
+    package var permitsStandaloneStopByName: Bool {
+        guard owner_run_id == nil, attempt_id == nil else { return false }
+        func validHex(_ value: String, lengths: ClosedRange<Int>) -> Bool {
+            lengths.contains(value.utf8.count) && value.utf8.allSatisfy {
+                (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+            }
+        }
+        if let generation, !validHex(generation, lengths: 1...64) { return false }
+        if let claim = spawn_claim_id {
+            // Current standalone creates also have a helper reservation
+            // nonce and a generation, but no orchestrator owner/attempt.
+            guard generation != nil, validHex(claim, lengths: 32...32) else { return false }
+        }
+        return true
+    }
+}
+
 /// A pending spawn claim, distinct from the published runtime record and
 /// the persistent disk. Binding is nested deliberately: old readers that
 /// only know the flat generation cannot authorize deletion of this claim.
@@ -79,6 +99,7 @@ public struct SpawnReservation: Codable, Equatable {
 struct TerminalEvent: Codable, Equatable {
     enum FlushOutcome: String, Codable { case confirmed, skipped, unknown }
     enum StopReason: String, Codable { case requested, stopped, helperExit = "helper_exit", unknown }
+    enum ProviderState: String, Codable { case stopped }
     let schema: UInt8
     let name: String
     let generation: String?
@@ -87,6 +108,7 @@ struct TerminalEvent: Codable, Equatable {
     let stop_reason: StopReason
     var spawn_claim_id: String? = nil
     let flush_outcome: FlushOutcome
+    var provider_state: ProviderState? = nil
 }
 
 public enum StateStore {
@@ -257,7 +279,8 @@ public enum StateStore {
         _ event: TerminalEvent, root: URL,
         syncDirectory: (Int32, URL) throws -> Void = syncTerminalDirectory
     ) throws {
-        guard event.schema == 1, event.monotonic_ns > 0 else {
+        guard event.schema == 1, event.monotonic_ns > 0,
+              (event.stop_reason == .requested) == (event.provider_state == .stopped) else {
             throw HelperError.runtime("invalid terminal proof")
         }
         let url = try terminalURL(root: root, name: event.name, attemptID: event.attempt_id)
@@ -266,6 +289,10 @@ public enum StateStore {
                 guard proof.name == event.name, proof.generation == event.generation,
                       proof.attempt_id == event.attempt_id, proof.spawn_claim_id == event.spawn_claim_id else {
                     throw HelperError.runtime("terminal proof belongs to another attempt")
+                }
+                if event.provider_state != nil,
+                   proof.provider_state != event.provider_state || proof.stop_reason != event.stop_reason {
+                    throw HelperError.runtime("cannot upgrade older terminal proof to observed provider stop")
                 }
                 try syncTerminalDescriptor(fd, subject: "payload")
             }

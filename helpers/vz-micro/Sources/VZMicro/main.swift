@@ -214,6 +214,12 @@ enum Helper {
             FileHandle.standardError.write(Data("vz-micro: pending or unknown spawn reservation\n".utf8))
             return ExitCode.generic
         }
+        guard record.permitsStandaloneStopByName else {
+            FileHandle.standardError.write(Data(
+                "vz-micro: managed or ambiguous instance; use the owner-bound vmicro stop path; state preserved\n".utf8
+            ))
+            return ExitCode.generic
+        }
         let identity = StateStore.processIdentity(pid: record.pid, expectedStart: record.proc_start)
         if identity == .unknown {
             FileHandle.standardError.write(Data("vz-micro: process identity is unknown; stop refused and instance metadata preserved\n".utf8))

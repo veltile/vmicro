@@ -198,7 +198,8 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     private let guestDelegate: GuestAcceptDelegate
 
     private var finished = false
-    private var intentionalStop = false
+    private var requestedStopProof = RequestedVZStopProof()
+    private weak var requestedStopMachine: VZVirtualMachine?
     private var lastError: String?
     private var vm: VZVirtualMachine?
     private var observation: NSKeyValueObservation?
@@ -255,8 +256,11 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         stateLock.unlock()
         machine.delegate = self
 
-        observation = machine.observe(\.state, options: [.new], changeHandler: { [weak self] _, _ in
-            self?.stateChanged()
+        observation = machine.observe(\.state, options: [.new], changeHandler: { [weak self] observed, _ in
+            DispatchQueue.main.async { [weak self, weak observed] in
+                guard let observed else { return }
+                self?.stateChanged(observed)
+            }
         })
 
         machine.start { [weak self] result in
@@ -390,35 +394,79 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         signal(SIGPIPE, SIG_IGN)
     }
 
-    /// SIGTERM/SIGINT: stop the VM gracefully, then clean up and exit 0.
-    /// `vmicro stop` escalates to SIGKILL after 10s; stop+cleanup completes
-    /// well inside that budget.
+    /// SIGTERM/SIGINT requests one provider stop. Only a successful,
+    /// same-object completion plus positively observed VZ .stopped can
+    /// issue the requested-stop terminal checkpoint.
     private func gracefulStop() {
+        dispatchPrecondition(condition: .onQueue(.main))
         stateLock.lock()
         let already = finished
-        intentionalStop = true
         let machine = vm
         stateLock.unlock()
         guard !already else { parkForever() }
-
-        guard let machine else {
-            finish(ExitCode.ok, message: nil) // VM not created yet: Never returns
+        let decision = requestedStopProof.begin(
+            observation: stopObservation(machine), now: DispatchTime.now().uptimeNanoseconds
+        )
+        switch decision {
+        case .wait: return // another signal cannot repeat the provider call
+        case .preserve, .observedStopped: preserveUnconfirmedRequestedStop()
+        case .callStop: break
         }
-        switch machine.state {
-        case .running, .paused:
-            machine.stop { [weak self] error in
-                if let error {
-                    Self.log("vm stop error (continuing): \(error.localizedDescription)")
-                }
-                self?.finish(ExitCode.ok, message: nil)
+        guard let machine else { preserveUnconfirmedRequestedStop() }
+        requestedStopMachine = machine
+        DispatchQueue.main.asyncAfter(deadline: .now() + .nanoseconds(
+            Int(RequestedVZStopProof.timeoutNanoseconds)
+        )) { [weak self] in
+            guard let self else { return }
+            if self.requestedStopProof.expire(now: DispatchTime.now().uptimeNanoseconds) == .preserve {
+                self.preserveUnconfirmedRequestedStop()
             }
-        default:
-            finish(ExitCode.ok, message: nil)
+        }
+        machine.stop { [weak self, weak machine] error in
+            guard let self, let machine else { return }
+            dispatchPrecondition(condition: .onQueue(.main))
+            let decision = self.requestedStopProof.callback(
+                matchesOwner: self.requestedStopMachine === machine && self.vm === machine,
+                succeeded: error == nil, observation: self.stopObservation(machine),
+                now: DispatchTime.now().uptimeNanoseconds
+            )
+            self.resolveRequestedStop(decision, machine: machine)
         }
     }
 
-    private func stateChanged() {
-        guard let machine = vm else { return }
+    private func stopObservation(_ machine: VZVirtualMachine?) -> RequestedVZStopProof.Observation {
+        guard let machine else { return .unavailable }
+        switch machine.state {
+        case .running, .paused: return .runningOrPaused
+        case .stopping: return .stopping
+        case .stopped: return .stopped
+        default: return .unavailable
+        }
+    }
+
+    private func resolveRequestedStop(_ decision: RequestedVZStopProof.Decision, machine: VZVirtualMachine) {
+        switch decision {
+        case .observedStopped:
+            guard requestedStopMachine === machine, vm === machine, machine.state == .stopped else {
+                preserveUnconfirmedRequestedStop()
+            }
+            finishWithTerminal(ExitCode.ok, message: nil, providerState: .stopped)
+        case .preserve: preserveUnconfirmedRequestedStop()
+        case .callStop, .wait: break
+        }
+    }
+
+    private func preserveUnconfirmedRequestedStop() -> Never {
+        dispatchPrecondition(condition: .onQueue(.main))
+        Self.log("requested VM stop unconfirmed; preserving marker, socket and attempt")
+        // Do not synthesize a terminal checkpoint or remove any durable
+        // state. Natural helper exit is not provider-state evidence.
+        exit(ExitCode.generic)
+    }
+
+    private func stateChanged(_ machine: VZVirtualMachine) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard vm === machine else { return }
         let state = machine.state
         switch state {
         case .starting: Self.log("vm state: starting")
@@ -435,19 +483,22 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         }
         stateLock.lock()
         let already = finished
-        let intentional = intentionalStop
         stateLock.unlock()
         guard !already else { return }
+        if requestedStopProof.requested {
+            let decision = requestedStopProof.observe(
+                matchesOwner: requestedStopMachine === machine,
+                observation: stopObservation(machine), now: DispatchTime.now().uptimeNanoseconds
+            )
+            resolveRequestedStop(decision, machine: machine)
+            return
+        }
         switch state {
         case .stopped:
-            if intentional {
-                finish(ExitCode.ok, message: nil)
-            } else {
-                finish(
-                    ExitCode.generic,
-                    message: "guest stopped unexpectedly; instance state cleaned up"
-                )
-            }
+            finish(
+                ExitCode.generic,
+                message: "guest stopped unexpectedly; instance state cleaned up"
+            )
         case .error:
             Self.log("vm error state; waiting for diagnostic...")
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
@@ -464,6 +515,10 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     }
 
     public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if requestedStopProof.requested, requestedStopMachine === virtualMachine && vm === virtualMachine {
+            preserveUnconfirmedRequestedStop()
+        }
         let description = Self.describe(error)
         lastError = description
         Self.log("vm stopped with error: \(description)")
@@ -473,6 +528,17 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     /// is about to exit the process). Removes the bridge socket file and
     /// instance registry entry only after the terminal checkpoint succeeds.
     public func finish(_ code: Int32, message: String?) -> Never {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if requestedStopProof.requested {
+            preserveUnconfirmedRequestedStop()
+        }
+        finishWithTerminal(code, message: message, providerState: nil)
+    }
+
+    private func finishWithTerminal(
+        _ code: Int32, message: String?, providerState: TerminalEvent.ProviderState?
+    ) -> Never {
+        dispatchPrecondition(condition: .onQueue(.main))
         stateLock.lock()
         if finished {
             stateLock.unlock()
@@ -493,9 +559,10 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
             generation: resolved.generation,
             attempt_id: resolved.spec.attempt_id,
             monotonic_ns: DispatchTime.now().uptimeNanoseconds,
-            stop_reason: intentionalStop ? .requested : (code == ExitCode.ok ? .stopped : .helperExit),
+            stop_reason: providerState == .stopped ? .requested : (code == ExitCode.ok ? .stopped : .helperExit),
             spawn_claim_id: resolved.reservation.claim_id,
-            flush_outcome: .unknown
+            flush_outcome: .unknown,
+            provider_state: providerState
         )
         do {
             try StateStore.writeTerminalEvent(terminal, root: StateStore.stateRoot())
