@@ -21,6 +21,12 @@
 //! capability. `mkfs.ext4` and `/usr/bin/id` must be installed, and the
 //! VMM identity (`fc_uid`/`fc_gid`, default 1000) needs read and write
 //! access to KVM through the jail's device node.
+//!
+//! The jailer daemonizes without a `--stdio-path`: no released jailer
+//! accepts that argument (jailer v1.19.0, the newest release, exits on
+//! it), so the daemonize sends the VMM's own stdio to `/dev/null` and
+//! the guest console is NOT captured. Only the jailer's own preflight
+//! stderr survives, as `jailer.log` in the attempt directory.
 
 // The private provider also holds planning helpers and fixture models that
 // are not referenced by the native binary yet. Keep their existing lint scope.
@@ -1060,20 +1066,14 @@ pub struct SpawnSpec {
 }
 
 /// The jailer invocation: chroot base, exec file, the short attempt id,
-/// the identity drop, `--daemonize` with `--stdio-path` pointing at the
-/// attempt's `console.log` (without it the daemonize points the VMM's fds
-/// 0/1/2 at `/dev/null` and a boot failure is invisible), and then (after
-/// the `--` separator, which forwards everything that follows to the VMM)
-/// the API socket the VMM must bind — `/run/api.sock` inside its chroot,
-/// so the host-side path is `<jail_root>/run/api.sock`.
-pub fn jailer_argv(
-    name: &str,
-    fc: &Path,
-    chroot: &Path,
-    uid: u32,
-    gid: u32,
-    stdio_path: &Path,
-) -> Vec<String> {
+/// the identity drop, `--daemonize`, and then (after the `--` separator,
+/// which forwards everything that follows to the VMM) the API socket the
+/// VMM must bind — `/run/api.sock` inside its chroot, so the host-side
+/// path is `<jail_root>/run/api.sock`. No `--stdio-path` is passed: no
+/// released jailer accepts it (v1.19.0, the newest release, exits on the
+/// argument), so the daemonize sends the VMM's own stdio to `/dev/null`
+/// and the guest console is NOT captured.
+pub fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> Vec<String> {
     vec![
         "--chroot-base-dir".into(),
         chroot.display().to_string(),
@@ -1086,8 +1086,6 @@ pub fn jailer_argv(
         "--gid".into(),
         gid.to_string(),
         "--daemonize".into(),
-        "--stdio-path".into(),
-        stdio_path.display().to_string(),
         "--".into(),
         "--api-sock".into(),
         JAIL_API_SOCK.into(),
@@ -2220,10 +2218,7 @@ fn retire_previous_jails(
 /// The failure guard for a spawn that has already created its attempt
 /// directory: stop everything the jailer may have left chrooted into this
 /// jail, then remove exactly what this spawn created so the SAME command
-/// can be retried. Once the jailer was started the error also carries the
-/// head of the attempt's guest console (`console.log`, the same bound as
-/// the jailer log), so a boot failure is visible even when the jail is
-/// removed. The remove-or-keep decision is the pure
+/// can be retried. The remove-or-keep decision is the pure
 /// [`guard_verdict`]: when the jail cannot be proven empty, nothing is
 /// removed and the error names the blocking pid (or "an unreadable
 /// process"). A non-root caller never gets a removal once the jailer was
@@ -2267,17 +2262,6 @@ fn failed_spawn_guard(
             },
             other => other,
         });
-        // The guest console was live: a boot failure carries its head
-        // (the same bound as the jailer log) so the cause is visible
-        // without the attempt directory.
-        let console = jailer_log_head(&layout.attempt_dir.join(CONSOLE_LOG_NAME));
-        let trimmed = console.trim();
-        if !trimmed.is_empty() {
-            error.push_str(&format!(
-                "; the guest console ({}): {trimmed}",
-                layout.attempt_dir.join(CONSOLE_LOG_NAME).display()
-            ));
-        }
     }
     match guard_verdict(jailer_started, sweep) {
         GuardDecision::Remove => {
@@ -2393,14 +2377,6 @@ pub fn jailer_exit_verdict(
 #[cfg(target_os = "linux")]
 const JAILER_LOG_HEAD_BYTES: usize = 2048;
 
-/// The attempt-directory file the jailer's daemonize points the VMM's
-/// fds 0/1/2 at (`--stdio-path`): the guest console, outside the chroot
-/// root, gone with the attempt directory. vmicro creates it empty before
-/// the jailer starts, and a post-jailer failure carries its head (the
-/// same [`JAILER_LOG_HEAD_BYTES`] bound) so a boot failure is visible.
-#[cfg(target_os = "linux")]
-const CONSOLE_LOG_NAME: &str = "console.log";
-
 /// At most [`JAILER_LOG_HEAD_BYTES`] of the jailer log: the preflight
 /// verdict reports the head only, and a jailer that writes megabytes of
 /// stderr inside its preflight window is never read in full.
@@ -2423,28 +2399,15 @@ fn jailer_log_head(log_path: &Path) -> String {
 
 /// Start the jailer with explicit stdio: stdin and stdout are null and
 /// stderr goes to `log_path` (created by vmicro, outside the chroot root,
-/// so it disappears with the attempt directory). Before the spawn, the
-/// `--stdio-path` file (`stdio_path`, the attempt's guest console) is
-/// created EMPTY by vmicro, so a jailer that opens it or creates it both
-/// work — the daemonize then points the VMM's fds 0/1/2 at it and a boot
-/// failure leaves a readable console. The caller's stdio is never
-/// inherited — a daemonizing VMM must not hold vmicro's stdout or stderr
-/// open, or a caller that reads vmicro's output to the end could block
-/// until the VMM exits.
+/// so it disappears with the attempt directory). The caller's stdio is
+/// never inherited — a daemonizing VMM must not hold vmicro's stdout or
+/// stderr open, or a caller that reads vmicro's output to the end could
+/// block until the VMM exits. The daemonize then sends the VMM's own
+/// stdio to `/dev/null`: the guest console is NOT captured (no released
+/// jailer has a `--stdio-path` to redirect it with).
 #[cfg(target_os = "linux")]
-fn start_jailer(
-    jailer: &Path,
-    args: &[String],
-    log_path: &Path,
-    stdio_path: &Path,
-) -> Result<Child, String> {
+fn start_jailer(jailer: &Path, args: &[String], log_path: &Path) -> Result<Child, String> {
     use std::process::{Command, Stdio};
-    std::fs::write(stdio_path, b"").map_err(|error| {
-        format!(
-            "cannot create jailer stdio file {}: {error}",
-            stdio_path.display()
-        )
-    })?;
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -2497,13 +2460,14 @@ fn wait_for_jailer_preflight(child: &mut Child, log_path: &Path) -> Result<(), S
 /// `firecracker_jail_already_exists` — the attempt directory and the
 /// create-only files are removed, and a VMM left behind in the jail is
 /// stopped by a /proc sweep or the error names the pid that could not be
-/// provably stopped and the jail is left in place). The jailer runs with
-/// `--stdio-path <attempt_dir>/console.log` (created empty by vmicro), so
-/// the guest console survives the daemonize; once the API socket proves
-/// the jailer finished, `<jail_root>/dev/kvm` is verified to be a
+/// provably stopped and the jail is left in place). The jailer daemonizes
+/// WITHOUT a guest console: no released jailer has `--stdio-path` (v1.19.0
+/// rejects the argument), so the daemonize sends the VMM's own stdio to
+/// `/dev/null` and the guest console is NOT captured — only the jailer's
+/// own preflight stderr is kept in `jailer.log`. Once the API socket
+/// proves the jailer finished, `<jail_root>/dev/kvm` is verified to be a
 /// character device the VMM identity can read and write (the jailer
-/// creates the node; it refuses over an existing one). A failure after
-/// the jailer started carries the head of `console.log`. The sweep fails
+/// creates the node; it refuses over an existing one). The sweep fails
 /// closed: on a host where the caller cannot read every process's root
 /// link (a non-root caller among other users' processes; root is
 /// unaffected) it cannot prove the jail empty, so a failed spawn keeps
@@ -2701,15 +2665,13 @@ pub fn spawn(
         // window: a jailer that fails before daemonizing is a typed error
         // at once, carrying the head of its log, instead of a 15-second
         // socket timeout; a daemonizing jailer exits 0 and falls through
-        // to the socket wait. The guest console is recorded in
-        // `<attempt_dir>/console.log` (created empty here; the jailer's
-        // daemonize points the VMM's fds 0/1/2 at it) — without it the
-        // console would go to /dev/null and a boot failure would be
-        // invisible. The child is never killed and never waited on here.
-        let console_log = layout.attempt_dir.join(CONSOLE_LOG_NAME);
-        let args = jailer_argv(&layout.short_id, &fc, state, uid, gid, &console_log);
+        // to the socket wait. The daemonize sends the VMM's own stdio to
+        // /dev/null — no released jailer has `--stdio-path` — so the
+        // guest console is NOT captured. The child is never killed and
+        // never waited on here.
+        let args = jailer_argv(&layout.short_id, &fc, state, uid, gid);
         let jailer_log = layout.attempt_dir.join("jailer.log");
-        let mut jailer_child = start_jailer(&jailer, &args, &jailer_log, &console_log)?;
+        let mut jailer_child = start_jailer(&jailer, &args, &jailer_log)?;
         jailer_started = true;
         wait_for_jailer_preflight(&mut jailer_child, &jailer_log)?;
         // (8) the socket wait, the KVM verification, the API probes, the
@@ -3190,7 +3152,6 @@ mod tests {
                 Path::new("/jail"),
                 1000,
                 1000,
-                Path::new("/jail/../console.log"),
             ),
             [
                 "--chroot-base-dir",
@@ -3204,9 +3165,9 @@ mod tests {
                 "--gid",
                 "1000",
                 "--daemonize",
-                // J3: the guest console is recorded, never /dev/null.
-                "--stdio-path",
-                "/jail/../console.log",
+                // No released jailer has --stdio-path (v1.19.0 rejects
+                // it): the daemonize sends the VMM's own stdio to
+                // /dev/null, so the guest console is NOT captured.
                 "--",
                 "--api-sock",
                 "/run/api.sock"
