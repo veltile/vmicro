@@ -152,13 +152,13 @@ import Testing
         try write(1, to: root.appendingPathComponent("locks/probe.lifecycle"))
         let overlay = instance.appendingPathComponent("overlay.img")
         try write(1, to: overlay)
-        let digest = "sha256:" + String(repeating: "2", count: 64)
+        let digest = "sha256:7597c3f8d95172cb31563bdb82ee20c3ced5950ee2869e5d77819674f9399829"
         let attempt = String(repeating: "a", count: 32)
         let disk = String(repeating: "d", count: 32)
         let claim = String(repeating: "c", count: 32)
         let socket = instance.appendingPathComponent("relay.sock").path
         let spec = try JSONDecoder().decode(SpawnSpec.self, from: JSONSerialization.data(withJSONObject: [
-            "kernel": "/fixture/kernel", "rootfs": "/fixture/rootfs", "overlay": overlay.path,
+            "intent": "create", "kernel": "/fixture/kernel", "rootfs": "/fixture/rootfs", "overlay": overlay.path,
             "name": name, "cpu": 1, "memory_mb": 512, "generation": "12ab",
             "owner_run_id": "owner", "attempt_id": attempt, "image_digest": digest
         ]))
@@ -183,23 +183,79 @@ import Testing
         try write(marker, to: instance.appendingPathComponent("instance.json"))
         let diskURL = instance.appendingPathComponent("disk.json")
         try write(DiskRecord(disk_id: disk, image_digest: digest), to: diskURL)
-        #expect(try RouteLabCommittedSnapshot.prove(resolved, state: root).attempt == attempt)
+        let pending = root.appendingPathComponent("reservations/probe.json")
+        let archive = root.appendingPathComponent("route-lab-handoffs/\(attempt).json")
+        let exactBytes = try JSONEncoder().encode(reservation) + Data([0x0a, 0x20])
+        func bytes(_ bytes: Data, at path: URL) throws {
+            try bytes.write(to: path)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+        }
+
+        #expect(throws: RouteLabRefusal.protectedState) {
+            try RouteLabCommittedSnapshot.prove(resolved, state: root)
+        }
         do {
             let lock = open(root.appendingPathComponent("locks/probe.lifecycle").path, O_RDWR | O_CLOEXEC)
             try #require(lock >= 0)
             defer { close(lock) }
             try #require(flock(lock, LOCK_EX | LOCK_NB) == 0)
             #expect(throws: RouteLabRefusal.protectedState) {
-                try RouteLabCommittedSnapshot.prove(resolved, state: root)
+                try RouteLabCommittedSnapshot.publishHandoffAndRelease(resolved, state: root)
             }
         }
-
-        let pending = root.appendingPathComponent("reservations/probe.json")
-        try write(reservation, to: pending)
+        for invalid in [
+            Data(exactBytes.prefix(12)), Data("{}".utf8),
+            Data("{\"schema\":2,".utf8) + exactBytes.dropFirst(),
+            Data(String(decoding: exactBytes, as: UTF8.self).replacingOccurrences(of: attempt,
+                    with: String(repeating: "b", count: 32)).utf8)
+        ] {
+            try bytes(invalid, at: pending)
+            #expect(throws: RouteLabRefusal.uncommittedAttempt) {
+                try RouteLabCommittedSnapshot.publishHandoffAndRelease(resolved, state: root)
+            }
+            #expect(try Data(contentsOf: pending) == invalid)
+            #expect(!fm.fileExists(atPath: archive.path))
+        }
+        try bytes(exactBytes, at: pending)
+        #expect(throws: RouteLabRefusal.handoffUncertain) {
+            try RouteLabCommittedSnapshot.publishHandoffAndRelease(resolved, state: root, fault: .beforePublish)
+        }
+        #expect(try Data(contentsOf: pending) == exactBytes)
+        #expect(!fm.fileExists(atPath: archive.path))
+        let stage = root.appendingPathComponent("route-lab-handoffs/\(attempt).pending")
+        #expect(try Data(contentsOf: stage) == exactBytes)
+        #expect(throws: RouteLabRefusal.handoffUncertain) {
+            try RouteLabCommittedSnapshot.publishHandoffAndRelease(resolved, state: root)
+        }
+        #expect(try Data(contentsOf: stage) == exactBytes)
+        // Clear only scratch evidence to test the independent next cut.
+        try fm.removeItem(at: stage)
+        #expect(throws: RouteLabRefusal.handoffUncertain) {
+            try RouteLabCommittedSnapshot.publishHandoffAndRelease(resolved, state: root, fault: .beforeRelease)
+        }
+        #expect(try Data(contentsOf: pending) == exactBytes)
+        #expect(try Data(contentsOf: archive) == exactBytes)
         #expect(throws: RouteLabRefusal.uncommittedAttempt) {
             try RouteLabCommittedSnapshot.prove(resolved, state: root)
         }
-        try fm.removeItem(at: pending)
+        #expect(throws: RouteLabRefusal.uncommittedAttempt) {
+            try RouteLabCommittedSnapshot.publishHandoffAndRelease(resolved, state: root)
+        }
+        #expect(try Data(contentsOf: archive) == exactBytes)
+        #expect(try Data(contentsOf: pending) == exactBytes)
+
+        // Reset only the fixture's failed-publish artifact for a distinct
+        // healthy sequence; production never deletes or retries it.
+        try fm.removeItem(at: archive)
+        try RouteLabCommittedSnapshot.publishHandoffAndRelease(resolved, state: root)
+        #expect(!fm.fileExists(atPath: pending.path))
+        #expect(try Data(contentsOf: archive) == exactBytes)
+        #expect(try RouteLabCommittedSnapshot.prove(resolved, state: root).attempt == attempt)
+        try bytes(Data(exactBytes.prefix(12)), at: archive)
+        #expect(throws: RouteLabRefusal.uncommittedAttempt) {
+            try RouteLabCommittedSnapshot.prove(resolved, state: root)
+        }
+        try bytes(exactBytes, at: archive)
         try write(DiskRecord(disk_id: claim, image_digest: digest), to: diskURL)
         #expect(throws: RouteLabRefusal.uncommittedAttempt) {
             try RouteLabCommittedSnapshot.prove(resolved, state: root)

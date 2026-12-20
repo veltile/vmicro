@@ -97,3 +97,28 @@ This is an inherited launch-lineage proof, not executable attestation or
 proof that any arbitrary same-UID process is trusted. Lineage alone grants
 nothing; B1 must also satisfy the sealed profile, attempt identity, exact
 current grant bytes and lifecycle revalidation.
+
+### Durable claim handoff before private boot
+
+Only the exact inherited lab-pair path replaces the ordinary claim release.
+After publishing the instance record, hold the existing scoped lifecycle
+lock exclusively and nonblocking with no path re-resolution through links.
+Re-read the held live PID/birth, committed owner/generation/attempt/disk/claim,
+exact overlay/state paths and pinned role image digest. The active
+reservation must be a protected schema-2 inode and its complete bytes must
+decode to the exact minted claim (including all fields and no duplicate
+keys). Never synthesize a claim from the marker.
+
+Publish those original bytes unchanged to the owner-only namespace
+`route-lab-handoffs/<attempt>.json` (directory mode 0700, file mode 0600,
+no extended ACL). A deterministic attempt-keyed pending file is fsynced,
+then renamed with no replacement; sync the target directory and owner root
+before removing the exact verified active reservation under that same lock.
+Sync the reservation directory and root again. Pending/published files and
+active evidence are left alone on refusal; if the final unlink sync was
+uncertain, the archive remains and no VM boots. Do not overwrite or retry.
+The held private pair requires successful in-process durability and current
+lineage before committing to retention. Runtime retention also requires the
+durable exact archive, no pending handoff or active reservation, and the
+other current live provider safeguards. Archive bytes do not independently
+prove VZ startup, authorize a grant, or imply a successful stop.

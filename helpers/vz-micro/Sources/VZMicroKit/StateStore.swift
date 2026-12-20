@@ -740,6 +740,7 @@ public enum StateStore {
 
 #if VELTILE_ROUTE_LAB
 extension SpawnReservation {
+    var isRouteLabSchema2: Bool { schema == 2 && created_unix > 0 }
     func matchesRouteLabRecord(_ record: InstanceRecord) -> Bool {
         matches(record)
     }

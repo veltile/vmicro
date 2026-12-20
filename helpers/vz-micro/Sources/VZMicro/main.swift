@@ -132,10 +132,26 @@ enum Helper {
         }
         // Publication is authoritative. Even here, only the exact claim
         // can be released; a failed handoff leaves the marker for recovery.
+        #if VELTILE_ROUTE_LAB
+        if let inheritedRoutePair {
+            do {
+                try inheritedRoutePair.publishHandoffAndRelease(resolved)
+            } catch {
+                close(listenerFd)
+                throw HelperError.runtime("private route lab handoff failed; state preserved")
+            }
+        } else {
+            guard StateStore.releaseReservation(resolved.reservation) else {
+                close(listenerFd)
+                throw HelperError.runtime("instance marker published but exact reservation handoff failed")
+            }
+        }
+        #else
         guard StateStore.releaseReservation(resolved.reservation) else {
             close(listenerFd)
             throw HelperError.runtime("instance marker published but exact reservation handoff failed")
         }
+        #endif
 
         // Own process group: `vmicro stop` signals kill(-pid, SIGTERM).
         if setpgid(0, 0) != 0 {
