@@ -147,3 +147,24 @@ fn flush_root_reports_deadline_and_transport_outcomes() {
         Err(FlushRootError::Transport(_))
     ));
 }
+
+#[test]
+fn workspace_flush_refuses_root_only_and_accepts_the_new_capability() {
+    let root = OP_FEATURE_V2 | OP_FEATURE_FLUSH_ROOT;
+    let (path, worker) = server(root, false, None);
+    assert!(matches!(
+        client(&path).flush_root_and_workspace(Duration::from_secs(2)),
+        Err(FlushRootError::UnsupportedFeature)
+    ));
+    worker.join().unwrap();
+
+    let (path, worker) = server(
+        root | micro_rpc::OP_FEATURE_FLUSH_WORKSPACE,
+        true,
+        Some(vec![OP_FLUSH_ROOT]),
+    );
+    client(&path)
+        .flush_root_and_workspace(Duration::from_secs(2))
+        .unwrap();
+    worker.join().unwrap();
+}

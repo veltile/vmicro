@@ -53,7 +53,7 @@ pub use framing::{
     OP_EXEC, OP_EXEC2, OP_EXPORT_DIFF, OP_FEATURE_CANCEL, OP_FEATURE_EXEC2, OP_FEATURE_STREAM,
     OP_FEATURE_V2, OP_PING, OP_STREAM, PROTOCOL_VERSION, TransferEntry,
 };
-pub use framing::{OP_FEATURE_FLUSH_ROOT, OP_FLUSH_ROOT};
+pub use framing::{OP_FEATURE_FLUSH_ROOT, OP_FEATURE_FLUSH_WORKSPACE, OP_FLUSH_ROOT};
 #[cfg(unix)]
 pub use unix::UnixSocketDialer;
 
@@ -160,6 +160,14 @@ pub fn flush_root_on_stream<S: ByteStream>(
     stream: &mut S,
     deadline: Instant,
 ) -> std::result::Result<(), FlushRootError> {
+    flush_filesystems_on_stream(stream, deadline, OP_FEATURE_V2 | OP_FEATURE_FLUSH_ROOT)
+}
+
+fn flush_filesystems_on_stream<S: ByteStream>(
+    stream: &mut S,
+    deadline: Instant,
+    required: u8,
+) -> std::result::Result<(), FlushRootError> {
     let features = framing::write_frame(stream, &[OP_PING, PROTOCOL_VERSION], deadline)
         .and_then(|()| framing::read_frame_bounded(stream, deadline, 2))
         .map_err(|e| {
@@ -169,11 +177,7 @@ pub fn flush_root_on_stream<S: ByteStream>(
                 FlushRootError::Transport(e)
             }
         })?;
-    if features.len() != 2
-        || features[0] != OP_PING
-        || features[1] & (OP_FEATURE_V2 | OP_FEATURE_FLUSH_ROOT)
-            != (OP_FEATURE_V2 | OP_FEATURE_FLUSH_ROOT)
-    {
+    if features.len() != 2 || features[0] != OP_PING || features[1] & required != required {
         return Err(FlushRootError::UnsupportedFeature);
     }
     framing::write_frame(stream, &[OP_FLUSH_ROOT], deadline).map_err(|e| {
@@ -322,13 +326,32 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
 
     /// Negotiate and acknowledge guest root flush on one connection and budget.
     pub fn flush_root(&self, budget: Duration) -> std::result::Result<(), FlushRootError> {
+        self.flush_filesystems(budget, OP_FEATURE_V2 | OP_FEATURE_FLUSH_ROOT)
+    }
+
+    /// Require the guest to flush both root and its separate writable workspace.
+    pub fn flush_root_and_workspace(
+        &self,
+        budget: Duration,
+    ) -> std::result::Result<(), FlushRootError> {
+        self.flush_filesystems(
+            budget,
+            OP_FEATURE_V2 | OP_FEATURE_FLUSH_ROOT | OP_FEATURE_FLUSH_WORKSPACE,
+        )
+    }
+
+    fn flush_filesystems(
+        &self,
+        budget: Duration,
+        required: u8,
+    ) -> std::result::Result<(), FlushRootError> {
         let deadline = deadline_after(budget, "guest flush timeout is out of range")
             .map_err(FlushRootError::Transport)?;
         let mut stream = self
             .dialer
             .dial(deadline)
             .map_err(|e| FlushRootError::Transport(e.into()))?;
-        flush_root_on_stream(&mut stream, deadline)
+        flush_filesystems_on_stream(&mut stream, deadline, required)
     }
 
     /// Run EXEC2. `deadline` is an absolute Unix wall-clock deadline used by

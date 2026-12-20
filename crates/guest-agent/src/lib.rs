@@ -173,11 +173,40 @@ fn refused<E: std::fmt::Display>(error: E) -> Rejection {
     Rejection::Refused(error.to_string())
 }
 
+/// The writable workspace can be a different filesystem from the guest root.
+#[cfg(any(target_os = "linux", test))]
+fn flush_guest_filesystems(
+    workspace: &Path,
+    mut sync: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    sync(Path::new("/"))?;
+    sync(workspace)
+}
+
+#[cfg(test)]
+#[test]
+fn flush_requires_the_workspace_after_the_root_and_propagates_failure() {
+    let mut calls = Vec::new();
+    let workspace = Path::new("/workspace");
+    let error = flush_guest_filesystems(workspace, |path| {
+        calls.push(path.to_path_buf());
+        if path == workspace {
+            Err(io::Error::other("workspace could not be flushed"))
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap_err();
+    assert_eq!(calls, [PathBuf::from("/"), workspace.to_path_buf()]);
+    assert_eq!(error.to_string(), "workspace could not be flushed");
+}
+
 /// The agent: the request handler plus the workspace root COPY_IN writes
 /// and EXPORT_DIFF reads. Immutable and shareable across connection threads.
 #[derive(Debug, Clone)]
 pub struct Agent {
     workspace: PathBuf,
+    workspace_flush: bool,
 }
 
 impl Agent {
@@ -185,7 +214,14 @@ impl Agent {
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
         Self {
             workspace: workspace.into(),
+            workspace_flush: false,
         }
+    }
+
+    /// Require a separately mounted workspace for an acknowledged flush.
+    pub fn with_workspace_flush(mut self) -> Self {
+        self.workspace_flush = true;
+        self
     }
 
     /// Return the workspace root used for guest file transfers.
@@ -202,7 +238,12 @@ impl Agent {
         match opcode {
             OP_PING => {
                 if payload.len() == 2 && payload[1] == PROTOCOL_VERSION {
-                    Ok(vec![OP_PING, OP_FEATURES])
+                    let workspace_feature = if cfg!(target_os = "linux") && self.workspace_flush {
+                        framing::OP_FEATURE_FLUSH_WORKSPACE
+                    } else {
+                        0
+                    };
+                    Ok(vec![OP_PING, OP_FEATURES | workspace_feature])
                 } else if payload.len() == 1 {
                     Ok(vec![OP_PING])
                 } else {
@@ -222,10 +263,34 @@ impl Agent {
                 if payload.len() != 1 {
                     return Err(Rejection::Refused("FLUSH_ROOT carries a body".into()));
                 }
+                use std::os::unix::fs::MetadataExt as _;
                 let root = std::fs::File::open("/").map_err(refused)?;
-                // SAFETY: the open descriptor remains valid through syncfs.
-                if unsafe { libc::syncfs(root.as_raw_fd()) } != 0 {
-                    return Err(refused(io::Error::last_os_error()));
+                let root_device = root.metadata().map_err(refused)?.dev();
+                let sync = |filesystem: &std::fs::File| {
+                    // SAFETY: the open descriptor remains valid through syncfs.
+                    if unsafe { libc::syncfs(filesystem.as_raw_fd()) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                };
+                if self.workspace_flush {
+                    flush_guest_filesystems(&self.workspace, |path| {
+                        if path == Path::new("/") {
+                            return sync(&root);
+                        }
+                        let workspace = std::fs::File::open(path)?;
+                        if !workspace.metadata()?.is_dir()
+                            || workspace.metadata()?.dev() == root_device
+                        {
+                            return Err(io::Error::other(
+                                "separate workspace filesystem is not mounted",
+                            ));
+                        }
+                        sync(&workspace)
+                    })
+                    .map_err(refused)?;
+                } else {
+                    sync(&root).map_err(refused)?;
                 }
                 Ok(vec![framing::OP_FLUSH_ROOT])
             }

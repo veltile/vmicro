@@ -3046,13 +3046,12 @@ fn flush_bound_guest(
     #[cfg(target_os = "linux")]
     {
         let record = admit_flush(name, generation, attempt, owner, paths)?;
-        // D5: dial through the sealed transport, negotiate, and require the
-        // FLUSH_ROOT feature bit — flush_root refuses unless the versioned
-        // PING advertises v2 together with FLUSH_ROOT.
+        // A root-only acknowledgement from an older agent is not evidence
+        // that Firecracker's separate writable workspace was flushed.
         let client = client_for_instance(name, &record, paths)?;
         client
-            .flush_root(Duration::from_secs(4))
-            .map_err(|error| error.to_string())
+            .flush_root_and_workspace(Duration::from_secs(4))
+            .map_err(|error| format!("cannot confirm guest root and workspace flush: {error}"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

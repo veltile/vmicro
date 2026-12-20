@@ -719,15 +719,13 @@ also advertises `process_identity`, `disk_id`, and `intent`. Linux advertises
 `VMICRO_FC_BIN`): its flush dials the record's sealed transport (vsock with
 the CONNECT handshake) through the same admission gate as macOS — the
 per-name lifecycle lock, record and live-process identity, and the caller's
-generation/attempt/owner binding — then requires the guest to advertise v2
-and FLUSH_ROOT before sending the flush. Other platforms report false. A
+generation/attempt/owner binding — then requires v2, FLUSH_ROOT (`0x20`) and workspace flush (`0x40`) before sending the flush. Use a rebuilt guest image; an old root-only agent is refused. Other platforms report false. A
 stop without `--flush-guest` skips only
 the flush; it still enforces identity and generation checks.
 It validates the
 record generation, requires the guest to advertise `FLUSH_ROOT` (feature
 bit `0x20`), and sends the one-byte request `F`. A Linux agent replies with
-`F` only after `syncfs` on the root filesystem succeeds. This exchange has
+`F` only after `syncfs` succeeds on the root filesystem. In Firecracker listener mode the workspace must also be separately mounted and synced before acknowledgement. This exchange has
 a four-second host deadline. A failed or unsupported flush performs no
 stop and leaves the runtime record intact. Stop still revalidates generation
-independently before signaling. This does not shut down guest applications
-or flush any separate guest-mounted volume.
+independently before signaling. This does not shut down guest applications or flush other guest-mounted volumes.

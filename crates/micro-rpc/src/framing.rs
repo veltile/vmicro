@@ -59,6 +59,8 @@ pub const OP_FEATURE_CANCEL: u8 = 0x04;
 pub const OP_FEATURE_EXEC2: u8 = 0x08;
 /// Linux agent supports flushing its root disk before an orderly stop.
 pub const OP_FEATURE_FLUSH_ROOT: u8 = 0x20;
+/// The FLUSH_ROOT acknowledgement also covers the writable guest workspace.
+pub const OP_FEATURE_FLUSH_WORKSPACE: u8 = 0x40;
 /// Flush root filesystem; one-byte request and one-byte acknowledgement.
 pub const OP_FLUSH_ROOT: u8 = b'F';
 

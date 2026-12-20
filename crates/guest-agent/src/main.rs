@@ -248,6 +248,11 @@ fn main() -> ExitCode {
     }
 
     let agent = Agent::new(workspace.unwrap_or_else(|| PathBuf::from(DEFAULT_WORKSPACE)));
+    let agent = if matches!(&transport, Some(Transport::VsockListen(_))) {
+        agent.with_workspace_flush()
+    } else {
+        agent
+    };
     match transport {
         Some(Transport::Listen(path)) => listen_mode(&agent, &path),
         Some(Transport::Vsock(port)) => vsock_mode(&agent, port, forwards),

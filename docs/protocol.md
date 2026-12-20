@@ -148,11 +148,9 @@ ERROR `stream op not supported
 by relay v2.0`; no partial stream behavior is implemented.
 
 For vmagent (crates/guest-agent), the v2.0 semantics above are replicated
-byte-for-byte: Linux advertises mask `0x3D` (v2, CANCEL, EXEC2, STATS, and
-FLUSH_ROOT); other platforms advertise `0x0D` (v2, CANCEL, and EXEC2).
+byte-for-byte: Linux advertises mask `0x3D` (v2, CANCEL, EXEC2, STATS, and root flush), or `0x7D` in the Firecracker listener mode, which adds workspace flush; other platforms advertise `0x0D` (v2, CANCEL, and EXEC2).
 Versioned PING (`0x50 0x02`) returns `0x50` followed by that platform mask.
-The Linux handler implements FLUSH_ROOT with `syncfs` on `/`; the opcode is
-not advertised on other platforms. EXEC2 deadlines kill the child process group
+The Linux handler acknowledges FLUSH_ROOT after `syncfs` on `/`. In Firecracker listener mode it also requires a separately mounted workspace and successful `syncfs` there. Feature `0x40` confirms the latter; older agents advertising only `0x20` do not satisfy Firecracker's stop check. EXEC2 deadlines kill the child process group
 and refuse with ERROR `EXEC2 deadline exceeded; child process group
 killed`, and CANCEL acknowledgement bytes are identical. vmagent's AF_UNIX
 `--listen` mode serves one thread per connection, so a CANCEL can reach a
