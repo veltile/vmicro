@@ -123,9 +123,11 @@ fn layout_refusal_reports_the_offending_path_and_byte_length() {
 }
 
 /// F3: the whole staging sequence a spawn performs on a fresh jail —
-/// directories the VMM uid can traverse, hard-linked pinned assets at
-/// mode 0644, and the workspace linked and staged at mode 0600 — passes
-/// its re-verification.
+/// directories the VMM uid can traverse, hard-linked pinned assets whose
+/// SOURCE carries the published 0644 mode (F5: a hard link shares the
+/// inode, so staging never chmods — `image add` publishes 0644 objects),
+/// and the workspace linked and staged at mode 0600 — passes its
+/// re-verification.
 #[test]
 fn staged_jail_passes_access_verification_for_the_vmm_identity() {
     use std::os::unix::fs::PermissionsExt;
@@ -144,6 +146,9 @@ fn staged_jail_passes_access_verification_for_the_vmm_identity() {
     ];
     for (pin, _) in &pins {
         std::fs::write(pin, b"image").unwrap();
+        // The mode a published store object carries (`image add` publishes
+        // 0644 explicitly, whatever the umask was).
+        std::fs::set_permissions(pin, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
     let workspace = root.join("workspace-demo-g1.ext4");
     std::fs::write(&workspace, b"disk").unwrap();
