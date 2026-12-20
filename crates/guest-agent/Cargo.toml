@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 description = "vmagent — the in-VM guest agent peer of the vmcrate serial control protocol, exec'd by the kernel as PID 1 in the micro guest image"
 
+[features]
+# Scratch-only private VZ acceptance images. Never select for a release image.
+private-vz-route-lab = []
+
 [dependencies]
 micro-rpc = { path = "../micro-rpc" }
 # libc is the only foreign dependency: setsid/setpgid, kill of process

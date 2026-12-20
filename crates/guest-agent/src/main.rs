@@ -28,6 +28,16 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(any(
+    test,
+    all(
+        feature = "private-vz-route-lab",
+        target_os = "linux",
+        target_arch = "aarch64"
+    )
+))]
+mod private_vz_route_lab;
+
 const USAGE: &str = "vmagent — vmcrate serial control protocol v2 guest agent (PID 1)
 
 Usage:
@@ -245,6 +255,22 @@ fn main() -> ExitCode {
     // normal host this is a no-op (see guest_agent::pid1).
     if is_pid1 {
         pid1::install();
+        #[cfg(all(
+            feature = "private-vz-route-lab",
+            target_os = "linux",
+            target_arch = "aarch64"
+        ))]
+        if matches!(&transport, Some(Transport::Vsock(vsock::DEFAULT_PORT)))
+            && forwards.is_empty()
+            && workspace.is_none()
+            && !stdio
+            && let Err(error) =
+                private_vz_route_lab::bootstrap(std::process::id(), std::env::args_os().skip(1))
+        {
+            pid1::log_line(format_args!(
+                "vmagent: private route supervisor boot held: {error}"
+            ));
+        }
     }
 
     let agent = Agent::new(workspace.unwrap_or_else(|| PathBuf::from(DEFAULT_WORKSPACE)));
