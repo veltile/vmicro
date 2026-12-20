@@ -17,12 +17,19 @@
 //!   `/sys`, `/dev` (devtmpfs, devpts fallback) when not already present,
 //!   then the conservative `pids.max = 256` cgroup clamp the retired init
 //!   applied.
+//! - Diagnostics: every PID-1 log line goes through a panic-free logger
+//!   ([`log_line`]) that ignores stderr write failures (a PID 1 without a
+//!   console has no working stderr — `eprintln!` panics exactly there) and
+//!   additionally mirrors the line to `/dev/kmsg` when that device can be
+//!   opened: the kernel console carries the record to the host's
+//!   `console.log` even when the agent's own stdio is lost.
 //!
 //! None of this runs when the agent is not PID 1 (host builds, tests): the
 //! platform init already reaps orphans, and mounts would be hostile.
 
 use crate::exec;
-use std::io::IsTerminal;
+use std::fmt;
+use std::io::{IsTerminal, Write as _};
 use std::time::Duration;
 
 #[cfg(any(target_os = "linux", test))]
@@ -43,6 +50,68 @@ fn pids_setup_plan() -> [&'static str; 5] {
 /// Reaper cadence: bounded zombie backlog with negligible idle cost.
 const REAP_INTERVAL: Duration = Duration::from_millis(50);
 
+/// The kernel console ring buffer: writable by PID 1 even when the agent's
+/// own stdio is gone, and carried to the host's `console.log` by the
+/// kernel console.
+#[cfg(target_os = "linux")]
+const KMSG_PATH: &str = "/dev/kmsg";
+
+/// The `/dev/kmsg` sink, opened for writing once per process (best
+/// effort): `None` from the first failed open on, so a missing or
+/// unwritable device costs one open attempt, not one per line.
+#[cfg(target_os = "linux")]
+static KMSG: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+
+/// Whether this process was exec'd by the kernel as init (PID 1): the gate
+/// for every PID-1-only behaviour ([`install`], the panic-free [`log_line`]
+/// sink, the transport-end park decision).
+pub fn is_pid1() -> bool {
+    std::process::id() == 1
+}
+
+/// The process-wide `/dev/kmsg` sink, if it could be opened (Linux only).
+#[cfg(target_os = "linux")]
+fn kmsg_sink() -> Option<&'static std::fs::File> {
+    KMSG.get_or_init(|| std::fs::OpenOptions::new().write(true).open(KMSG_PATH).ok())
+        .as_ref()
+}
+
+/// Render one diagnostic as a complete log line (message + one trailing
+/// newline) — the pure, host-independent half of [`log_line`], factored
+/// out for the unit test; the writes themselves are OS behaviour.
+fn format_log_line(args: fmt::Arguments<'_>) -> String {
+    let mut line = args.to_string();
+    line.push('\n');
+    line
+}
+
+/// Write one diagnostic line with no possibility of panicking: the line
+/// goes to stderr ignoring every write error, and additionally to
+/// `/dev/kmsg` when that device can be opened for writing (Linux only,
+/// best effort, once per process). Unlike `eprintln!`, a lost or broken
+/// stderr only drops the message — `eprintln!` panics ("failed printing
+/// to stderr") exactly in the PID-1-without-a-console situation this
+/// logger exists for.
+pub fn log_line(args: fmt::Arguments<'_>) {
+    let line = format_log_line(args);
+    let _ = std::io::stderr().write_all(line.as_bytes());
+    #[cfg(target_os = "linux")]
+    if let Some(mut kmsg) = kmsg_sink() {
+        let _ = kmsg.write_all(line.as_bytes());
+    }
+}
+
+/// Report one diagnostic from a transport-start failure path: as PID 1
+/// through the panic-free [`log_line`] (the console may already be lost),
+/// in every other process the ordinary `eprintln!` behaviour, unchanged.
+pub fn log_start_failure(args: fmt::Arguments<'_>) {
+    if is_pid1() {
+        log_line(args);
+    } else {
+        eprintln!("{args}");
+    }
+}
+
 /// Install PID-1 signal handling, reaping, mounts, limits, and console setup.
 pub fn install() {
     install_sigterm_handler();
@@ -59,10 +128,10 @@ fn install_sigterm_handler() {
         action.sa_sigaction = on_sigterm as extern "C" fn(libc::c_int) as usize;
         action.sa_flags = 0;
         if libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) != 0 {
-            eprintln!(
+            log_line(format_args!(
                 "vmagent: cannot install the SIGTERM handler: {} (continuing)",
                 std::io::Error::last_os_error()
-            );
+            ));
         }
     }
 }
@@ -87,7 +156,9 @@ fn spawn_reaper() {
             }
         });
     if let Err(error) = spawned {
-        eprintln!("vmagent: cannot start the zombie reaper: {error} (continuing)");
+        log_line(format_args!(
+            "vmagent: cannot start the zombie reaper: {error} (continuing)"
+        ));
     }
 }
 
@@ -98,18 +169,18 @@ fn set_console_raw() {
     unsafe {
         let mut termios: libc::termios = std::mem::zeroed();
         if libc::tcgetattr(0, &mut termios) != 0 {
-            eprintln!(
+            log_line(format_args!(
                 "vmagent: cannot read console attributes: {} (continuing)",
                 std::io::Error::last_os_error()
-            );
+            ));
             return;
         }
         libc::cfmakeraw(&mut termios);
         if libc::tcsetattr(0, libc::TCSANOW, &termios) != 0 {
-            eprintln!(
+            log_line(format_args!(
                 "vmagent: cannot set raw console mode: {} (continuing)",
                 std::io::Error::last_os_error()
-            );
+            ));
         }
     }
 }
@@ -128,7 +199,9 @@ fn mount_guest_filesystems() {
         ("/dev", "devtmpfs", "devtmpfs"),
     ] {
         if let Err(error) = std::fs::create_dir_all(dir) {
-            eprintln!("vmagent: cannot create {dir}: {error} (continuing)");
+            log_line(format_args!(
+                "vmagent: cannot create {dir}: {error} (continuing)"
+            ));
         }
         let target = CString::new(dir).expect("mount target without NUL");
         if !mount_once(
@@ -161,9 +234,9 @@ fn mount_workspace() {
         return;
     }
     if let Err(error) = std::fs::create_dir_all("/workspace") {
-        eprintln!(
+        log_line(format_args!(
             "vmagent: workspace disk unavailable: cannot create /workspace: {error} (continuing)"
-        );
+        ));
         return;
     }
     if !mount_once(
@@ -173,7 +246,9 @@ fn mount_workspace() {
         0,
         std::ptr::null(),
     ) {
-        eprintln!("vmagent: workspace disk unavailable (continuing)");
+        log_line(format_args!(
+            "vmagent: workspace disk unavailable (continuing)"
+        ));
     }
 }
 
@@ -202,16 +277,18 @@ fn mount_once(
         // Already mounted — the "not present" condition did not hold.
         return true;
     }
-    eprintln!(
+    log_line(format_args!(
         "vmagent: mount {} failed: {error} (continuing)",
         target.to_string_lossy()
-    );
+    ));
     false
 }
 
 #[cfg(not(target_os = "linux"))]
 fn mount_guest_filesystems() {
-    eprintln!("vmagent: guest mounts skipped (not a linux host)");
+    log_line(format_args!(
+        "vmagent: guest mounts skipped (not a linux host)"
+    ));
 }
 
 /// Re-apply the retired init's conservative process limit when a cgroup
@@ -226,9 +303,9 @@ fn clamp_pids() {
     let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     let root = CString::new(CGROUP_ROOT).expect("cgroup root without NUL");
     if let Err(error) = std::fs::create_dir_all(CGROUP_ROOT) {
-        eprintln!(
+        log_line(format_args!(
             "vmagent: pids limit unavailable: create cgroup mountpoint: {error} (continuing)"
-        );
+        ));
         return;
     }
     let mounted = mount_once(
@@ -239,36 +316,38 @@ fn clamp_pids() {
         std::ptr::null(),
     );
     if !mounted {
-        eprintln!(
+        log_line(format_args!(
             "vmagent: pids limit unavailable: mount cgroup2 at {CGROUP_ROOT} failed (continuing)"
-        );
+        ));
         return;
     }
 
     let child = std::path::Path::new(AGENT_CGROUP);
     if let Err(error) = std::fs::create_dir_all(child) {
-        eprintln!("vmagent: pids limit unavailable: create {AGENT_CGROUP}: {error} (continuing)");
+        log_line(format_args!(
+            "vmagent: pids limit unavailable: create {AGENT_CGROUP}: {error} (continuing)"
+        ));
         return;
     }
     // Move PID 1 out of the parent before enabling a domain controller there.
     if let Err(error) = std::fs::write(child.join("cgroup.procs"), "1") {
-        eprintln!(
+        log_line(format_args!(
             "vmagent: pids limit unavailable: move PID 1 to {AGENT_CGROUP}: {error} (continuing)"
-        );
+        ));
         return;
     }
     match std::fs::read_to_string(std::path::Path::new(CGROUP_ROOT).join("cgroup.controllers")) {
         Ok(available) if available.split_whitespace().any(|name| name == "pids") => {}
         Ok(_) => {
-            eprintln!(
+            log_line(format_args!(
                 "vmagent: pids limit unavailable: pids controller not available in {CGROUP_ROOT}/cgroup.controllers (continuing)"
-            );
+            ));
             return;
         }
         Err(error) => {
-            eprintln!(
+            log_line(format_args!(
                 "vmagent: pids limit unavailable: read {CGROUP_ROOT}/cgroup.controllers: {error} (continuing)"
-            );
+            ));
             return;
         }
     }
@@ -276,18 +355,18 @@ fn clamp_pids() {
         std::path::Path::new(CGROUP_ROOT).join("cgroup.subtree_control"),
         "+pids",
     ) {
-        eprintln!(
+        log_line(format_args!(
             "vmagent: pids limit unavailable: enable pids in {CGROUP_ROOT}/cgroup.subtree_control: {error} (continuing)"
-        );
+        ));
         return;
     }
     if let Err(error) = std::fs::write(child.join("pids.max"), PIDS_MAX) {
-        eprintln!(
+        log_line(format_args!(
             "vmagent: pids limit unavailable: write {AGENT_CGROUP}/pids.max: {error} (continuing)"
-        );
+        ));
         return;
     }
-    eprintln!("vmagent: pids.max={PIDS_MAX} enforced");
+    log_line(format_args!("vmagent: pids.max={PIDS_MAX} enforced"));
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -295,7 +374,7 @@ fn clamp_pids() {}
 
 #[cfg(test)]
 mod tests {
-    use super::{AGENT_CGROUP, CGROUP_ROOT, pids_setup_plan};
+    use super::{AGENT_CGROUP, CGROUP_ROOT, format_log_line, pids_setup_plan};
 
     #[test]
     fn pids_setup_paths_and_order_are_stable() {
@@ -311,5 +390,19 @@ mod tests {
                 "write-pids-max",
             ]
         );
+    }
+
+    /// The pure half of the panic-free logger: one diagnostic in, one
+    /// complete line out (exactly one trailing newline, empty message
+    /// included). The stderr/kmsg writes themselves are OS behaviour and
+    /// are not unit-testable here.
+    #[test]
+    fn format_log_line_appends_exactly_one_newline() {
+        assert_eq!(
+            format_log_line(format_args!("vmagent: pids.max={} enforced", "256")),
+            "vmagent: pids.max=256 enforced\n"
+        );
+        assert_eq!(format_log_line(format_args!("")), "\n");
+        assert_eq!(format_log_line(format_args!("a\n")), "a\n\n");
     }
 }

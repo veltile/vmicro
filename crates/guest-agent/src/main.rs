@@ -197,7 +197,7 @@ fn main() -> ExitCode {
 
     // PID-1 hardening only applies when the kernel exec'd us as init; on a
     // normal host this is a no-op (see guest_agent::pid1).
-    if std::process::id() == 1 {
+    if pid1::is_pid1() {
         pid1::install();
     }
 
@@ -216,16 +216,18 @@ fn hypervsock_mode(agent: &Agent, vmid: [u8; 16], service: [u8; 16]) -> ExitCode
         let stream = match hypervsock::connect(vmid, service) {
             Ok(s) => s,
             Err(error) => {
-                eprintln!(
+                pid1::log_start_failure(format_args!(
                     "vmagent: no Hyper-V socket peer after retry budget: {error} (serving console instead)"
-                );
+                ));
                 return console_mode(agent);
             }
         };
         let mut reader = match stream.try_clone() {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("vmagent: cannot duplicate Hyper-V socket: {e}");
+                pid1::log_start_failure(format_args!(
+                    "vmagent: cannot duplicate Hyper-V socket: {e}"
+                ));
                 return console_mode(agent);
             }
         };
@@ -260,10 +262,10 @@ fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> Exit
         let stream = match vsock::connect_host(port) {
             Ok(stream) => stream,
             Err(error) => {
-                eprintln!(
+                pid1::log_start_failure(format_args!(
                     "vmagent: no vsock peer on host port {port} after the retry budget: \
                      {error} (serving the console instead)"
-                );
+                ));
                 return console_mode(agent);
             }
         };
@@ -282,10 +284,10 @@ fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> Exit
         let mut reader = match stream.try_clone() {
             Ok(reader) => reader,
             Err(error) => {
-                eprintln!(
+                pid1::log_start_failure(format_args!(
                     "vmagent: cannot duplicate the vsock connection: {error} \
                      (serving the console instead)"
-                );
+                ));
                 return console_mode(agent);
             }
         };
@@ -356,10 +358,10 @@ fn vsock_listen_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) 
     let listener = match vsock::listen_host(port) {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!(
+            pid1::log_start_failure(format_args!(
                 "vmagent: cannot listen on vsock port {port}: {error} \
                  (serving the console instead)"
-            );
+            ));
             return console_mode(agent);
         }
     };
@@ -396,7 +398,9 @@ fn console_mode(agent: &Agent) -> ExitCode {
 fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
     let raw = path.as_os_str().as_encoded_bytes();
     if raw.is_empty() || raw.contains(&0) {
-        eprintln!("vmagent: invalid AF_UNIX listen path {path:?}");
+        pid1::log_start_failure(format_args!(
+            "vmagent: invalid AF_UNIX listen path {path:?}"
+        ));
         return ExitCode::from(2);
     }
     // Remove a stale socket left by a previous run (bind would fail).
@@ -404,7 +408,7 @@ fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
     let listener = match UnixListener::bind(path) {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("vmagent: cannot bind {path:?}: {error}");
+            pid1::log_start_failure(format_args!("vmagent: cannot bind {path:?}: {error}"));
             return ExitCode::from(1);
         }
     };
