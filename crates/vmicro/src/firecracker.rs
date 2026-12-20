@@ -2945,82 +2945,36 @@ pub fn spawn(
     }
 }
 
-// firecracker vsock protocol (published): each packet has an 8-byte LE
-// {op,len} header. REQUEST carries a 24-byte address payload; RESPONSE echoes
-// the address, and subsequent stream data uses RW packets.
-const VSOCK_REQUEST: u32 = 1;
-const VSOCK_RESPONSE: u32 = 2;
-const VSOCK_RST: u32 = 3;
-const VSOCK_RW: u32 = 4;
-const VSOCK_CREDIT_UPDATE: u32 = 6;
-const VSOCK_HEADER_LEN: usize = 8;
-const VSOCK_CONNECT_LEN: usize = 24;
+// firecracker vsock protocol (Firecracker v1.19.0, verified against its
+// source, src/vmm/src/devices/virtio/vsock/unix/muxer.rs): a host-initiated
+// connection over the vsock UDS is ONE text line — `connect <port>\n` (at
+// most 32 bytes, the port parsed as u32; anything else the VMM refuses as
+// InvalidPortRequest) — and the VMM answers `OK <local_port>\n` once the
+// guest responds. From then on the stream is RAW bytes in both directions:
+// no headers, no credit updates, no packet boundaries; a guest RST, a
+// missing listener or the kill timer just closes the stream (EOF). Older
+// Firecracker releases that expected binary vsock packets are NOT supported
+// by this dialer.
 pub struct VsockDialer {
     path: PathBuf,
-    cid: u32,
     port: u32,
 }
 impl VsockDialer {
-    pub fn new(path: PathBuf, cid: u32, port: u32) -> Self {
-        Self { path, cid, port }
+    pub fn new(path: PathBuf, port: u32) -> Self {
+        Self { path, port }
     }
 }
 pub struct VsockStream {
     socket: std::os::unix::net::UnixStream,
-    read_buf: Vec<u8>,
-    read_offset: usize,
 }
 impl std::io::Read for VsockStream {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        if b.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if self.read_offset < self.read_buf.len() {
-                let n = b.len().min(self.read_buf.len() - self.read_offset);
-                b[..n].copy_from_slice(&self.read_buf[self.read_offset..self.read_offset + n]);
-                self.read_offset += n;
-                if self.read_offset == self.read_buf.len() {
-                    self.read_buf.clear();
-                    self.read_offset = 0;
-                }
-                return Ok(n);
-            }
-            let (op, len) = read_vsock_header(&mut self.socket)?;
-            match op {
-                VSOCK_RW => {
-                    self.read_buf.resize(len, 0);
-                    self.socket.read_exact(&mut self.read_buf)?;
-                    if len == 0 {
-                        continue;
-                    }
-                }
-                VSOCK_CREDIT_UPDATE => {
-                    discard_vsock_payload(&mut self.socket, len)?;
-                }
-                VSOCK_RST => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionReset,
-                        "Firecracker vsock reset",
-                    ));
-                }
-                _ => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("unexpected Firecracker vsock op {op}"),
-                    ));
-                }
-            }
-        }
+        std::io::Read::read(&mut self.socket, b)
     }
 }
 impl std::io::Write for VsockStream {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        if b.is_empty() {
-            return Ok(0);
-        }
-        write_vsock_packet(&mut self.socket, VSOCK_RW, b)?;
-        Ok(b.len())
+        std::io::Write::write(&mut self.socket, b)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         std::io::Write::flush(&mut self.socket)
@@ -3038,7 +2992,7 @@ impl micro_rpc::ByteStream for VsockStream {
 impl micro_rpc::ByteStreamDialer for VsockDialer {
     type Stream = VsockStream;
     fn dial(&self, d: std::time::Instant) -> std::io::Result<VsockStream> {
-        use std::io::Read;
+        use std::io::{Read, Write};
         if std::time::Instant::now() >= d {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -3046,91 +3000,70 @@ impl micro_rpc::ByteStreamDialer for VsockDialer {
             ));
         }
         let mut s = std::os::unix::net::UnixStream::connect(&self.path)?;
-        let mut p = Vec::with_capacity(VSOCK_CONNECT_LEN);
-        p.extend_from_slice(&0u64.to_le_bytes());
-        p.extend_from_slice(&u64::from(self.cid).to_le_bytes());
-        let src_port = ephemeral_vsock_port();
-        p.extend_from_slice(&src_port.to_le_bytes());
-        p.extend_from_slice(&self.port.to_le_bytes());
-        write_vsock_packet(&mut s, VSOCK_REQUEST, &p)?;
         let timeout = d
             .saturating_duration_since(std::time::Instant::now())
             .max(std::time::Duration::from_millis(1));
         s.set_read_timeout(Some(timeout))?;
-        let (op, len) = read_vsock_header(&mut s)?;
-        if op == VSOCK_RST {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "Firecracker rejected vsock connection",
-            ));
+        s.set_write_timeout(Some(timeout))?;
+        s.write_all(format!("connect {}\n", self.port).as_bytes())?;
+        // The reply is one line: at most 64 bytes, up to and including the
+        // newline, under the dial deadline.
+        let mut line = Vec::with_capacity(16);
+        let mut byte = [0u8; 1];
+        loop {
+            if line.len() == 64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Firecracker vsock negotiation line has no newline within 64 bytes",
+                ));
+            }
+            match s.read(&mut byte) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        format!(
+                            "Firecracker closed the vsock negotiation before a reply: the \
+                             guest agent is not listening on port {}, or Firecracker closed \
+                             the connection",
+                            self.port
+                        ),
+                    ));
+                }
+                Ok(_) => line.push(byte[0]),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "vsock dial deadline",
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
         }
-        if op != VSOCK_RESPONSE || len != VSOCK_CONNECT_LEN {
+        // Exactly `OK <decimal u32>\n`; any other line is refused (quoted,
+        // bounded at the 64 bytes read). The VMM's local port is accepted
+        // but not used: from here the stream is raw bytes in both
+        // directions.
+        let ok_port = line
+            .strip_suffix(b"\n")
+            .and_then(|l| l.strip_prefix(b"OK "))
+            .filter(|p| !p.is_empty() && p.iter().all(|b| b.is_ascii_digit()))
+            .and_then(|p| std::str::from_utf8(p).ok())
+            .and_then(|p| p.parse::<u32>().ok());
+        if ok_port.is_none() {
+            let quoted = String::from_utf8_lossy(&line);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "invalid Firecracker vsock RESPONSE",
+                format!("unexpected Firecracker vsock negotiation reply {quoted:?}"),
             ));
         }
-        let mut response = [0u8; VSOCK_CONNECT_LEN];
-        s.read_exact(&mut response)?;
-        if u64::from_le_bytes(response[0..8].try_into().unwrap()) != 0
-            || u64::from_le_bytes(response[8..16].try_into().unwrap()) != u64::from(self.cid)
-            || u32::from_le_bytes(response[16..20].try_into().unwrap()) != src_port
-            || u32::from_le_bytes(response[20..24].try_into().unwrap()) != self.port
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Firecracker vsock RESPONSE address mismatch",
-            ));
-        }
-        Ok(VsockStream {
-            socket: s,
-            read_buf: Vec::new(),
-            read_offset: 0,
-        })
+        Ok(VsockStream { socket: s })
     }
-}
-
-fn ephemeral_vsock_port() -> u32 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(49152);
-    49152 + (NEXT.fetch_add(1, Ordering::Relaxed) - 49152) % (65536 - 49152)
-}
-
-fn write_vsock_packet(
-    s: &mut std::os::unix::net::UnixStream,
-    op: u32,
-    payload: &[u8],
-) -> std::io::Result<()> {
-    use std::io::Write;
-    let len = u32::try_from(payload.len()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "vsock packet too large")
-    })?;
-    s.write_all(&op.to_le_bytes())?;
-    s.write_all(&len.to_le_bytes())?;
-    s.write_all(payload)
-}
-
-fn read_vsock_header(s: &mut std::os::unix::net::UnixStream) -> std::io::Result<(u32, usize)> {
-    use std::io::Read;
-    let mut h = [0u8; VSOCK_HEADER_LEN];
-    s.read_exact(&mut h)?;
-    let len = u32::from_le_bytes(h[4..8].try_into().unwrap()) as usize;
-    Ok((u32::from_le_bytes(h[0..4].try_into().unwrap()), len))
-}
-
-fn discard_vsock_payload(
-    s: &mut std::os::unix::net::UnixStream,
-    len: usize,
-) -> std::io::Result<()> {
-    use std::io::Read;
-    let mut remaining = len;
-    let mut buf = [0u8; 1024];
-    while remaining > 0 {
-        let n = remaining.min(buf.len());
-        s.read_exact(&mut buf[..n])?;
-        remaining -= n;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -4966,49 +4899,39 @@ mod tests {
         );
     }
 
+    // Firecracker v1.19.0 (src/vmm/src/devices/virtio/vsock/unix/muxer.rs):
+    // a host-initiated connection over the vsock UDS is ONE text line —
+    // `connect <port>\n` — the VMM answers `OK <local_port>\n`, and from
+    // then on the stream is RAW bytes in both directions.
     #[cfg(unix)]
     #[test]
-    fn vsock_connect_handshake_then_rw_stream() {
+    fn vsock_connect_text_handshake_then_raw_stream() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
         let path =
-            std::env::temp_dir().join(format!("vmicro-fc-vsock-{}.sock", std::process::id()));
+            std::env::temp_dir().join(format!("vmicro-fc-vsock-text-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let peer = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut h = [0; 8];
-            s.read_exact(&mut h).unwrap();
-            assert_eq!(
-                u32::from_le_bytes(h[..4].try_into().unwrap()),
-                VSOCK_REQUEST
-            );
-            let len = u32::from_le_bytes(h[4..].try_into().unwrap());
-            assert_eq!(len, 24);
-            let mut p = vec![0; len as usize];
-            s.read_exact(&mut p).unwrap();
-            assert_eq!(u64::from_le_bytes(p[0..8].try_into().unwrap()), 0);
-            assert_eq!(u64::from_le_bytes(p[8..16].try_into().unwrap()), 7);
-            assert!((49152..65536).contains(&u32::from_le_bytes(p[16..20].try_into().unwrap())));
-            assert_eq!(u32::from_le_bytes(p[20..24].try_into().unwrap()), 1024);
-            assert_eq!(VSOCK_HEADER_LEN + len as usize, 32);
-            s.write_all(&VSOCK_RESPONSE.to_le_bytes()).unwrap();
-            s.write_all(&24u32.to_le_bytes()).unwrap();
-            s.write_all(&p).unwrap();
-            let (op, len) = read_vsock_header(&mut s).unwrap();
-            assert_eq!(op, VSOCK_RW);
-            assert_eq!(len, 4);
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                let n = s.read(&mut byte).unwrap();
+                assert!(n > 0);
+                line.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            assert_eq!(&line, b"connect 1024\n");
+            s.write_all(b"OK 52\n").unwrap();
             let mut b = [0; 4];
             s.read_exact(&mut b).unwrap();
             assert_eq!(&b, b"ping");
-            s.write_all(&VSOCK_RW.to_le_bytes()).unwrap();
-            s.write_all(&2u32.to_le_bytes()).unwrap();
-            s.write_all(b"po").unwrap();
-            s.write_all(&VSOCK_RW.to_le_bytes()).unwrap();
-            s.write_all(&2u32.to_le_bytes()).unwrap();
-            s.write_all(b"ng").unwrap();
+            s.write_all(b"pong").unwrap();
         });
-        let d = VsockDialer::new(path.clone(), 7, 1024);
+        let d = VsockDialer::new(path.clone(), 1024);
         let mut s = micro_rpc::ByteStreamDialer::dial(
             &d,
             std::time::Instant::now() + std::time::Duration::from_secs(2),
