@@ -94,7 +94,11 @@ both paths and return explicit `recordAbsent`, `recordUnreadable`, or
 `generationMismatch` outcomes. The direct helper stop checks `proc_start` and
 distinguishes alive, finished, and unknown process identity. Unknown identity
 refuses without signaling or cleanup. The lifecycle lock is stored outside
-the deletable instance directory at `<root>/locks/<name>.lifecycle`.
+the deletable instance directory at `<root>/locks/<name>.lifecycle`. Direct
+`vz-micro stop <name>` is for standalone unowned instances only. It refuses
+any recorded owner or attempt, including partially populated bindings, and
+does not signal or clean up those records. A helper-generated claim and
+generation without either managed field are still a standalone record.
 
 A checked requested stop requires the exact `VZVirtualMachine` to report
 `.stopped` on its owner queue and its own stop completion to succeed, in
@@ -175,8 +179,8 @@ The helper writes the **same** registry the Rust `vmicro` binary uses, so
   `vmicro stop` escalates to SIGKILL. An unexpected guest stop cleans up
   the same state and exits `1`.
 - The helper also has its own `vz-micro status <name>` /
-  `vz-micro stop <name>` verbs reading the same registry; `vmicro` remains
-  the authoritative CLI (`vmicro status` probes the bridge socket with a
+  `vz-micro stop <name>` verbs reading the same registry. The by-name stop
+  is standalone-only; `vmicro` remains the authoritative CLI (`vmicro status` probes the bridge socket with a
   protocol PING, the helper's status only checks helper liveness).
 
 Guest-side dial contract (crates/guest-agent `--vsock`): the agent dials

@@ -44,6 +44,26 @@ public struct InstanceRecord: Codable, Equatable {
     }
 }
 
+extension InstanceRecord {
+    /// The standalone helper stop has only a name, not the managed
+    /// owner/attempt binding. Treat even a partial managed marker as owned.
+    package var permitsStandaloneStopByName: Bool {
+        guard owner_run_id == nil, attempt_id == nil else { return false }
+        func validHex(_ value: String, lengths: ClosedRange<Int>) -> Bool {
+            lengths.contains(value.utf8.count) && value.utf8.allSatisfy {
+                (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+            }
+        }
+        if let generation, !validHex(generation, lengths: 1...64) { return false }
+        if let claim = spawn_claim_id {
+            // Current standalone creates also have a helper reservation
+            // nonce and a generation, but no orchestrator owner/attempt.
+            guard generation != nil, validHex(claim, lengths: 32...32) else { return false }
+        }
+        return true
+    }
+}
+
 /// A pending spawn claim, distinct from the published runtime record and
 /// the persistent disk. Binding is nested deliberately: old readers that
 /// only know the flat generation cannot authorize deletion of this claim.
