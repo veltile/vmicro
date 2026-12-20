@@ -345,6 +345,18 @@ the generic instance-directory purge (which admits `provider.json`). The
 order is retry-safe. Instances of other providers (no `provider.json`)
 purge exactly as before.
 
+**Linux project recreation.** For a fully bound project purge, the runtime
+checks the provider workspace against the receipt generation before cleanup.
+After the instance directory and workspace are gone it publishes
+`receipts/<name>/firecracker-retired.json` under the lifecycle lock. The
+record binds the exact stop receipt bytes, owner, generation, attempt and disk.
+An absent status can expose `retired` only while this record matches the
+current resume reference and the old workspace remains absent. A new
+project create requires the same owner and new generation, attempt and disk
+when scoped history exists. Retained evidence without a matching completion
+(including earlier builds or interrupted publication) blocks reuse. Preserve
+that state for reconciliation. Never delete the receipts to force a retry.
+
 **Stop.** The record carries the long-lived VMM's pid (the process that
 binds the per-attempt API socket, never the short-lived daemonized
 launcher) and its `/proc/<pid>/stat` start-time token, re-verified right

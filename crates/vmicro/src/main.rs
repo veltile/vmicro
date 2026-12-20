@@ -39,6 +39,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // stay with their hosts.
 #[cfg(unix)]
 mod firecracker;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod firecracker_retirement;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hyperv;
@@ -663,6 +665,10 @@ fn run(command: Command) -> u8 {
             return 2;
         }
     };
+    run_resolved(command, paths)
+}
+
+fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
     match command {
         Command::Capabilities => {
             let helpers = capabilities_helpers(&paths);
@@ -1021,6 +1027,14 @@ fn run(command: Command) -> u8 {
                     return 1;
                 }
             }
+            #[cfg(target_os = "linux")]
+            let retirement = match firecracker_retirement::Proof::prepare(&purge_target, &paths) {
+                Ok(value) => value,
+                Err(e) => {
+                    eprintln!("purge refused: {e}");
+                    return 1;
+                }
+            };
             // The instance's provider footprint (if any) goes before the
             // generic directory purge: the receipt checks above proved the
             // instance stopped, the manifest is bound to the receipt's
@@ -1039,6 +1053,13 @@ fn run(command: Command) -> u8 {
             }
             if let Err(error) = purge_instance_directory(&dir) {
                 eprintln!("purge refused or failed: {error}");
+                return 1;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(proof) = retirement
+                && let Err(e) = proof.publish(&paths)
+            {
+                eprintln!("purged but retirement evidence incomplete: {e}");
                 return 1;
             }
             release_reservation(&name, Some(&generation), &paths);
@@ -1466,6 +1487,7 @@ fn publish_bundle(
         // (0600), and the jailed VMM reaches the object only through
         // those bits. Idempotent — it is the store's own object under
         // the 0700 state root.
+        #[cfg(unix)]
         publish_object_modes(&object)?;
         let _ = std::fs::remove_dir_all(staging);
     } else {
@@ -1475,6 +1497,7 @@ fn publish_bundle(
         }
         std::fs::rename(staging, &object)
             .map_err(|e| format!("cannot publish {}: {e}", object.display()))?;
+        #[cfg(unix)]
         publish_object_modes(&object)?;
     }
     if let Some(record) = manifest.images.iter_mut().find(|r| r.digest == digest) {
@@ -1948,6 +1971,20 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             return 2;
         }
     };
+    if spec.intent == "create"
+        && let Some(owner) = spec.owner_run_id.as_deref()
+        && let Err(error) = firecracker_retirement::admit_create(
+            &spec.name,
+            owner,
+            &generation,
+            &attempt_id,
+            &disk_id,
+            paths,
+        )
+    {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
     let cid = match lock_cid_allocation(&paths.state_dir) {
         Ok(_guard) => match firecracker::scan_used_vsock_cids(&paths.state_dir) {
             Ok(used) => firecracker::allocate_cid(used),
@@ -2817,6 +2854,14 @@ fn status(name: &str, paths: &ResolvedPaths) -> u8 {
         && matches!(receipt_scope(name, paths), Ok(Some(_)))
         && let Ok(binding) = purge_journal::recreation_evidence(&paths.state_dir, name, None)
     {
+        payload["retired"] = serde_json::json!({"schema_version":1,"name":binding.name,"owner_run_id":binding.owner_run_id,
+            "generation":binding.generation,"attempt_id":binding.attempt_id,"disk_id":binding.disk_id});
+    }
+    #[cfg(target_os = "linux")]
+    if state == "absent"
+        && let Ok(proof) = firecracker_retirement::Proof::verified(name, paths)
+    {
+        let binding = proof.receipt;
         payload["retired"] = serde_json::json!({"schema_version":1,"name":binding.name,"owner_run_id":binding.owner_run_id,
             "generation":binding.generation,"attempt_id":binding.attempt_id,"disk_id":binding.disk_id});
     }
@@ -3912,9 +3957,26 @@ fn resume_chain_provably_retired(
         && Some(binding.disk_id.as_str()) == previous.disk_id.as_deref()
 }
 
+#[cfg(target_os = "linux")]
+fn resume_chain_provably_retired(
+    name: &str,
+    previous: &StopReceipt,
+    paths: &ResolvedPaths,
+    held: Option<&std::fs::File>,
+) -> bool {
+    held.is_some()
+        && firecracker_retirement::Proof::verified(name, paths).is_ok_and(|proof| {
+            let r = proof.receipt;
+            r.owner_run_id == previous.owner_run_id
+                && r.generation == previous.generation
+                && r.attempt_id == previous.attempt_id
+                && r.disk_id == previous.disk_id
+        })
+}
+
 /// No purge journal on this platform: the pointer's chain cannot be proved
 /// retired, so the refusal above always stands.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn resume_chain_provably_retired(
     _name: &str,
     _previous: &StopReceipt,
@@ -5059,10 +5121,11 @@ mod tests {
     use super::{
         Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput,
         firecracker_helper_capability_fields, forwarded_cmdline, helper_capability_fields,
-        hyperv_powershell, jail_short_id, manifest_matches_attempt, mint_attempt_id,
-        resolve_spawn_spec, sha256_hex, stopped_state_for_record, validate_forwards, version_line,
-        write_stop_receipt,
+        hyperv_powershell, jail_short_id, resolve_spawn_spec, sha256_hex, stopped_state_for_record,
+        validate_forwards, version_line, write_stop_receipt,
     };
+    #[cfg(unix)]
+    use super::{manifest_matches_attempt, mint_attempt_id};
 
     /// A gone pid is a confirmed stop only for records whose identity can
     /// be re-derived: pre-D1 Firecracker records (jailer launcher pid, no
@@ -5815,6 +5878,7 @@ mod tests {
     /// non-root visibility reason) that could not be provably stopped —
     /// and never keeps an instance record.
     #[test]
+    #[cfg(unix)]
     fn supervisor_failure_message_names_what_failed_and_the_vmm_disposition() {
         use crate::firecracker::{
             GuardDecision, INVISIBLE_PROCESSES_REASON, KeepReason, supervisor_failure_message,
@@ -5868,6 +5932,7 @@ mod tests {
     /// jail for every spawn; the whole-id digest must send two different
     /// minting timestamps to two different attempt directories.
     #[test]
+    #[cfg(unix)]
     fn minted_attempt_ids_walk_to_different_jail_directories() {
         let first = mint_attempt_id(1_766_000_000_111_111_111);
         let second = mint_attempt_id(1_766_000_000_999_999_999);
