@@ -1,15 +1,36 @@
 #if VELTILE_ROUTE_LAB
 import Darwin
 import Dispatch
+import Security
 
-/// Private V2 boot handshake only. OFFER carries no route permission, and
-/// both role and epoch are zero. Opcode 12 means no authoritative role/epoch.
+/// Dedicated LAB grant dialect, not V1/V2 setup or route policy.
+enum RouteLabBundleRole: UInt8 {
+    case source = 1, destination = 2
+
+    static func preflight(_ spec: SpawnSpec) throws -> Self {
+        guard spec.intent == "create", spec.expected_disk_id == nil,
+              spec.overlay != nil, spec.initrd == nil, spec.network_enabled != true,
+              spec.port_forwards?.isEmpty != false
+        else { throw RouteLabRefusal.labBundleProfile }
+        // Metadata only. The trusted foreground coordinator checks boot
+        // artifacts against the pin before launching this direct child.
+        switch spec.image_digest {
+        case "sha256:7597c3f8d95172cb31563bdb82ee20c3ced5950ee2869e5d77819674f9399829":
+            return .source
+        case "sha256:a2a08e4e218d09f5eaa7351e09f4906895be1f4929282094eb6931850d135ea9":
+            return .destination
+        default: throw RouteLabRefusal.labBundleProfile
+        }
+    }
+}
+
 enum RouteLabControlWire {
-    static let length = 44
-    static let offer: UInt8 = 10
-    static let bind: UInt8 = 11
-    static let roleEpochUnavailable: UInt8 = 12
+    static let grantLength = 44
+    static let offer: UInt8 = 1
+    static let grant: UInt8 = 2
+    static let ack: UInt8 = 3
     static let limit: UInt64 = 2_000_000_000
+    static let epoch: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 1]
 
     static func attemptBytes(_ text: String) -> [UInt8]? {
         let chars = Array(text.utf8)
@@ -29,27 +50,11 @@ enum RouteLabControlWire {
         return result
     }
 
-    static func encode(
-        opcode: UInt8, role: UInt8 = 0, epoch: UInt64 = 0, attempt: [UInt8],
-        issued: UInt64, deadline: UInt64
-    ) -> [UInt8] {
-        func bytes(_ value: UInt64) -> [UInt8] {
-            (0..<8).reversed().map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }
-        }
-        precondition(attempt.count == 16)
-        return [43, 2, opcode, role] + bytes(epoch) + attempt + bytes(issued) + bytes(deadline)
-    }
-
-    static func exactBind(
-        _ frame: [UInt8], attempt: [UInt8], issued: UInt64, deadline: UInt64, now: UInt64
-    ) -> Bool {
-        func read(_ field: ArraySlice<UInt8>) -> UInt64 {
-            field.reduce(0) { ($0 << 8) | UInt64($1) }
-        }
-        return frame.count == length && frame[0] == 43 && frame[1] == 2 && frame[2] == bind
-            && (frame[3] == 1 || frame[3] == 2) && read(frame[4..<12]) != 0
-            && frame[12..<28].elementsEqual(attempt) && read(frame[28..<36]) == issued
-            && read(frame[36..<44]) == deadline && issued <= now && now < deadline
+    static func encode(opcode: UInt8, attempt: [UInt8], offerID: [UInt8],
+                       role: RouteLabBundleRole? = nil) -> [UInt8] {
+        precondition(attempt.count == 16 && offerID.count == 16)
+        let header: [UInt8] = [role == nil ? 34 : 43, 0xb1, opcode]
+        return header + attempt + offerID + (role.map { [$0.rawValue] + epoch } ?? [])
     }
 }
 
@@ -58,6 +63,8 @@ enum RouteLabControlWire {
 final class RouteLabControlEndpoint {
     private let fd: Int32
     private let attempt: [UInt8]
+    private let role: RouteLabBundleRole
+    private let offerID: [UInt8]
     private let issued: UInt64
     private let deadline: UInt64
     private let ownsExactAttempt: () -> Bool
@@ -69,15 +76,21 @@ final class RouteLabControlEndpoint {
     private var writeBuffer: [UInt8] = []
     private var sent = 0
     private var replying = false
+    private(set) var boundUnarmed = false
     private var ended = false
 
-    init(fd: Int32, attempt: String, ownsExactAttempt: @escaping () -> Bool,
+    init(fd: Int32, attempt: String, role: RouteLabBundleRole, ownsExactAttempt: @escaping () -> Bool,
          didEnd: @escaping () -> Void) throws {
         dispatchPrecondition(condition: .onQueue(.main))
         // The caller already owns and validates this inherited control fd.
         guard let bytes = RouteLabControlWire.attemptBytes(attempt) else {
             throw RouteLabRefusal.uncommittedAttempt
         }
+        var correlation = [UInt8](repeating: 0, count: 16)
+        let status = correlation.withUnsafeMutableBytes { raw in
+            SecRandomCopyBytes(kSecRandomDefault, raw.count, raw.baseAddress!)
+        }
+        guard status == errSecSuccess else { throw RouteLabRefusal.controlEntropy }
         let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let (until, overflow) = now.addingReportingOverflow(RouteLabControlWire.limit)
         guard now > 0, !overflow else { throw RouteLabRefusal.controlClock }
@@ -86,6 +99,8 @@ final class RouteLabControlEndpoint {
         else { throw RouteLabRefusal.descriptorFlags }
         self.fd = fd
         self.attempt = bytes
+        self.role = role
+        offerID = correlation
         issued = now
         deadline = until
         self.ownsExactAttempt = ownsExactAttempt
@@ -96,7 +111,10 @@ final class RouteLabControlEndpoint {
         dispatchPrecondition(condition: .onQueue(.main))
         precondition(timer == nil && !ended)
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.setEventHandler { [weak self] in self?.finish() }
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.boundUnarmed else { return }
+            self.finish()
+        }
         timer.schedule(deadline: DispatchTime(uptimeNanoseconds: deadline))
         self.timer = timer
         timer.resume()
@@ -105,8 +123,8 @@ final class RouteLabControlEndpoint {
 
     private func write(_ opcode: UInt8) {
         let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: .main)
-        writeBuffer = RouteLabControlWire.encode(opcode: opcode, attempt: attempt,
-                                                issued: issued, deadline: deadline)
+        writeBuffer = RouteLabControlWire.encode(opcode: opcode, attempt: attempt, offerID: offerID,
+                                                role: opcode == RouteLabControlWire.ack ? role : nil)
         sent = 0
         source.setEventHandler { [weak self] in self?.writeTurn() }
         pollWrite = source
@@ -120,7 +138,7 @@ final class RouteLabControlEndpoint {
 
     private func writeTurn() {
         guard pollWrite != nil, sent < writeBuffer.count else { return }
-        guard live else { finish(); return }
+        guard live, !replying || (ownsExactAttempt() && live) else { finish(); return }
         let amount = writeBuffer.withUnsafeBytes { bytes in
             send(fd, bytes.baseAddress!.advanced(by: sent), bytes.count - sent, MSG_DONTWAIT)
         }
@@ -130,7 +148,12 @@ final class RouteLabControlEndpoint {
         guard sent == writeBuffer.count else { return }
         pollWrite?.cancel()
         pollWrite = nil
-        if replying { finish(); return }
+        if replying {
+            guard ownsExactAttempt(), live else { finish(); return }
+            boundUnarmed = true
+            timer?.cancel()
+            timer = nil
+        }
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         source.setEventHandler { [weak self] in self?.readTurn() }
         pollRead = source
@@ -138,38 +161,40 @@ final class RouteLabControlEndpoint {
     }
 
     private func readTurn() {
-        guard pollRead != nil else { return }
-        guard live else { finish(); return }
-        // Refuse a malformed prefix without reading the body. No read can
-        // pull bytes belonging to a second frame from this control stream.
-        var bytes = [UInt8](repeating: 0, count: readBuffer.isEmpty ? 1
-                            : RouteLabControlWire.length - readBuffer.count)
+        guard pollRead != nil, !ended else { return }
+        // Once bound, nothing else is permitted. Read one byte solely to
+        // distinguish an actual event from an already-drained readiness turn.
+        guard live || boundUnarmed else { finish(); return }
+        var bytes = [UInt8](repeating: 0, count: boundUnarmed || readBuffer.isEmpty ? 1
+                            : RouteLabControlWire.grantLength - readBuffer.count)
         let amount = bytes.withUnsafeMutableBytes { raw in
             recv(fd, raw.baseAddress!, raw.count, MSG_DONTWAIT)
         }
         if amount < 0, errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { return }
-        guard amount > 0, live else { finish(); return }
+        guard !boundUnarmed, amount > 0, live else { finish(); return }
         readBuffer.append(contentsOf: bytes.prefix(amount))
         guard readBuffer[0] == 43 else { finish(); return }
-        guard readBuffer.count == RouteLabControlWire.length else { return }
+        guard readBuffer.count == RouteLabControlWire.grantLength else { return }
 
         pollRead?.cancel()
         pollRead = nil
-        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        guard RouteLabControlWire.exactBind(readBuffer, attempt: attempt, issued: issued,
-                                            deadline: deadline, now: now),
+        let expected = RouteLabControlWire.encode(opcode: RouteLabControlWire.grant,
+                                                   attempt: attempt, offerID: offerID, role: role)
+        // Reject pipelined/duplicate bytes before ACK; the retained read
+        // source also refuses a later attempt after entering unarmed state.
+        var trailing: UInt8 = 0
+        let peek = recv(fd, &trailing, 1, MSG_DONTWAIT | MSG_PEEK)
+        guard readBuffer == expected, peek < 0, errno == EAGAIN || errno == EWOULDBLOCK,
               ownsExactAttempt(), live
         else { finish(); return }
-
-        // The durable spawn record proves this VM attempt, not a lab route
-        // grant. No role/epoch is assigned from wire proposals, names or env.
         replying = true
-        write(RouteLabControlWire.roleEpochUnavailable)
+        write(RouteLabControlWire.ack)
     }
 
     func invalidate() {
         dispatchPrecondition(condition: .onQueue(.main))
         ended = true
+        boundUnarmed = false
         pollRead?.cancel()
         pollRead = nil
         pollWrite?.cancel()

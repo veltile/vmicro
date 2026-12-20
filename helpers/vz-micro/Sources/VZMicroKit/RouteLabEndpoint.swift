@@ -8,7 +8,7 @@ import Virtualization
 // forward, change capabilities, or accept a public launch mode.
 enum RouteLabRefusal: Error, Equatable {
     case protectedState, uncommittedAttempt, invalidDescriptors, sameSocketPair
-    case unexpectedData, descriptorFlags, wrongVMOrPort, inheritedPairAlreadyClaimed, controlClock, parentLineage
+    case unexpectedData, descriptorFlags, wrongVMOrPort, inheritedPairAlreadyClaimed, controlClock, parentLineage, controlEntropy, labBundleProfile
 }
 
 struct RouteLabAttemptBinding: Equatable {
@@ -249,6 +249,11 @@ package final class RouteLabLaunchPair {
         return RouteLabLaunchPair(control: control, data: data, parentLineage: lineage)
     }
 
+    package func requirePinnedFreshBundle(_ spec: SpawnSpec) throws {
+        precondition(Thread.isMainThread)
+        _ = try RouteLabBundleRole.preflight(spec)
+    }
+
     fileprivate func claimControlForRetainedEndpoint() throws -> Int32 {
         dispatchPrecondition(condition: .onQueue(.main))
         guard !bound, let control, let data else { throw RouteLabRefusal.inheritedPairAlreadyClaimed }
@@ -263,6 +268,15 @@ package final class RouteLabLaunchPair {
         dispatchPrecondition(condition: .onQueue(.main))
         guard let control, let data else { throw RouteLabRefusal.parentLineage }
         try parentLineage.revalidate(controlFD: control, dataFD: data)
+    }
+
+    fileprivate func requireQuiescentDataFD() throws {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let data else { throw RouteLabRefusal.invalidDescriptors }
+        var status = pollfd(fd: data, events: Int16(POLLIN), revents: 0)
+        // Never consume, inspect, or relay payload. Even early pending data
+        // or hangup disqualifies this still-unarmed handoff.
+        guard poll(&status, 1, 0) == 0 else { throw RouteLabRefusal.unexpectedData }
     }
 
     fileprivate func closeOwnedPair() {
@@ -307,6 +321,7 @@ final class RetainedRouteLabEndpoint {
         inherited pair: RouteLabLaunchPair
     ) throws -> RetainedRouteLabEndpoint {
         dispatchPrecondition(condition: .onQueue(.main))
+        let role = try RouteLabBundleRole.preflight(resolved.spec)
         let binding = try RouteLabCommittedSnapshot.prove(resolved)
         guard machine.state == .running,
               let route = VZRouteTransport(
@@ -315,13 +330,15 @@ final class RetainedRouteLabEndpoint {
         let fd = try pair.claimControlForRetainedEndpoint()
         let endpoint = RetainedRouteLabEndpoint(binding: binding, transport: route, pair: pair)
         do {
-            let control = try RouteLabControlEndpoint(fd: fd, attempt: binding.attempt,
+            let control = try RouteLabControlEndpoint(fd: fd, attempt: binding.attempt, role: role,
                 ownsExactAttempt: { [weak machine, weak pair] in
                     guard let pair, machine?.state == .running else { return false }
                     do {
                         try pair.proveHeldParentLineage()
+                        try pair.requireQuiescentDataFD()
                         guard try RouteLabCommittedSnapshot.prove(resolved) == binding else { return false }
                         try pair.proveHeldParentLineage()
+                        try pair.requireQuiescentDataFD()
                         return machine?.state == .running
                     } catch {
                         return false

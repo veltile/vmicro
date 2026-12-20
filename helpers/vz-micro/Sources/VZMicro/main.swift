@@ -67,6 +67,13 @@ enum Helper {
         } catch {
             throw HelperError.invalidSpec("invalid spawn spec JSON: \(error.localizedDescription)")
         }
+        #if VELTILE_ROUTE_LAB
+        do {
+            try inheritedRoutePair?.requirePinnedFreshBundle(spec)
+        } catch {
+            throw HelperError.invalidSpec("invalid private route lab bundle profile")
+        }
+        #endif
         try spec.checkBootArtifacts()
         let resolved = try SpawnResolver.resolve(spec: spec)
         let listenerFd: Int32

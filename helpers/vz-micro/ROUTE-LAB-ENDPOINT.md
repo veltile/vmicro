@@ -1,4 +1,4 @@
-# Private lab endpoint and neutral V2 control offer
+# Private lab endpoint and sealed B1 unarmed grant
 The normal VZ helper still does not read fd 3/4 or advertise routing. The
 private build can retain a validated inherited pair at boot; it does not arm
 routes. CLI arguments, the environment contract, spawn JSON, capabilities,
@@ -32,7 +32,7 @@ stdin or opening runtime files. Both absent means the private build can run
 ordinary spawn without retaining an endpoint; any partial, unrelated,
 closed or preloaded pair refuses instead of falling back. A dedicated lab
 launcher must isolate unrelated inherited descriptors and not transmit until
-the private helper sends the V2 OFFER described below.
+the private helper sends the B1 OFFER described below.
 
 Normal reservation publication and release occur before VM boot and before
 retention. The successful start callback checks the exact retained VM and
@@ -49,31 +49,35 @@ and socket evidence without writing a success checkpoint. No arming, data
 descriptor accessor or drain receipt exists here. Snapshot acceptance alone
 does not enable forwarding.
 
-## Neutral boot-handshake steps (dedicated V2 FD only)
+## Dedicated B1 grant on retained control FD only
 
-OFFER (10), BIND (11), and ROLE_EPOCH_UNAVAILABLE (12) are private V2
-boot-handshake opcodes, not data-plane frames or production capabilities. On
-the already-held fd 3, main-queue nonblocking turns emit OFFER only after
-retaining the exact committed attempt. Fixed length 44: one length byte (43),
-version 2, opcode, role byte, epoch (u64 BE), raw 16-byte attempt (decoded from
-the exact 32 lowercase hexadecimal digits), host-issued tick and deadline
-(u64 BE each, CLOCK_UPTIME_RAW). OFFER has zero role and epoch; its ticks
-only bound the control handshake, not any future inbound route setup.
-On BIND, require exact attempt and unchanged tick/deadline fields, nonzero
-proposed epoch, role 1/2, and valid framing within the 2s initial budget;
-no mixed V1 fallback. Recheck the exact committed attempt and running VM
-before the reply. Malformed, late, foreign or stale input closes the pair
-without a reply. A well-formed current proposal receives
-ROLE_EPOCH_UNAVAILABLE (zero role/epoch), then the pair closes. No BOUND or
-guest data operations exist.
+Before checking boot artifacts or running SpawnResolver, the private helper
+requires an explicit create (not a resume/default), a fresh overlay and no
+previous disk ID, nil initrd, no NIC/host forwards, and one of the two sealed
+bundle **metadata** pins. The two pins determine A/B independent of guest
+names or proposal fields. The trusted directly launched controller separately
+verifies actual boot artifact bytes before handing off. A compiled helper
+with no inherited lab pair never runs this preflight.
 
-Future BIND success requires provenance from a directly launched controller
-holding independent, exact private fd lineage, plus an explicit sealed
-role/epoch grant that binds the current committed attempt and product policy.
-The current record proves VM ownership only. Names, environment, candidate
-wire fields, mock constants, or echoing the BIND are not authority. A received
-OFFER is only neutral control availability, not VM readiness for routing.
-The release build and public capability JSON remain unchanged.
+After retaining the exact committed provider attempt, send neutral B1 OFFER
+(01). OFFER is 35 bytes: one body length 34, tag B1, opcode, binary committed
+attempt[16], fresh OS-random offer ID[16]. GRANT (02) and ACK (03) are exactly
+44 bytes (body length 43), appending one role byte A=01/B=02 and BE u64 epoch
+exactly 1. This is a dedicated boot-handshake dialect, not V1/V2 setup framing.
+The offer ID is single-use correlation, not authority. No current or
+previous setup clock is communicated here; the socket handshake has one
+local absolute 2s CLOCK_UPTIME_RAW cutoff.
+
+Require a single, byte-exact GRANT: correct held attempt, offer, role pin
+and epoch. Reprove the same current running VM's durable state while
+bracketing with exact parent lineage, before granting and around ACK.
+Malformed, foreign, stale, late, preloaded or pipelined input closes
+without admitting a role. The ACK signals only **bound but unarmed**.
+Later inbound data, duplicate GRANT, EOF, or VM invalidation closes the
+pair. No guest data is read, no listener is armed, no route activated or
+policy authorized. Native role mapping trusts only the sealed build's pin
+table and the exact direct controller; it must never be derived from
+a VM name, guest arguments, arbitrary environment or a matching echo.
 
 ### Trusted launch lineage (necessary, not sufficient for a grant)
 
@@ -90,5 +94,6 @@ process replacement, unavailable identity, or a different socket pair is
 a refusal. Never read a PID/path from coordinator input.
 
 This is an inherited launch-lineage proof, not executable attestation or
-proof that any arbitrary same-UID process is trusted. It does not grant
-role/epoch or weaken the typed BIND refusal. No B1 wire is accepted here.
+proof that any arbitrary same-UID process is trusted. Lineage alone grants
+nothing; B1 must also satisfy the sealed profile, attempt identity, exact
+current grant bytes and lifecycle revalidation.
