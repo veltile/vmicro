@@ -1212,6 +1212,23 @@ fn object_dir(paths: &ResolvedPaths, digest: &str) -> PathBuf {
     paths.state_dir.join("images").join("objects").join(hex)
 }
 
+/// Publish a store object's files at mode 0644 explicitly, whatever the
+/// importing umask was: the object store lives under the caller-private
+/// 0700 state root, so the group/other bits expose nothing on the host,
+/// and the Firecracker provider stages the object with a hard link — the
+/// link shares the inode, so the published mode is what the jailed VMM
+/// sees (staging never chmods a shared inode).
+#[cfg(unix)]
+fn publish_object_modes(object: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["vmlinux", "rootfs.ext4"] {
+        let path = object.join(name);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("cannot set mode 0644 on {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 /// A private staging directory for one import in flight.
 fn staging_dir(paths: &ResolvedPaths) -> PathBuf {
     let nanos = SystemTime::now()
@@ -1354,6 +1371,7 @@ fn publish_bundle(
         }
         std::fs::rename(staging, &object)
             .map_err(|e| format!("cannot publish {}: {e}", object.display()))?;
+        publish_object_modes(&object)?;
     }
     if let Some(record) = manifest.images.iter_mut().find(|r| r.digest == digest) {
         if record.path == object {
@@ -5512,5 +5530,51 @@ mod tests {
             );
             assert_ne!(layout.short_id, "0000000000000000");
         }
+    }
+
+    /// F5: `image add` publishes store objects at mode 0644 explicitly,
+    /// even when the imported bundle files are 0600: the object store
+    /// lives under the caller-private 0700 state root, and the
+    /// Firecracker provider stages the object with a hard link — the
+    /// link shares the inode, so the published mode is what the jailed
+    /// VMM sees.
+    #[cfg(unix)]
+    #[test]
+    fn image_add_publishes_0644_objects_regardless_of_the_import_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("vmicro-fc-imgadd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        let bundle = root.join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        for name in ["vmlinux", "rootfs.ext4"] {
+            std::fs::write(bundle.join(name), format!("bytes-of-{name}")).unwrap();
+            std::fs::set_permissions(bundle.join(name), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let paths = ResolvedPaths {
+            config_path: root.join("config.toml"),
+            config: Config::default(),
+            state_dir: state.clone(),
+        };
+        let exit = super::image_add(&bundle, None, &paths);
+        assert_eq!(exit, 0);
+        // The manifest records the digest; recover it from the manifest
+        // and check the published object's modes.
+        let manifest = super::read_manifest(&paths).unwrap();
+        assert_eq!(manifest.images.len(), 1);
+        let object = manifest.images[0].path.clone();
+        for name in ["vmlinux", "rootfs.ext4"] {
+            let mode = std::fs::metadata(object.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o644,
+                "published {name} must be readable by the VMM identity"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

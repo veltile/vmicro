@@ -1119,7 +1119,8 @@ fn bundle_readable_by(path: &Path, fc_uid: u32, fc_gid: u32, what: &str) -> Resu
 
 /// Copy `source` to `staged` and accept it only when its digest matches
 /// the source's (the pinned object's bytes); a partial or mismatching copy
-/// is removed again.
+/// is removed again. The copy is a NEW inode, so it alone is chmod'ed
+/// 0644 — the source's mode is never touched.
 #[cfg(unix)]
 pub fn copy_verified(
     source: &Path,
@@ -1145,13 +1146,17 @@ pub fn copy_verified(
         let _ = std::fs::remove_file(staged);
         return verified;
     }
-    Ok(())
+    set_file_mode(staged, 0o644)
 }
 
 /// Stage one pinned bundle asset into the jail root: a hard link to the
 /// pinned object under `<state>/images/objects` (same filesystem), or,
 /// when the link fails, a copy re-hashed against the pinned bytes — a
-/// mismatch is never staged. The staged asset is mode 0644.
+/// mismatch is never staged. A hard link SHARES the source inode, so the
+/// link branch never chmods: the source must already be readable by the
+/// VMM identity (the pre-effect bundle access check guarantees it, and
+/// `image add` publishes objects at 0644), and only the copy branch sets
+/// 0644 on its own new inode.
 #[cfg(unix)]
 pub fn stage_bundle_asset(
     source: &Path,
@@ -1165,9 +1170,10 @@ pub fn stage_bundle_asset(
                 source.display(),
                 staged.display()
             )
-        })?;
+        })
+    } else {
+        Ok(())
     }
-    set_file_mode(staged, 0o644)
 }
 
 /// Link the instance's own workspace disk into the jail root under its
@@ -2757,7 +2763,11 @@ mod tests {
     }
 
     /// F3: staging rules — hard link on the same filesystem, verified copy
-    /// fallback, modes, and the never-proceed-on-mismatch rule.
+    /// fallback, and the never-proceed-on-mismatch rule. F5: a hard link
+    /// shares the inode, so the link branch NEVER chmods — a 0600 source
+    /// stays 0600 through staging (the source must already be readable by
+    /// the VMM identity; `image add` publishes objects at 0644) — while
+    /// the copy branch yields 0644 on its own new inode.
     #[cfg(unix)]
     #[test]
     fn staging_links_pins_and_refuses_mismatched_copies() {
@@ -2767,6 +2777,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let pin = root.join("vmlinux");
         std::fs::write(&pin, b"kernel-bytes").unwrap();
+        std::fs::set_permissions(&pin, std::fs::Permissions::from_mode(0o600)).unwrap();
         let staged = root.join("jail").join(JAIL_KERNEL_PATH);
         std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
         let digest = |path: &Path| {
@@ -2782,7 +2793,20 @@ mod tests {
             pin_meta.ino(),
             "a hard link shares the inode"
         );
-        assert_eq!(staged_meta.permissions().mode() & 0o777, 0o644);
+        assert_eq!(
+            staged_meta.permissions().mode() & 0o777,
+            0o600,
+            "the link shares the source inode, so its mode is the source's"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&pin)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "staging a hard link never rewrites the source mode"
+        );
         // The copy fallback verifies the copy against the pinned bytes and
         // removes a mismatching copy instead of staging it.
         std::fs::remove_file(&staged).unwrap();
@@ -2799,9 +2823,28 @@ mod tests {
             "{error}"
         );
         assert!(!staged.exists(), "a mismatching copy is not staged");
-        // A verified copy passes when the digests agree.
+        // A verified copy passes when the digests agree, lands at 0644 on
+        // the NEW inode, and leaves the 0600 source untouched.
         copy_verified(&pin, &staged, &digest).unwrap();
         assert_eq!(std::fs::read(&staged).unwrap(), b"kernel-bytes");
+        assert_eq!(
+            std::fs::symlink_metadata(&staged)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644,
+            "the copy branch sets 0644 on its own new inode"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&pin)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "the copy branch never touches the source mode"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
