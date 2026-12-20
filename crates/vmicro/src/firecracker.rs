@@ -2012,13 +2012,83 @@ pub fn kept_jail_text(jail: &Path, pid: Option<u32>, reason: KeepReason) -> Stri
     )
 }
 
+/// The vmcrate project registry file, kept in the SAME instance slot as
+/// the provider's state (see `purge_instance_directory` in the binary
+/// crate): the one co-tenant file a failed spawn's instance directory may
+/// keep without a named failure.
+#[cfg(unix)]
+const INSTANCE_REGISTRY_FILE: &str = "instance.conf";
+
+/// Why a kept instance directory is not a failed cleanup:
+/// `KeepSilently` — every remaining entry is the co-tenant's regular
+/// `instance.conf` registry file, the directory stays and NO failure is
+/// named; `Name` — anything else remains and the removal failure is
+/// named, as before.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceDirLeftover {
+    KeepSilently,
+    Name,
+}
+
+/// The verdict for an instance directory `remove_dir` could not remove
+/// because it is not empty. `entries` carries the names of every remaining
+/// entry the caller could NOT already accept as the co-tenant's registry
+/// file — a regular file named exactly [`INSTANCE_REGISTRY_FILE`]
+/// ([`unaccepted_instance_dir_leftovers`] does that filtering). An empty
+/// list proves only that file remained: the directory is kept and no
+/// failure is named, although nothing of this spawn is left. Anything
+/// else — any other name, or an `instance.conf` that is not a regular
+/// file (a symlink or directory under that name) — is named, as before.
+/// Pure and table-tested.
+#[cfg(unix)]
+pub fn instance_dir_leftover_verdict(entries: &[std::ffi::OsString]) -> InstanceDirLeftover {
+    if entries.is_empty() {
+        InstanceDirLeftover::KeepSilently
+    } else {
+        InstanceDirLeftover::Name
+    }
+}
+
+/// The names of the entries left in an instance directory whose removal
+/// failed because it was not empty, EXCLUDING the co-tenant's registry
+/// file when it is a regular file named exactly
+/// [`INSTANCE_REGISTRY_FILE`] (a symlink or a directory under that name
+/// is NOT excluded). What the list holds is what
+/// [`instance_dir_leftover_verdict`] must name. A directory that cannot
+/// be read names the directory itself — nothing can be proven, fail
+/// closed.
+#[cfg(unix)]
+fn unaccepted_instance_dir_leftovers(dir: &Path) -> Vec<std::ffi::OsString> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return vec![dir.as_os_str().to_owned()],
+    };
+    let mut leftovers = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let co_tenant_registry = name == std::ffi::OsStr::new(INSTANCE_REGISTRY_FILE)
+            && entry.file_type().is_ok_and(|file_type| file_type.is_file());
+        if !co_tenant_registry {
+            leftovers.push(name);
+        }
+    }
+    leftovers
+}
+
 /// Remove the planned artifacts of one failed spawn. Files (regular
 /// files, sockets, fifos — anything unlinkable) are unlinked; the attempt
 /// directory (the recursive entry, always planned last) is removed
 /// recursively; the `<state>/<name>` directory only when it is now empty.
-/// Symlinks are removed as links, never followed; a path that is already
-/// gone counts as removed. Every other failure is NAMED in the returned
-/// list so the guard's error can report it — nothing here is fatal.
+/// When that directory cannot be removed because it is not empty, what
+/// remains is classified ([`instance_dir_leftover_verdict`]): only the
+/// co-tenant's `instance.conf` registry file keeps the directory silently
+/// (in the product surface vmcrate keeps its own project registry in the
+/// same instance slot, so nothing of this spawn is left and the design's
+/// remove-only-when-empty rule holds); anything else is named. Symlinks
+/// are removed as links, never followed; a path that is already gone
+/// counts as removed. Every other failure is NAMED in the returned list
+/// so the guard's error can report it — nothing here is fatal.
 #[cfg(unix)]
 pub fn remove_created_artifacts(plan: &[PathBuf], attempt_dir: Option<&Path>) -> Vec<String> {
     let mut failures = Vec::new();
@@ -2041,7 +2111,17 @@ pub fn remove_created_artifacts(plan: &[PathBuf], attempt_dir: Option<&Path>) ->
             if attempt_dir == Some(path.as_path()) {
                 std::fs::remove_dir_all(path)
             } else {
-                std::fs::remove_dir(path)
+                match std::fs::remove_dir(path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                        match instance_dir_leftover_verdict(&unaccepted_instance_dir_leftovers(
+                            path,
+                        )) {
+                            InstanceDirLeftover::KeepSilently => Ok(()),
+                            InstanceDirLeftover::Name => Err(error),
+                        }
+                    }
+                    other => other,
+                }
             }
         } else {
             std::fs::remove_file(path)
@@ -3612,8 +3692,10 @@ mod tests {
     /// F4: the cleanup plan is intent-scoped (resume removes only the
     /// attempt directory), and the removal routine unlinks files, sockets
     /// and fifos, removes a planted symlink as a link (never its target),
-    /// and keeps a non-empty instance directory. Jail membership is a
-    /// pure classification of its own: see
+    /// and keeps a non-empty instance directory — named for an unknown
+    /// leftover (K3), kept silently when only the co-tenant's
+    /// `instance.conf` registry remains. Jail membership is a pure
+    /// classification of its own: see
     /// `classify_root_link_and_sweep_passes_fail_closed`.
     #[test]
     fn failed_spawn_cleanup_plan_and_removal_are_scoped_and_symlink_safe() {
@@ -3715,7 +3797,79 @@ mod tests {
             );
             drop(listener);
             let _ = std::fs::remove_dir_all(root);
+
+            // K3: an instance directory kept ONLY by the co-tenant's
+            // `instance.conf` registry stays kept and names NO failure —
+            // nothing of this spawn is left, the file is untouched.
+            let conf_root = PathBuf::from(format!(
+                "/tmp/vmicro-fc-cleanup-conf-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&conf_root);
+            let conf_dir = conf_root.join("demo");
+            std::fs::create_dir_all(&conf_dir).unwrap();
+            std::fs::write(conf_dir.join("instance.conf"), b"registry").unwrap();
+            std::fs::write(conf_root.join("workspace-demo-g2.ext4"), b"disk").unwrap();
+            let conf_created = CreatedArtifacts {
+                attempt_dir: None,
+                workspace: Some(conf_root.join("workspace-demo-g2.ext4")),
+                metadata: Some(conf_dir.join("disk.json")),
+                provider_manifest: Some(conf_dir.join("provider.json")),
+                instance_dir: Some(conf_dir.clone()),
+            };
+            let plan = failed_spawn_cleanup_plan("create", &conf_created);
+            let failures = remove_created_artifacts(&plan, None);
+            assert!(
+                !conf_root.join("workspace-demo-g2.ext4").exists(),
+                "this spawn's own files are still removed"
+            );
+            assert!(
+                conf_dir.is_dir(),
+                "the instance directory stays with the co-tenant's registry"
+            );
+            assert_eq!(
+                std::fs::read(conf_dir.join("instance.conf")).unwrap(),
+                b"registry",
+                "the co-tenant's instance.conf is untouched"
+            );
+            assert!(failures.is_empty(), "no failure is named: {failures:?}");
+            let _ = std::fs::remove_dir_all(conf_root);
         }
+    }
+
+    /// K3: the instance-directory leftover verdict keeps the directory
+    /// silently ONLY when nothing remained except the co-tenant's regular
+    /// `instance.conf` registry file — which
+    /// `unaccepted_instance_dir_leftovers` already filtered out, so an
+    /// empty list proves exactly that. Anything the caller could not
+    /// accept (another name, a second entry, an `instance.conf` that is
+    /// not a regular file) is named, as before.
+    #[cfg(unix)]
+    #[test]
+    fn instance_dir_leftover_verdict_keeps_only_the_co_tenant_registry() {
+        use std::ffi::OsString;
+        assert_eq!(
+            instance_dir_leftover_verdict(&[]),
+            InstanceDirLeftover::KeepSilently,
+            "only the co-tenant's instance.conf remained"
+        );
+        // A passed `instance.conf` was NOT a regular file (a symlink or a
+        // directory under that name): named.
+        assert_eq!(
+            instance_dir_leftover_verdict(&[OsString::from("instance.conf")]),
+            InstanceDirLeftover::Name
+        );
+        assert_eq!(
+            instance_dir_leftover_verdict(&[OsString::from("operator-file")]),
+            InstanceDirLeftover::Name
+        );
+        assert_eq!(
+            instance_dir_leftover_verdict(&[
+                OsString::from("instance.conf"),
+                OsString::from("operator-file")
+            ]),
+            InstanceDirLeftover::Name
+        );
     }
 
     /// G3: the attempt directory is a guarded artifact from the moment
