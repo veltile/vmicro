@@ -191,10 +191,13 @@ changes command success or output behavior.
 ### Linux Firecracker provider (FC-1)
 
 On Linux, `spawn` selects Firecracker when `fc_bin` is configured in
-`config.toml` or `VMICRO_FC_BIN` is set. `fc_jailer` / `VMICRO_FC_JAILER`
+`config.toml` or `VMICRO_FC_BIN` is set (configuring only the jailer does
+not select the provider). `fc_jailer` / `VMICRO_FC_JAILER`
 select the jailer; absent values use `firecracker` and `jailer` from PATH.
-`mkfs.ext4` and `/usr/bin/id` must also be available. `fc_uid` and `fc_gid`
-select the jailed VMM identity (default 1000). The jailer default seccomp
+`mkfs.ext4` and `/usr/bin/id` must also be available: `mkfs.ext4` is
+resolved from PATH, and there is no config key for it. `fc_uid` and `fc_gid`
+select the jailed VMM identity (default 1000); they have no environment
+override. The jailer default seccomp
 filter remains enabled. The provider does not configure a NIC or create or
 join a host network namespace. It creates a 2 GiB ext4 writable workspace
 disk and boots `vmlinux` with a read-only rootfs, a writable workspace
@@ -255,8 +258,16 @@ staging (pinned kernel and rootfs as hard links, or verified copies, 0644;
 the workspace linked and owned per the ownership decision, 0600; staged
 access re-verified by mode bits); the jailer; then the 15-second API socket
 wait (`firecracker-socket-timeout`), the KVM verification, the `/` and
-`/version` probes, the version comparison (`VMICRO_FC_VERSION` pin), the
+`/version` probes, the version comparison (`VMICRO_FC_VERSION` pin: when
+set, the VMM and jailer versions must equal it exactly, or the spawn
+refuses with `firecracker-version-pin-mismatch`), the
 VMM identity, and configure-and-start.
+
+**Disk identity.** `create` publishes `{disk_id,digest}` to
+`<state_dir>/<name>/disk.json`: a `disk_id` omitted in the spec binds to
+the attempt id, and the recorded digest is `image_digest` when supplied,
+otherwise the locally computed bundle digest (or `unverified-local-image`
+for explicit unpinned kernel/rootfs paths).
 
 **The jailer's stdio and the guest console.** The jailer runs with stdin
 and stdout null and stderr in `<attempt dir>/jailer.log` (created by
