@@ -1,12 +1,18 @@
 # vmcrate serial control protocol — v1
 
-**Status: implemented (shim-tested). No live serial boot has exercised the
-relay yet — live verification pending** (evidence labels follow vmcrate's
-`docs/support-matrix.md` conventions).
+**Status: implemented.** The macOS live runs of 2026-12-19 and 2026-12-20
+exercised protocol v2 (PING/EXEC/EXEC2/STATS/FLUSH_ROOT) over vsock on
+real VMs (vmcrate's `docs/support-matrix.md`, the `macos/arm64
+micro/micro` row); the Linux/Firecracker runtime remains not
+live-verified — shim- and fixture-tested only. Evidence labels follow
+vmcrate's `docs/support-matrix.md` conventions.
 
-This spec is copied verbatim from the vmcrate (tartctl repo) framing docs:
+This spec originated in the vmcrate (tartctl repo) framing docs — the
 `src/guest_transport.rs` `mod serial_rpc` module documentation and the
-`guest/agent-linux-x86_64/serial_relay.py` docstring. The Rust port in
+`guest/agent-linux-x86_64/serial_relay.py` docstring — and was copied
+verbatim at the time. The repo split moved the serial transport into this
+repository; vmcrate's `src/guest_transport.rs` module documentation
+records the move. The Rust port in
 `crates/micro-rpc` reproduces these bytes exactly. The guest-side peers are
 the Rust agent `crates/guest-agent` (`vmagent`) — the binary installed in
 the micro guest image as PID 1 (`init=/vmagent`) — and the python relay

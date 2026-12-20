@@ -96,15 +96,16 @@ distinguishes alive, finished, and unknown process identity. Unknown identity
 refuses without signaling or cleanup. The lifecycle lock is stored outside
 the deletable instance directory at `<root>/locks/<name>.lifecycle`.
 
-The VZ configuration uses `VZLinuxBootLoader` with the command line
+The VZ configuration uses `VZLinuxBootLoader` with the fixed command line
 
-    console=hvc0 quiet init=/vmagent root=/dev/vda rw
+    console=hvc0 quiet root=/dev/vda rw init=/vmagent --vsock
 
-To have the guest agent serve the protocol over the bridge (instead of
-only its console), boot it in vsock mode by appending the agent argument:
-`init=/vmagent --vsock` (the kernel passes the remaining command line to
-init as argv). hvc0 console and virtio-socket are independent devices, so
-no other part of the command line changes.
+The helper bakes the `--vsock` agent argument in (`VMEngine.swift`);
+there is no knob to append or remove it (the kernel passes the remaining
+command line to init as argv). The guest always boots in vsock mode, so
+the agent dials the helper's bridge and serves the protocol there, with
+the console as diagnostics-out and its dial-exhaustion fallback. hvc0
+console and virtio-socket are independent devices.
 
 VZ's `VZVirtioConsoleDeviceSerialPortConfiguration` enumerates in the Linux
 guest as `/dev/hvc0` (virtio console) — not `ttyS0` (16550A, used by the

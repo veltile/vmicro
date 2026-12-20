@@ -48,7 +48,10 @@ cargo check --locked --target x86_64-unknown-linux-gnu --tests
 ```
 
 For Swift changes, run `swift build -c release` in `helpers/vz-micro`; full
-`swift test` is not a reliable check on the development Mac. For changes to
+`swift test` is not a reliable check on the development Mac — before
+believing a red (or green) result, follow the retry/remedy protocol at the
+top of `docs/vz-helper.md` (retry once; `swift package purge-cache`; remove
+the stale `helpers/vz-micro/.build/out` XCBuild cache). For changes to
 `guest/agent-linux-x86_64/serial_relay.py`, run
 `PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile
 guest/agent-linux-x86_64/serial_relay.py`. For changes to
@@ -62,7 +65,10 @@ commits.
 are required, and `PLACEHOLDER` values are rejected. Kernel digests are pinned
 in `.github/workflows/image.yml` and checked by `verify_kernel`. The
 `.github/workflows/kernel.yml` workflow (`micro-kernel`) builds both
-architectures; `.github/workflows/image.yml` (`guest-image`) depends on it.
+architectures; it is `workflow_dispatch`-only, and a dispatched kernel
+rebuild must be followed by re-pinning `KERNEL_IMAGE_SHA256_*` in
+`.github/workflows/image.yml`. `.github/workflows/image.yml`
+(`guest-image`) depends on it.
 
 ## Executor workflow
 

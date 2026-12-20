@@ -57,8 +57,10 @@ verification posture:
 
 Supporting crates:
 
-- `crates/micro-rpc` — protocol v1/v2 framing ported verbatim from vmcrate
-  (`mod serial_rpc`), transport-neutral behind a `ByteStreamDialer` trait
+- `crates/micro-rpc` — protocol v1/v2 framing ported verbatim from vmcrate's
+  former `mod serial_rpc` (the serial transport moved to this repository at
+  the repo split; vmcrate's `src/guest_transport.rs` records the move),
+  transport-neutral behind a `ByteStreamDialer` trait
   (std `UnixStream`; the Hyper-V named pipe on Windows; the Firecracker
   vsock packet dialer lives in `crates/vmicro`), shim-tested against fake
   relays and framing unit tests.
