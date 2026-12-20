@@ -1285,7 +1285,9 @@ fn object_dir(paths: &ResolvedPaths, digest: &str) -> PathBuf {
 /// 0700 state root, so the group/other bits expose nothing on the host,
 /// and the Firecracker provider stages the object with a hard link — the
 /// link shares the inode, so the published mode is what the jailed VMM
-/// sees (staging never chmods a shared inode).
+/// sees (staging never chmods a shared inode). Applied to a fresh
+/// publish AND to a dedup hit: a re-added bundle re-applies the mode to
+/// an object an older build may have published at its import mode.
 #[cfg(unix)]
 fn publish_object_modes(object: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -1431,6 +1433,12 @@ fn publish_bundle(
                 ));
             }
         }
+        // The dedup hit re-applies the published modes: an object
+        // published by an older build may still carry its import mode
+        // (0600), and the jailed VMM reaches the object only through
+        // those bits. Idempotent — it is the store's own object under
+        // the 0700 state root.
+        publish_object_modes(&object)?;
         let _ = std::fs::remove_dir_all(staging);
     } else {
         if let Some(parent) = object.parent() {
@@ -5673,6 +5681,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// G7: a re-added bundle whose object already exists (a dedup hit)
+    /// re-applies the published modes — an object an older build
+    /// published at its import mode 0600 becomes 0644, so the VMM
+    /// identity can read it.
+    #[cfg(unix)]
+    #[test]
+    fn image_add_reapplies_0644_to_an_existing_object_on_a_dedup_hit() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("vmicro-fc-imgdedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        let bundle = root.join("bundle");
+        std::fs::create_dir_all(&bundle).unwrap();
+        for name in ["vmlinux", "rootfs.ext4"] {
+            std::fs::write(bundle.join(name), format!("bytes-of-{name}")).unwrap();
+            std::fs::set_permissions(bundle.join(name), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let paths = ResolvedPaths {
+            config_path: root.join("config.toml"),
+            config: Config::default(),
+            state_dir: state.clone(),
+        };
+        assert_eq!(super::image_add(&bundle, None, &paths), 0);
+        let manifest = super::read_manifest(&paths).unwrap();
+        assert_eq!(manifest.images.len(), 1);
+        let object = manifest.images[0].path.clone();
+        // An object published by an older build: the store bytes are
+        // right, the mode is not.
+        for name in ["vmlinux", "rootfs.ext4"] {
+            std::fs::set_permissions(object.join(name), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        // The same bundle again: the dedup hit must re-apply 0644.
+        assert_eq!(super::image_add(&bundle, None, &paths), 0);
+        for name in ["vmlinux", "rootfs.ext4"] {
+            let mode = std::fs::metadata(object.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o644, "{name} re-applied on the dedup hit");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
     /// F6: the provider footprint is removed BEFORE the generic directory
     /// purge, in a retry-safe order: a forced purge_instance_directory
     /// failure leaves a state where a second purge succeeds and nothing
