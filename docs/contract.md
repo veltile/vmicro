@@ -561,12 +561,6 @@ only for legacy records) and, for `vsock` records, the allocated
 `<root>/<name>/relay.sock`. Names are limited to 1–128 ASCII letters, digits,
 dot, underscore, and hyphen, excluding `.` and `..`.
 
-    $MICRO_STATE/micro/<vm-id>/rpc.sock
-
-The socket speaks the vmcrate serial control protocol (see
-`docs/protocol.md`); `crates/micro-rpc` is the reference client. One
-request per connection; the host bounds every exchange.
-
 ## Exit codes
 
 `exec` defaults to a 300-second budget; `--timeout-ms` overrides it. The
