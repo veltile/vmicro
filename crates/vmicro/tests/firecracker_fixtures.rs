@@ -98,8 +98,8 @@ fn layout_accepts_only_16_lowercase_hex_digits_as_the_jail_id() {
 /// byte `sun_path` bound.
 #[test]
 fn layout_refusal_reports_the_offending_path_and_byte_length() {
-    // A state root chosen so the api socket still fits (59 + 48 = 107 bytes)
-    // and the vsock socket is the first to exceed the bound (59 + 49 = 108).
+    // A state root chosen so the api socket still fits (60 + 47 = 107 bytes)
+    // and the vsock socket is the first to exceed the bound (60 + 49 = 109).
     let state = std::path::Path::new("/tmp").join(format!("v{}", "l".repeat(54)));
     let error =
         firecracker::firecracker_layout(&state, "firecracker", "0123456789abcdef").unwrap_err();
