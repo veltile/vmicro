@@ -4484,20 +4484,25 @@ fn managed_vz_stop_policy(
     // them here; partial ownership is never a legacy authority.
     if instance.owner_run_id.is_none()
         && instance.attempt_id.is_none()
-        && generation.is_none()
         && attempt.is_none()
         && owner.is_none()
     {
-        if instance.spawn_claim_id.as_deref().is_some_and(|claim| {
+        if generation.is_some_and(|value| {
+            !is_valid_generation(value) || Some(value) != instance.generation.as_deref()
+        }) || instance.spawn_claim_id.as_deref().is_some_and(|claim| {
             !is_valid_attempt_id(claim)
                 || !instance
                     .generation
                     .as_deref()
                     .is_some_and(is_valid_generation)
         }) {
-            return Err("standalone VZ stop has an orphaned or malformed spawn claim");
+            return Err(
+                "standalone VZ stop has an orphaned or malformed spawn claim or generation",
+            );
         }
-        // Durable handoff/disk/birth checks still run under the lifecycle lock.
+        // A provider-generated generation, or a matching generation-only
+        // caller guard, is not a project owner/attempt. Durable handoff,
+        // disk and proc-start checks still run under the lifecycle lock.
         return Ok(false);
     }
     if !instance
@@ -5415,17 +5420,26 @@ mod tests {
             crate::managed_vz_stop_policy(&truly_unowned, None, None, None),
             Ok(false)
         );
-        for (g, att, own) in [
-            (Some(generation), None, None),
-            (None, Some(attempt), None),
-            (None, None, Some(owner)),
-        ] {
+        assert_eq!(
+            crate::managed_vz_stop_policy(&truly_unowned, Some(generation), None, None),
+            Ok(false)
+        );
+        assert!(
+            crate::managed_vz_stop_policy(&truly_unowned, Some("bad-generation"), None, None)
+                .is_err()
+        );
+        for (g, att, own) in [(None, Some(attempt), None), (None, None, Some(owner))] {
             assert!(crate::managed_vz_stop_policy(&truly_unowned, g, att, own).is_err());
         }
         let mut claimed_unowned = value.clone();
         claimed_unowned["spawn_claim_id"] = serde_json::json!(attempt);
         assert_eq!(
-            crate::managed_vz_stop_policy(&instance(claimed_unowned.clone()), None, None, None),
+            crate::managed_vz_stop_policy(
+                &instance(claimed_unowned.clone()),
+                Some(generation),
+                None,
+                None
+            ),
             Ok(false)
         );
         claimed_unowned["generation"] = serde_json::Value::Null;
