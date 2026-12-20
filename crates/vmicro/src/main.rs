@@ -3124,6 +3124,16 @@ fn stop(
         eprintln!("owner mismatch for instance {name}; stop refused");
         return 1;
     }
+    #[cfg(target_os = "macos")]
+    let managed_graceful =
+        match managed_vz_stop_policy(&instance, generation, attempt_id, owner_run_id) {
+            Ok(value) => value,
+            Err(reason) => {
+                eprintln!("instance {name}: {reason}; preserving marker and reservation");
+                return 1;
+            }
+        };
+    #[cfg(not(target_os = "macos"))]
     if instance.spawn_claim_id.is_some()
         && instance.owner_run_id.is_some()
         && (generation.is_none() || attempt_id.is_none() || owner_run_id.is_none())
@@ -3131,13 +3141,18 @@ fn stop(
         eprintln!("owned VZ stop requires generation, attempt and owner");
         return 1;
     }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let managed_graceful = false;
     #[cfg(unix)]
     {
         stop_unix(
             name,
             &dir,
             &instance,
-            generation,
+            UnixStopMode {
+                generation,
+                managed_graceful,
+            },
             flush,
             retain_reservation,
             paths,
@@ -4214,11 +4229,20 @@ fn lock_instance_lifecycle(
 }
 
 #[cfg(unix)]
+struct UnixStopMode<'a> {
+    generation: Option<&'a str>,
+    managed_graceful: bool,
+}
+
+#[cfg(unix)]
 fn stop_unix(
     name: &str,
     dir: &std::path::Path,
     instance: &Instance,
-    generation: Option<&str>,
+    UnixStopMode {
+        generation,
+        managed_graceful,
+    }: UnixStopMode<'_>,
     flush: bool,
     retain_reservation: bool,
     paths: &ResolvedPaths,
@@ -4297,72 +4321,94 @@ fn stop_unix(
         }
         // The helper can use the same lock during graceful exit, so release
         // it before waiting. The exact identity is checked again to clean up.
-        let _ = signal(-pid, libc::SIGTERM);
-        let _ = signal(pid, libc::SIGTERM);
-    }
-    let mut dead = false;
-    for _ in 0..20 {
-        if process_confirmed_dead(pid) {
-            dead = true;
-            break;
+        if let Err(error) = request_unix_stop(pid, managed_graceful, signal) {
+            eprintln!(
+                "instance {name}: managed VZ shutdown request failed: {error}; preserving marker and reservation"
+            );
+            return 1;
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    if !dead {
-        let alive = match verify_process_identity(name, pid, instance) {
-            Ok(false) => {
+    let dead = if managed_graceful {
+        if !wait_for_managed_vz_death(
+            std::time::Instant::now() + MANAGED_VZ_STOP_WAIT,
+            || process_confirmed_dead(pid),
+            std::time::Instant::now,
+            std::thread::sleep,
+        ) {
+            eprintln!(
+                "instance {name}: managed VZ graceful stop timed out; no forced signal sent, preserving marker and reservation"
+            );
+            return 1;
+        }
+        true
+    } else {
+        let mut dead = false;
+        for _ in 0..20 {
+            if process_confirmed_dead(pid) {
                 dead = true;
-                false
+                break;
             }
-            #[cfg(target_os = "macos")]
-            Err(error @ StopIdentityError::Unavailable { .. }) => {
-                // Birth-token retrieval can become unavailable while a
-                // terminating VZ helper still answers kill(pid, 0). Do not
-                // escalate or equate unavailable identity with death.
-                // Wait only for independent kernel death evidence, then
-                // keep the original in-memory marker for terminal binding.
-                if !await_vz_post_signal_death(
-                    || process_confirmed_dead(pid),
-                    || std::thread::sleep(Duration::from_millis(100)),
-                ) {
-                    eprintln!("{error} (after shutdown signal; death unconfirmed)");
-                    return 1;
-                }
-                dead = true;
-                false
-            }
-            Err(msg) => {
-                eprintln!("{msg} (after shutdown signal)");
-                return 1;
-            }
-            Ok(true) => true,
-        };
-        if let Some(kill_result) = signal_after_recheck(alive, || signal(pid, libc::SIGKILL))
-            && kill_result == 0
-        {
-            // Signal delivery is not death: wait it out within a bounded
-            // window before declaring the teardown confirmed.
-            for _ in 0..20 {
-                if process_confirmed_dead(pid) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !dead {
+            let alive = match verify_process_identity(name, pid, instance) {
+                Ok(false) => {
                     dead = true;
-                    break;
+                    false
                 }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        } else if alive {
-            match std::io::Error::last_os_error().raw_os_error() {
-                Some(libc::ESRCH) => dead = true,
-                Some(libc::EPERM) => {
-                    eprintln!("failed to stop instance {name}: permission denied sending SIGKILL");
+                #[cfg(target_os = "macos")]
+                Err(error @ StopIdentityError::Unavailable { .. }) => {
+                    // Birth-token retrieval can become unavailable while a
+                    // terminating VZ helper still answers kill(pid, 0). Do not
+                    // escalate or equate unavailable identity with death.
+                    // Wait only for independent kernel death evidence, then
+                    // keep the original in-memory marker for terminal binding.
+                    if !await_vz_post_signal_death(
+                        || process_confirmed_dead(pid),
+                        || std::thread::sleep(Duration::from_millis(100)),
+                    ) {
+                        eprintln!("{error} (after shutdown signal; death unconfirmed)");
+                        return 1;
+                    }
+                    dead = true;
+                    false
+                }
+                Err(msg) => {
+                    eprintln!("{msg} (after shutdown signal)");
                     return 1;
                 }
-                _ => {
-                    eprintln!("failed to stop instance {name}: could not send SIGKILL");
-                    return 1;
+                Ok(true) => true,
+            };
+            if let Some(kill_result) = signal_after_recheck(alive, || signal(pid, libc::SIGKILL))
+                && kill_result == 0
+            {
+                // Signal delivery is not death: wait it out within a bounded
+                // window before declaring the teardown confirmed.
+                for _ in 0..20 {
+                    if process_confirmed_dead(pid) {
+                        dead = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            } else if alive {
+                match std::io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ESRCH) => dead = true,
+                    Some(libc::EPERM) => {
+                        eprintln!(
+                            "failed to stop instance {name}: permission denied sending SIGKILL"
+                        );
+                        return 1;
+                    }
+                    _ => {
+                        eprintln!("failed to stop instance {name}: could not send SIGKILL");
+                        return 1;
+                    }
                 }
             }
         }
-    }
+        dead
+    };
     if !dead {
         // An unconfirmed teardown preserves the record: the next stop (or a
         // human) reconciles instead of this call pretending the instance is
@@ -4426,6 +4472,99 @@ fn stop_unix(
         }
     }
 }
+#[cfg(target_os = "macos")]
+fn managed_vz_stop_policy(
+    instance: &Instance,
+    generation: Option<&str>,
+    attempt: Option<&str>,
+    owner: Option<&str>,
+) -> Result<bool, &'static str> {
+    // Standalone historical records can have a provider-assigned generation.
+    // Only an explicit binding or the additional managed markers distinguish
+    // them here; partial ownership is never a legacy authority.
+    if instance.owner_run_id.is_none()
+        && instance.attempt_id.is_none()
+        && generation.is_none()
+        && attempt.is_none()
+        && owner.is_none()
+    {
+        if instance.spawn_claim_id.as_deref().is_some_and(|claim| {
+            !is_valid_attempt_id(claim)
+                || !instance
+                    .generation
+                    .as_deref()
+                    .is_some_and(is_valid_generation)
+        }) {
+            return Err("standalone VZ stop has an orphaned or malformed spawn claim");
+        }
+        // Durable handoff/disk/birth checks still run under the lifecycle lock.
+        return Ok(false);
+    }
+    if !instance
+        .spawn_claim_id
+        .as_deref()
+        .is_some_and(is_valid_attempt_id)
+        || !generation.is_some_and(is_valid_generation)
+        || !attempt.is_some_and(is_valid_attempt_id)
+        || !owner.is_some_and(|value| !value.trim().is_empty())
+        || generation != instance.generation.as_deref()
+        || attempt != instance.attempt_id.as_deref()
+        || owner != instance.owner_run_id.as_deref()
+    {
+        return Err(
+            "managed VZ stop requires a committed claim and exact generation, attempt and owner",
+        );
+    }
+    Ok(true)
+}
+
+// The paired Swift RequestedVZStopProof gives the provider callback five
+// seconds. Allow bounded additional time for the helper and parent to
+// publish the terminal proof and record independent process death.
+#[cfg(unix)]
+const MANAGED_VZ_STOP_WAIT: Duration = Duration::from_secs(7);
+
+#[cfg(unix)]
+fn request_unix_stop(
+    pid: i32,
+    managed_graceful: bool,
+    mut send: impl FnMut(i32, i32) -> i32,
+) -> std::io::Result<()> {
+    if managed_graceful {
+        // Exactly the verified helper; do not signal its process group.
+        if send(pid, libc::SIGTERM) != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+            // Death still requires independent proof and a matching receipt.
+        }
+    } else {
+        let _ = send(-pid, libc::SIGTERM);
+        let _ = send(pid, libc::SIGTERM);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn wait_for_managed_vz_death(
+    deadline: std::time::Instant,
+    mut confirms_death: impl FnMut() -> bool,
+    mut now: impl FnMut() -> std::time::Instant,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    loop {
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return false;
+        }
+        if confirms_death() {
+            return now() < deadline;
+        }
+        sleep(Duration::from_millis(100).min(remaining));
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn await_vz_post_signal_death(
     mut confirms_death: impl FnMut() -> bool,
@@ -4534,6 +4673,26 @@ fn firecracker_terminal_evidence(
     let pid_gone = process_confirmed_dead(instance.pid as i32);
     firecracker::terminal_stop_evidence(pid_gone, firecracker::probe_api_socket(&socket))
 }
+#[cfg(all(unix, not(target_os = "linux")))]
+fn require_vz_stop_proofs(
+    helper_dead: bool,
+    terminal: impl FnOnce() -> Result<VzTerminalProof, String>,
+) -> Result<(), String> {
+    if !helper_dead {
+        return Err("exact helper death not independently confirmed".into());
+    }
+    match terminal()? {
+        VzTerminalProof::ObservedRequestedStop => Ok(()),
+        VzTerminalProof::Missing => Err("no terminal evidence from the VZ helper".into()),
+        VzTerminalProof::HistoricalOnly => {
+            Err("historical VZ terminal evidence has no positive requested provider stop".into())
+        }
+        VzTerminalProof::UnexpectedStop => {
+            Err("VZ terminal evidence does not describe a requested stop".into())
+        }
+    }
+}
+
 #[cfg(unix)]
 fn finish_confirmed_dead(
     name: &str,
@@ -4567,24 +4726,9 @@ fn finish_confirmed_dead(
         }
         let dead =
             i32::try_from(instance.pid).is_ok_and(|pid| pid > 1 && process_confirmed_dead(pid));
-        if !dead {
-            eprintln!(
-                "instance {name}: exact helper death not independently confirmed; finish refused, preserving marker and reservation"
-            );
-            return 1;
-        }
-        let refusal = match read_vz_terminal_proof(name, instance, paths) {
-            Ok(VzTerminalProof::ObservedRequestedStop) => None,
-            Ok(VzTerminalProof::Missing) => Some("no terminal evidence from the VZ helper".into()),
-            Ok(VzTerminalProof::HistoricalOnly) => Some(
-                "historical VZ terminal evidence has no positive requested provider stop".into(),
-            ),
-            Ok(VzTerminalProof::UnexpectedStop) => {
-                Some("VZ terminal evidence does not describe a requested stop".into())
-            }
-            Err(error) => Some(error),
-        };
-        if let Some(reason) = refusal {
+        if let Err(reason) =
+            require_vz_stop_proofs(dead, || read_vz_terminal_proof(name, instance, paths))
+        {
             eprintln!(
                 "instance {name}: {reason}; finish refused, preserving marker and reservation"
             );
@@ -5217,6 +5361,125 @@ fn manifest_matches_attempt(entries: &[String], exec_file_name: &str, attempt_id
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn managed_stop_sends_one_term_and_times_out_without_escalation() {
+        let mut signals = Vec::new();
+        crate::request_unix_stop(234, true, |pid, signal| {
+            signals.push((pid, signal));
+            0
+        })
+        .unwrap();
+
+        let start = std::time::Instant::now();
+        let now = std::cell::Cell::new(start);
+        let deadline = start + crate::MANAGED_VZ_STOP_WAIT;
+        assert!(!crate::wait_for_managed_vz_death(
+            deadline,
+            || false,
+            || now.get(),
+            |pause| now.set(now.get() + pause)
+        ));
+        assert_eq!(now.get(), deadline);
+        assert_eq!(signals, [(234, libc::SIGTERM)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_stop_wait_allows_swift_deadline_and_checks_exact_death() {
+        let start = std::time::Instant::now();
+        let now = std::cell::Cell::new(start);
+        let provider_finishes = start + std::time::Duration::from_millis(5200);
+        assert!(crate::wait_for_managed_vz_death(
+            start + crate::MANAGED_VZ_STOP_WAIT,
+            || now.get() >= provider_finishes,
+            || now.get(),
+            |pause| now.set(now.get() + pause)
+        ));
+        assert!(now.get() >= provider_finishes);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn managed_stop_partial_bindings_never_fall_back_to_legacy() {
+        let generation = "acbedf";
+        let attempt = "0123456789abcdef0123456789abcdef";
+        let owner = "project-run";
+        let mut value = serde_json::json!({
+            "pid": 234, "socket_path": "/synthetic/relay.sock", "image": "/synthetic/overlay.img",
+            "created_unix": 1, "proc_start": 2, "generation": generation
+        });
+        let instance = |v| serde_json::from_value::<Instance>(v).unwrap();
+        let truly_unowned = instance(value.clone());
+        assert_eq!(
+            crate::managed_vz_stop_policy(&truly_unowned, None, None, None),
+            Ok(false)
+        );
+        for (g, att, own) in [
+            (Some(generation), None, None),
+            (None, Some(attempt), None),
+            (None, None, Some(owner)),
+        ] {
+            assert!(crate::managed_vz_stop_policy(&truly_unowned, g, att, own).is_err());
+        }
+        let mut claimed_unowned = value.clone();
+        claimed_unowned["spawn_claim_id"] = serde_json::json!(attempt);
+        assert_eq!(
+            crate::managed_vz_stop_policy(&instance(claimed_unowned.clone()), None, None, None),
+            Ok(false)
+        );
+        claimed_unowned["generation"] = serde_json::Value::Null;
+        assert!(
+            crate::managed_vz_stop_policy(&instance(claimed_unowned), None, None, None).is_err()
+        );
+        for field in ["attempt_id", "owner_run_id"] {
+            let mut partial = value.clone();
+            partial[field] = serde_json::json!(attempt);
+            assert!(crate::managed_vz_stop_policy(&instance(partial), None, None, None).is_err());
+        }
+        value["spawn_claim_id"] = serde_json::json!("e".repeat(32));
+        value["owner_run_id"] = serde_json::json!(owner);
+        value["attempt_id"] = serde_json::json!(attempt);
+        let owned = instance(value.clone());
+        assert_eq!(
+            crate::managed_vz_stop_policy(&owned, Some(generation), Some(attempt), Some(owner)),
+            Ok(true)
+        );
+        assert!(
+            crate::managed_vz_stop_policy(&owned, Some(generation), None, Some(owner)).is_err()
+        );
+        value["spawn_claim_id"] = serde_json::json!("truncated");
+        assert!(
+            crate::managed_vz_stop_policy(
+                &instance(value),
+                Some(generation),
+                Some(attempt),
+                Some(owner)
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn managed_stop_exact_death_without_terminal_proof_is_not_success() {
+        assert!(crate::require_vz_stop_proofs(false, || panic!("death not proven")).is_err());
+        assert_eq!(
+            crate::require_vz_stop_proofs(true, || Ok(crate::VzTerminalProof::Missing)),
+            Err("no terminal evidence from the VZ helper".into())
+        );
+        assert!(
+            crate::require_vz_stop_proofs(true, || Ok(crate::VzTerminalProof::UnexpectedStop))
+                .is_err()
+        );
+        assert!(
+            crate::require_vz_stop_proofs(true, || Ok(
+                crate::VzTerminalProof::ObservedRequestedStop
+            ))
+            .is_ok()
+        );
+    }
+
     use super::signal_after_recheck;
     // The stop-writer tests hold the same lifecycle lock the stop command
     // holds; finish_confirmed_dead is unix-only, and the D3 regression
