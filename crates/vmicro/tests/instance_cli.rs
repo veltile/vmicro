@@ -1959,6 +1959,10 @@ fn a_fresh_lifecycle_after_a_purged_resume_chain_is_stoppable() {
     );
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["state"], "absent");
+    // The two fields vmcrate's `require_project_create_history_absent`
+    // admits the next create on, pinned next to the rest of the record.
+    assert_eq!(status["retired"]["schema_version"], 1);
+    assert_eq!(status["retired"]["owner_run_id"], owner);
     assert_eq!(status["retired"]["attempt_id"], third_attempt);
     assert_eq!(status["retired"]["generation"], second_generation);
     assert_eq!(status["retired"]["disk_id"], third_attempt);
