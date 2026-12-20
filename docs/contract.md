@@ -419,6 +419,15 @@ arms its listener after VM start, so early refusals are retried) and, on
 exhaustion, falls back to console stdio serving instead of exiting — as
 PID 1 it never dies on a dial failure.
 
+As PID 1 the agent never ends on its own: a transport that ends or cannot
+start, and a command-line error (including `-h`/`--help`), each log one
+line and park the process — only the SIGTERM handler ends it (killing every
+tracked child process group, exit 0), and the host's readiness timeout
+decides the VM's fate. On a read-only rootfs the image must carry the
+`/dev`, `/proc` and `/sys` directories: the agent mounts devtmpfs (devpts
+fallback), proc and sys itself but cannot create the mount-point
+directories there.
+
 The registry root is `$VMICRO_STATE_DIR` when set, otherwise `/tmp/vmicro`.
 The VZ helper claims the name at `<root>/reservations/<name>.json` before disk
 or socket setup. Schema 2 stores a unique `claim_id` and a nested binding
