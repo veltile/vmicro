@@ -319,6 +319,311 @@ mod tests {
     }
 
     #[test]
+    fn non_retired_pointer_drift_still_refuses_byte_identically() {
+        use std::os::unix::fs::DirBuilderExt;
+        let state = std::env::temp_dir().join(format!(
+            "vmicro-receipt-unretired-drift-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let paths = crate::ResolvedPaths {
+            config_path: state.join("config.toml"),
+            config: crate::Config::default(),
+            state_dir: state.clone(),
+        };
+        let name = "machine";
+        let slot = state.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&slot).unwrap();
+        let disk_id = "dddddddddddddddddddddddddddddddd";
+        fs::write(
+            slot.join("disk.json"),
+            format!(r#"{{"disk_id":"{disk_id}"}}"#),
+        )
+        .unwrap();
+        let attempt1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let attempt2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let synthetic = |attempt: &str, generation: &str, claim: &str| crate::Instance {
+            pid: 1,
+            proc_start: Some(1),
+            socket_path: slot.join("relay.sock"),
+            image: slot.join("overlay.img").display().to_string(),
+            created_unix: 1,
+            generation: Some(generation.to_owned()),
+            attempt_id: Some(attempt.to_owned()),
+            disk_id: Some(disk_id.to_owned()),
+            spawn_claim_id: Some(claim.to_owned()),
+            owner_run_id: Some("owner-run".to_owned()),
+            service_id: None,
+            hyperv_vmid: None,
+            transport: None,
+            vsock_cid: None,
+            forwards: Vec::new(),
+        };
+        let held = crate::lock_instance_lifecycle(&state, name).unwrap();
+        let first = synthetic(attempt1, "abcdea", "00000000000000000000000000000001");
+        crate::write_stop_receipt(name, &first, false, &paths).unwrap();
+        let journal = state.join("receipts").join(name);
+        let old = journal.join(format!("{attempt1}.json"));
+        let old_receipt = fs::read(&old).unwrap();
+        let resume = journal.join("resume.json");
+        let old_pointer = fs::read(&resume).unwrap();
+        // Nothing about the pointer's chain is journaled as retired, so a
+        // different generation still refuses and leaves every file
+        // byte-identical.
+        let drift = synthetic(attempt2, "abcdeb", "00000000000000000000000000000002");
+        assert!(
+            crate::write_stop_receipt(name, &drift, false, &paths)
+                .unwrap_err()
+                .contains("resume receipt belongs to another machine binding")
+        );
+        assert_eq!(fs::read(&old).unwrap(), old_receipt);
+        assert_eq!(fs::read(&resume).unwrap(), old_pointer);
+        assert!(!journal.join(format!("{attempt2}.json")).exists());
+        drop(held);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    /// The journal transaction that retires the first lifecycle's chain,
+    /// exactly as the purge command drives it.
+    #[cfg(target_os = "macos")]
+    fn journal_retirement(
+        state: &Path,
+        name: &str,
+        generation: &str,
+        attempt: &str,
+        owner: &str,
+        disk: &str,
+    ) {
+        let binding = crate::purge_history::PurgeBinding {
+            name: name.to_owned(),
+            owner_run_id: owner.to_owned(),
+            generation: generation.to_owned(),
+            attempt_id: attempt.to_owned(),
+            disk_id: disk.to_owned(),
+        };
+        let target = crate::purge_guard::PurgeTarget {
+            name,
+            generation,
+            attempt: Some(attempt),
+            owner: Some(owner),
+            disk_id: Some(disk),
+            flushed: false,
+        };
+        let before = crate::purge_guard::snapshot_purge_stop(state, &target).unwrap();
+        crate::purge_journal::execute(state, &binding, &before, false).unwrap();
+    }
+
+    /// The slot a fresh create leaves behind: private, carrying the new
+    /// disk record, without a runtime marker.
+    #[cfg(target_os = "macos")]
+    fn fresh_lifecycle_slot(state: &Path, name: &str, disk: &str) {
+        use std::os::unix::fs::DirBuilderExt;
+        let slot = state.join(name);
+        if let Err(error) = fs::DirBuilder::new().mode(0o700).create(&slot)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            panic!("cannot create the lifecycle slot: {error}");
+        }
+        fs::write(slot.join("disk.json"), format!(r#"{{"disk_id":"{disk}"}}"#)).unwrap();
+        fs::write(slot.join("overlay.img"), b"overlay").unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_retired_chain_waives_the_pointer_refusal_for_a_new_lifecycle() {
+        use std::os::unix::fs::DirBuilderExt;
+        let state = std::env::temp_dir().join(format!(
+            "vmicro-receipt-retired-waiver-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let paths = crate::ResolvedPaths {
+            config_path: state.join("config.toml"),
+            config: crate::Config::default(),
+            state_dir: state.clone(),
+        };
+        let name = "machine";
+        let owner = "owner-run";
+        let slot = state.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&slot).unwrap();
+        let disk1 = "dddddddddddddddddddddddddddddddd";
+        let disk2 = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        fs::write(
+            slot.join("disk.json"),
+            format!(r#"{{"disk_id":"{disk1}"}}"#),
+        )
+        .unwrap();
+        fs::write(slot.join("overlay.img"), b"overlay").unwrap();
+        let attempt1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let attempt2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let synthetic =
+            |attempt: &str, generation: &str, disk: &str, claim: &str| crate::Instance {
+                pid: 1,
+                proc_start: Some(1),
+                socket_path: slot.join("relay.sock"),
+                image: slot.join("overlay.img").display().to_string(),
+                created_unix: 1,
+                generation: Some(generation.to_owned()),
+                attempt_id: Some(attempt.to_owned()),
+                disk_id: Some(disk.to_owned()),
+                spawn_claim_id: Some(claim.to_owned()),
+                owner_run_id: Some(owner.to_owned()),
+                service_id: None,
+                hyperv_vmid: None,
+                transport: None,
+                vsock_cid: None,
+                forwards: Vec::new(),
+            };
+        let held = crate::lock_instance_lifecycle(&state, name).unwrap();
+        let first = synthetic(
+            attempt1,
+            "abcdea",
+            disk1,
+            "00000000000000000000000000000001",
+        );
+        crate::write_stop_receipt(name, &first, false, &paths).unwrap();
+        let journal = state.join("receipts").join(name);
+        let old = journal.join(format!("{attempt1}.json"));
+        let old_receipt = fs::read(&old).unwrap();
+        let resume = journal.join("resume.json");
+        drop(held);
+        // The purge of (owner, abcdea, attempt1, disk1) journals the chain
+        // as retired and removes the slot; the pointer stays as history.
+        journal_retirement(&state, name, "abcdea", attempt1, owner, disk1);
+        assert!(old.exists(), "the retired receipt is retained");
+        assert_eq!(fs::read(&old).unwrap(), old_receipt);
+        assert!(!slot.exists(), "the purge removes the slot");
+
+        // The next lifecycle creates its own slot with a new disk, and its
+        // stop is admitted although the pointer names the retired chain.
+        fresh_lifecycle_slot(&state, name, disk2);
+        let second = synthetic(
+            attempt2,
+            "abcdeb",
+            disk2,
+            "00000000000000000000000000000002",
+        );
+        let held = crate::lock_instance_lifecycle(&state, name).unwrap();
+        crate::write_stop_receipt(name, &second, false, &paths).unwrap();
+        let second_receipt: crate::StopReceipt =
+            crate::decode_receipt(&fs::read(journal.join(format!("{attempt2}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(second_receipt.generation.as_deref(), Some("abcdeb"));
+        assert_eq!(second_receipt.disk_id.as_deref(), Some(disk2));
+        assert_eq!(second_receipt.attempt_id.as_deref(), Some(attempt2));
+        assert_eq!(second_receipt.owner_run_id.as_deref(), Some(owner));
+        let pointer: serde_json::Value =
+            serde_json::from_slice(&fs::read(&resume).unwrap()).unwrap();
+        assert_eq!(pointer["attempt_id"], attempt2);
+        assert_eq!(fs::read(&old).unwrap(), old_receipt);
+        drop(held);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_retirement_of_a_different_attempt_does_not_waive_the_refusal() {
+        use std::os::unix::fs::DirBuilderExt;
+        let state = std::env::temp_dir().join(format!(
+            "vmicro-receipt-retired-mismatch-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        let paths = crate::ResolvedPaths {
+            config_path: state.join("config.toml"),
+            config: crate::Config::default(),
+            state_dir: state.clone(),
+        };
+        let name = "machine";
+        let owner = "owner-run";
+        let slot = state.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&slot).unwrap();
+        let disks = [
+            "dddddddddddddddddddddddddddddddd",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "ffffffffffffffffffffffffffffffff",
+        ];
+        let attempts = [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "cccccccccccccccccccccccccccccccc",
+        ];
+        fs::write(
+            slot.join("disk.json"),
+            format!(r#"{{"disk_id":"{}"}}"#, disks[0]),
+        )
+        .unwrap();
+        fs::write(slot.join("overlay.img"), b"overlay").unwrap();
+        let synthetic =
+            |attempt: &str, generation: &str, disk: &str, claim: &str| crate::Instance {
+                pid: 1,
+                proc_start: Some(1),
+                socket_path: slot.join("relay.sock"),
+                image: slot.join("overlay.img").display().to_string(),
+                created_unix: 1,
+                generation: Some(generation.to_owned()),
+                attempt_id: Some(attempt.to_owned()),
+                disk_id: Some(disk.to_owned()),
+                spawn_claim_id: Some(claim.to_owned()),
+                owner_run_id: Some(owner.to_owned()),
+                service_id: None,
+                hyperv_vmid: None,
+                transport: None,
+                vsock_cid: None,
+                forwards: Vec::new(),
+            };
+        let held = crate::lock_instance_lifecycle(&state, name).unwrap();
+        let first = synthetic(
+            attempts[0],
+            "abcdea",
+            disks[0],
+            "00000000000000000000000000000001",
+        );
+        crate::write_stop_receipt(name, &first, false, &paths).unwrap();
+        let journal = state.join("receipts").join(name);
+        let old = journal.join(format!("{}.json", attempts[0]));
+        let old_receipt = fs::read(&old).unwrap();
+        let resume = journal.join("resume.json");
+        drop(held);
+        journal_retirement(&state, name, "abcdea", attempts[0], owner, disks[0]);
+        // The second lifecycle's stop is waived and moves the pointer.
+        fresh_lifecycle_slot(&state, name, disks[1]);
+        let second = synthetic(
+            attempts[1],
+            "abcdeb",
+            disks[1],
+            "00000000000000000000000000000002",
+        );
+        let held = crate::lock_instance_lifecycle(&state, name).unwrap();
+        crate::write_stop_receipt(name, &second, false, &paths).unwrap();
+        let second_receipt = fs::read(journal.join(format!("{}.json", attempts[1]))).unwrap();
+        let pointer_after_second = fs::read(&resume).unwrap();
+        // A third lifecycle is NOT waived: the only retired chain is the
+        // first attempt's, which is not what the pointer names.
+        fresh_lifecycle_slot(&state, name, disks[2]);
+        let third = synthetic(
+            attempts[2],
+            "abcdec",
+            disks[2],
+            "00000000000000000000000000000003",
+        );
+        assert!(
+            crate::write_stop_receipt(name, &third, false, &paths)
+                .unwrap_err()
+                .contains("resume receipt belongs to another machine binding")
+        );
+        assert_eq!(fs::read(&resume).unwrap(), pointer_after_second);
+        assert_eq!(fs::read(&old).unwrap(), old_receipt);
+        assert_eq!(
+            fs::read(journal.join(format!("{}.json", attempts[1]))).unwrap(),
+            second_receipt
+        );
+        assert!(!journal.join(format!("{}.json", attempts[2])).exists());
+        drop(held);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
     fn sync_failure_retains_only_the_already_published_checkpoint() {
         let state =
             std::env::temp_dir().join(format!("vmicro-receipt-sync-{}", std::process::id()));

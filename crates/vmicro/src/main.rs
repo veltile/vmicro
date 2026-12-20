@@ -3808,6 +3808,7 @@ fn write_stop_receipt(
         && (previous.generation != instance.generation
             || previous.owner_run_id != instance.owner_run_id
             || previous.disk_id != disk_id)
+        && !(attempt.is_some() && resume_chain_provably_retired(name, previous, paths))
     {
         return Err("resume receipt belongs to another machine binding; preserving it".into());
     }
@@ -3877,6 +3878,42 @@ fn write_stop_receipt(
         }
     }
     Ok(())
+}
+
+/// A retained pointer to another machine's binding is history, and the stop
+/// above proceeds, only when the purge journal itself records that pointer's
+/// chain as this name's completed retirement: the journal's own read-only
+/// query must return exactly the pointer's receipt as the retired record —
+/// owner, generation, attempt and disk id. Every other outcome — no
+/// retirement record, another retired attempt, a malformed journal, an
+/// unreadable pointer, a platform without the journal — keeps the refusal
+/// byte-identical. Instances without an attempt id never reach the query.
+#[cfg(target_os = "macos")]
+fn resume_chain_provably_retired(
+    name: &str,
+    previous: &StopReceipt,
+    paths: &ResolvedPaths,
+) -> bool {
+    let Ok(binding) =
+        purge_journal::retirement_record_under_held_lifecycle_lock(&paths.state_dir, name)
+    else {
+        return false;
+    };
+    Some(binding.owner_run_id.as_str()) == previous.owner_run_id.as_deref()
+        && Some(binding.generation.as_str()) == previous.generation.as_deref()
+        && Some(binding.attempt_id.as_str()) == previous.attempt_id.as_deref()
+        && Some(binding.disk_id.as_str()) == previous.disk_id.as_deref()
+}
+
+/// No purge journal on this platform: the pointer's chain cannot be proved
+/// retired, so the refusal above always stands.
+#[cfg(not(target_os = "macos"))]
+fn resume_chain_provably_retired(
+    _name: &str,
+    _previous: &StopReceipt,
+    _paths: &ResolvedPaths,
+) -> bool {
+    false
 }
 
 /// The VZ helper's terminal checkpoint payload. Only the macOS VZ finish
