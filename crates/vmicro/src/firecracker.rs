@@ -2219,6 +2219,26 @@ pub fn jailer_exit_verdict(
 #[cfg(target_os = "linux")]
 const JAILER_LOG_HEAD_BYTES: usize = 2048;
 
+/// At most [`JAILER_LOG_HEAD_BYTES`] of the jailer log: the preflight
+/// verdict reports the head only, and a jailer that writes megabytes of
+/// stderr inside its preflight window is never read in full.
+#[cfg(target_os = "linux")]
+fn jailer_log_head(log_path: &Path) -> String {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(log_path) else {
+        return String::new();
+    };
+    let mut head = Vec::new();
+    if file
+        .take(JAILER_LOG_HEAD_BYTES as u64)
+        .read_to_end(&mut head)
+        .is_err()
+    {
+        return String::new();
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
 /// Start the jailer with explicit stdio: stdin and stdout are null and
 /// stderr goes to `log_path` (created by vmicro, outside the chroot root,
 /// so it disappears with the attempt directory). The caller's stdio is
@@ -2254,12 +2274,7 @@ fn wait_for_jailer_preflight(child: &mut Child, log_path: &Path) -> Result<(), S
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let log = std::fs::read(log_path).unwrap_or_default();
-                let head_end = log.len().min(JAILER_LOG_HEAD_BYTES);
-                return jailer_exit_verdict(
-                    Some(status),
-                    &String::from_utf8_lossy(&log[..head_end]).into_owned(),
-                );
+                return jailer_exit_verdict(Some(status), &jailer_log_head(log_path));
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
