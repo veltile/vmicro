@@ -357,10 +357,9 @@ proof for such records. **VMM identity.** After connecting to the API
 socket, SO_PEERCRED names the process that called listen() on it — the VMM
 (pid, uid, gid) — cross-checked with the recorded `/proc/<pid>/stat` start
 token and with `/proc/<pid>/root` resolving to the jail's canonical root.
-(The lead's statement of the code that is landing; the lead confirms it
-after the fix is integrated. It replaces the socket-inode resolver, which
-always failed on Linux: the socket file's `stat()` inode and the sockfs
-inode behind `/proc/<pid>/fd` are different inode spaces.) The vsock guest
+This replaces the socket-inode resolver, which always failed on Linux:
+the socket file's `stat()` inode and the sockfs inode behind
+`/proc/<pid>/fd` are different inode spaces. The vsock guest
 CID is allocated per attempt under
 the lifecycle lock (smallest guest CID not held by any recorded instance;
 legacy pre-CID records reserve their old name-derived CID so a fresh
