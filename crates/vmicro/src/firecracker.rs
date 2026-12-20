@@ -2202,10 +2202,11 @@ fn classify_proc_roots(jail: DirectoryId) -> std::io::Result<(Vec<u32>, Option<u
 /// lab's kernel (r3l4 boots 2/2b/2c) while its root directory IS the
 /// jail, so the string comparison never found a resident in a live
 /// jail. Used by the purge-time in-use refusal (defense in depth behind
-/// the stop receipts): a jail root that cannot be stat-ed, pids whose
-/// root cannot be read, and an unreadable /proc are all errors here,
-/// never an empty jail. The spawn guard's sweep ([`sweep_jail`]) fails
-/// closed on unreadable roots instead.
+/// the stop receipts): a jail root that cannot be stat-ed and an
+/// unreadable /proc are errors here; pids whose root cannot be stat-ed
+/// are invisible here (defense in depth behind the stop receipts) —
+/// never an empty jail on that account alone. The spawn guard's sweep
+/// ([`sweep_jail`]) fails closed on unreadable roots instead.
 #[cfg(target_os = "linux")]
 fn pids_chrooted_into(jail_root_canonical: &Path) -> std::io::Result<Vec<u32>> {
     Ok(classify_proc_roots(directory_id(jail_root_canonical)?)?.0)
@@ -3492,7 +3493,7 @@ mod tests {
             identity_verdict(Ok(jail_peer), None, RootLinkClass::InJail, 1000, 1000),
             Err("the /proc start token could not be read")
         );
-        // The root link resolved elsewhere: outside the jail.
+        // The stat of its root showed another directory: outside the jail.
         assert_eq!(
             identity_verdict(
                 Ok(jail_peer),
@@ -3503,7 +3504,7 @@ mod tests {
             ),
             Err("the VMM root is outside the jail")
         );
-        // The root link could not be read: evidence absent, never a guess.
+        // The stat of its root could not be read: evidence absent, never a guess.
         assert_eq!(
             identity_verdict(
                 Ok(jail_peer),
@@ -3514,7 +3515,7 @@ mod tests {
             ),
             Err("the VMM root link could not be read")
         );
-        // Gone: the VMM exited between the probe and the root readlink.
+        // Gone: the VMM exited between the probe and the stat of its root.
         assert_eq!(
             identity_verdict(Ok(jail_peer), Some(77777), RootLinkClass::Gone, 1000, 1000),
             Err("the VMM exited before its identity was proven")
