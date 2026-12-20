@@ -5,18 +5,22 @@
 //! Every spawn runs the VMM inside a jailer chroot; there is no unjailed
 //! path. Before any effect a spawn decides the caller's privilege
 //! ([`jail_privilege_decision`]): root passes; anyone else needs ALL of
-//! `CAP_SYS_CHROOT`, `CAP_SETUID`, `CAP_SETGID`, `CAP_MKNOD`, and
-//! `CAP_KILL`, plus `CAP_CHOWN` when the configured `fc_uid` differs from
-//! the caller. The capability path follows from what the jailer and the
-//! provider do — `chroot(2)`, the uid/gid drop, the jail's `dev/kvm`
-//! device node (`mknod(2)`), and stopping a failed VMM that may run as
-//! another uid; only the root path has been exercised live. An
-//! unprivileged caller without these capabilities is refused with a typed
-//! error before any effect — never a silent fallback — and an unreadable
-//! capability mask counts as no capability. `mkfs.ext4` and `/usr/bin/id`
-//! must be installed, and the VMM identity (`fc_uid`/`fc_gid`, default
-//! 1000) needs read and write access to KVM through the jail's device
-//! node.
+//! `CAP_SYS_CHROOT`, `CAP_SETUID`, `CAP_SETGID`, and `CAP_KILL`, plus
+//! `CAP_CHOWN` when the configured `fc_uid` differs from the caller. The
+//! capability path follows from what the jailer and the provider do —
+//! `chroot(2)`, the uid/gid drop, and stopping a failed VMM that may run
+//! as another uid; only the root path has been exercised live. The jailer
+//! creates the jail's `dev/kvm` device node itself (it exits before
+//! daemonizing when the node already exists), so the provider never
+//! creates it and only verifies it — once the API socket proves the
+//! jailer has finished, `<jail_root>/dev/kvm` must be a character device
+//! the VMM identity can read and write by mode bits
+//! ([`jail_kvm_verdict`]). An unprivileged caller without these
+//! capabilities is refused with a typed error before any effect — never a
+//! silent fallback — and an unreadable capability mask counts as no
+//! capability. `mkfs.ext4` and `/usr/bin/id` must be installed, and the
+//! VMM identity (`fc_uid`/`fc_gid`, default 1000) needs read and write
+//! access to KVM through the jail's device node.
 
 // The private provider also holds planning helpers and fixture models that
 // are not referenced by the native binary yet. Keep their existing lint scope.
@@ -1076,13 +1080,13 @@ pub fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> 
 /// identity differs from the caller; `CAP_KILL` covers stopping a failed
 /// VMM that may run as another uid; `CAP_SETUID`/`CAP_SETGID` cover the
 /// jailer's identity drop; `CAP_SYS_CHROOT` covers the jailer's
-/// `chroot(2)`; `CAP_MKNOD` covers the jail's `dev/kvm` device node.
+/// `chroot(2)`. The jail's `dev/kvm` node needs no capability here: the
+/// jailer creates it inside the jail itself.
 pub const CAP_CHOWN: u32 = 0;
 pub const CAP_KILL: u32 = 5;
 pub const CAP_SETGID: u32 = 6;
 pub const CAP_SETUID: u32 = 7;
 pub const CAP_SYS_CHROOT: u32 = 18;
-pub const CAP_MKNOD: u32 = 27;
 
 /// Whether a caller may `chown`: root, or an explicit `CAP_CHOWN` in the
 /// effective set. An absent capability mask assumes nothing.
@@ -1139,15 +1143,15 @@ fn human_list(names: &[&str]) -> String {
 }
 
 /// The capability set a jailed spawn consumes: everything the jailer and
-/// the provider do on the way — `chroot(2)`, the uid/gid drop, the jail's
-/// device node, stopping a failed VMM that may run as another uid — plus
-/// `CAP_CHOWN` when the VMM identity differs from the caller.
+/// the provider do on the way — `chroot(2)`, the uid/gid drop, stopping a
+/// failed VMM that may run as another uid — plus `CAP_CHOWN` when the VMM
+/// identity differs from the caller. No `CAP_MKNOD`: the jailer creates
+/// the jail's `dev/kvm` node itself.
 fn required_jail_capabilities(caller_euid: u32, fc_uid: u32) -> Vec<(u32, &'static str)> {
     let mut needed = vec![
         (CAP_SYS_CHROOT, "CAP_SYS_CHROOT"),
         (CAP_SETUID, "CAP_SETUID"),
         (CAP_SETGID, "CAP_SETGID"),
-        (CAP_MKNOD, "CAP_MKNOD"),
         (CAP_KILL, "CAP_KILL"),
     ];
     if fc_uid != caller_euid {
@@ -1275,18 +1279,17 @@ pub fn create_attempt_dir_exclusively(
 }
 
 /// The rest of the jail skeleton with fixed 0755 modes: the attempt
-/// directory itself, then `root`, `run` and `dev` — the VMM's uid must
+/// directory itself, then `root` and `root/run` — the VMM's uid must
 /// traverse every level below the state root, whatever the caller's
-/// umask is. Runs AFTER [`create_attempt_dir_exclusively`], inside the
-/// guard: an error here cleans the attempt directory it finds recorded.
+/// umask is. The `dev` directory and its kvm node are the JAILER's: it
+/// creates both itself and exits before daemonizing when the node already
+/// exists, so the provider never pre-creates them. Runs AFTER
+/// [`create_attempt_dir_exclusively`], inside the guard: an error here
+/// cleans the attempt directory it finds recorded.
 #[cfg(unix)]
 pub fn prepare_jail_skeleton(layout: &FirecrackerLayout) -> Result<(), String> {
     set_file_mode(&layout.attempt_dir, 0o755)?;
-    for dir in [
-        layout.jail_root.clone(),
-        layout.jail_root.join("run"),
-        layout.jail_root.join("dev"),
-    ] {
+    for dir in [layout.jail_root.clone(), layout.jail_root.join("run")] {
         std::fs::create_dir_all(&dir)
             .map_err(|error| format!("cannot create jail directory {}: {error}", dir.display()))?;
         set_file_mode(&dir, 0o755)?;
@@ -1458,41 +1461,82 @@ pub fn kvm_minor_from_proc_misc(table: &str) -> Option<u32> {
     })
 }
 
-/// The jailed VMM can only reach KVM through a device node inside its
-/// chroot (the lab boot proves the jailed provider needs it): create
-/// `<jail>/dev/kvm` as a character device with major 10 and the host's
-/// `/proc/misc` kvm minor, mode 0666, then verify the VMM identity can
-/// really open it. Refuses when kvm is absent or the node cannot be
-/// created or is inaccessible — never an unjailed fallback.
-#[cfg(target_os = "linux")]
-fn stage_kvm_device(node: &Path, fc_uid: u32, fc_gid: u32) -> Result<(), String> {
-    let minor = kvm_minor_from_proc_misc(
-        &std::fs::read_to_string("/proc/misc")
-            .map_err(|error| format!("cannot read /proc/misc: {error}"))?,
-    )
-    .ok_or("firecracker_kvm_unavailable: no kvm device in /proc/misc")?;
-    let c_path = std::ffi::CString::new(node.as_os_str().as_encoded_bytes())
-        .map_err(|_| "firecracker_jail_kvm_path_invalid")?;
-    // SAFETY: mknod takes a path pointer, a mode, and a device number.
-    if unsafe {
-        libc::mknod(
-            c_path.as_ptr(),
-            libc::S_IFCHR | 0o666,
-            libc::makedev(10, minor),
-        )
-    } != 0
-    {
+/// What the stat of the jail's kvm node found: the pure inputs of
+/// [`jail_kvm_verdict`]. A symlink is carried as itself, never resolved —
+/// the verification refuses one outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JailKvmStat {
+    pub character_device: bool,
+    pub symbolic_link: bool,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+/// The post-jailer KVM verification, pure so it is testable on every host.
+/// The jailer creates the jail's `dev/kvm` node itself and exits BEFORE
+/// daemonizing when the node already exists, so the provider never creates
+/// it — it only VERIFIES, once the API socket proves the jailer has
+/// finished, that the node is a character device (never a regular file,
+/// never a symlink) the VMM identity can read and write by mode bits
+/// ([`access_as`]). The refusal names what was found.
+pub fn jail_kvm_verdict(stat: Option<JailKvmStat>, fc_uid: u32, fc_gid: u32) -> Result<(), String> {
+    let Some(stat) = stat else {
+        return Err("nothing (no dev/kvm in the jail)".into());
+    };
+    if stat.symbolic_link {
         return Err(format!(
-            "cannot create kvm device node {}: {}",
-            node.display(),
-            std::io::Error::last_os_error()
+            "a symbolic link, never accepted (mode {:o})",
+            stat.mode & 0o7777
         ));
     }
-    set_file_mode(node, 0o666)?;
+    if !stat.character_device {
+        return Err(format!(
+            "not a character device (mode {:o})",
+            stat.mode & 0o7777
+        ));
+    }
     for check in [AccessCheck::Read, AccessCheck::Write] {
-        verify_access_as(node, fc_uid, fc_gid, check, "kvm device")?;
+        if !access_as(fc_uid, fc_gid, stat.uid, stat.gid, stat.mode, check) {
+            return Err(format!(
+                "a character device fc_uid {fc_uid} cannot {} (uid {} gid {} mode {:o})",
+                match check {
+                    AccessCheck::Read => "read",
+                    _ => "write",
+                },
+                stat.uid,
+                stat.gid,
+                stat.mode & 0o7777,
+            ));
+        }
     }
     Ok(())
+}
+
+/// The typed refusal for a jail whose kvm node the jailer did not provide
+/// as a usable character device.
+fn jail_kvm_unavailable(what: String) -> String {
+    format!("firecracker_kvm_unavailable: the jailer did not provide dev/kvm in the jail ({what})")
+}
+
+/// The Linux glue: stat `<jail_root>/dev/kvm` (symlinks unresolved) and
+/// apply [`jail_kvm_verdict`]. Runs AFTER the API socket appeared — the
+/// jailer has finished by then — inside the failure guard.
+#[cfg(target_os = "linux")]
+fn verify_jail_kvm(jail_root: &Path, fc_uid: u32, fc_gid: u32) -> Result<(), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let node = jail_root.join("dev/kvm");
+    let stat = std::fs::symlink_metadata(&node).ok().map(|metadata| {
+        let file_type = metadata.file_type();
+        JailKvmStat {
+            character_device: file_type.is_char_device(),
+            symbolic_link: file_type.is_symlink(),
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            mode: metadata.permissions().mode(),
+        }
+    });
+    jail_kvm_verdict(stat, fc_uid, fc_gid).map_err(jail_kvm_unavailable)
 }
 
 /// One access(2)-style check against the real file's stat result.
@@ -2478,8 +2522,9 @@ pub fn spawn(
         }
         // (6) staging: directories the VMM uid can traverse (done above),
         // the pinned kernel and rootfs as hard links (or a verified copy),
-        // the VM's own workspace disk linked and owned by the jail
-        // identity, and the kvm device node inside the chroot.
+        // and the VM's own workspace disk linked and owned by the jail
+        // identity. The jail's dev/kvm node is NOT staged: the jailer
+        // creates it itself and refuses over an existing node.
         stage_bundle_asset(
             &spec.kernel,
             &layout.jail_root.join(JAIL_KERNEL_PATH),
@@ -2492,7 +2537,6 @@ pub fn spawn(
         )?;
         stage_workspace_disk(&workspace, &layout.jail_root.join(JAIL_WORKSPACE_PATH))?;
         apply_workspace_ownership(&workspace, ownership, uid, gid)?;
-        stage_kvm_device(&layout.jail_root.join("dev/kvm"), uid, gid)?;
         verify_stage_access(&layout, uid, gid)?;
         // (7) the jailer, with its own stdio and a bounded preflight
         // window: a jailer that fails before daemonizing is a typed error
@@ -2505,7 +2549,10 @@ pub fn spawn(
         let mut jailer_child = start_jailer(&jailer, &args, &jailer_log)?;
         jailer_started = true;
         wait_for_jailer_preflight(&mut jailer_child, &jailer_log)?;
-        // (8) the socket wait, the API probes, the VMM identity, configure.
+        // (8) the socket wait, the KVM verification, the API probes, the
+        // VMM identity, configure. The socket proves the jailer finished —
+        // it created the jail's dev/kvm node before daemonizing, so this
+        // is the first moment the node can be verified (through the guard).
         let fc_socket = layout.api_socket.clone();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !fc_socket.exists() {
@@ -2514,6 +2561,7 @@ pub fn spawn(
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        verify_jail_kvm(&layout.jail_root, uid, gid)?;
         // Keep the API probes separate from guest RPC and do not start the VM
         // until the VMM reports a version matching its jailer.
         api_get(&fc_socket, "/")?;
@@ -3094,7 +3142,6 @@ mod tests {
         let all = (1u64 << CAP_SYS_CHROOT)
             | (1u64 << CAP_SETUID)
             | (1u64 << CAP_SETGID)
-            | (1u64 << CAP_MKNOD)
             | (1u64 << CAP_KILL);
         let all_with_chown = all | (1u64 << CAP_CHOWN);
         // Root passes without any capability mask.
@@ -3111,14 +3158,12 @@ mod tests {
         assert!(
             none.contains(
                 "firecracker_jail_privilege_required: an unprivileged caller needs \
-                 CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID, CAP_MKNOD and CAP_KILL"
+                 CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID and CAP_KILL"
             ),
             "{none}"
         );
         assert!(
-            none.contains(
-                "missing: CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID, CAP_MKNOD and CAP_KILL"
-            ),
+            none.contains("missing: CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID and CAP_KILL"),
             "{none}"
         );
         assert!(none.contains("run vmicro as root"), "{none}");
@@ -3126,14 +3171,14 @@ mod tests {
         let differing = jail_privilege_decision(1000, None, 1001).unwrap_err();
         assert!(
             differing.contains(
-                "needs CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID, CAP_MKNOD, \
+                "needs CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID, \
                                 CAP_KILL and CAP_CHOWN"
             ),
             "{differing}"
         );
         assert!(
             differing.contains(
-                "missing: CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID, CAP_MKNOD, \
+                "missing: CAP_SYS_CHROOT, CAP_SETUID, CAP_SETGID, \
                                 CAP_KILL and CAP_CHOWN"
             ),
             "{differing}"
@@ -3143,7 +3188,6 @@ mod tests {
             (CAP_SYS_CHROOT, "CAP_SYS_CHROOT"),
             (CAP_SETUID, "CAP_SETUID"),
             (CAP_SETGID, "CAP_SETGID"),
-            (CAP_MKNOD, "CAP_MKNOD"),
             (CAP_KILL, "CAP_KILL"),
             (CAP_CHOWN, "CAP_CHOWN"),
         ] {
@@ -3159,6 +3203,100 @@ mod tests {
                 "bit {bit} must be named alone: {error}"
             );
         }
+    }
+
+    /// J1: the post-jailer KVM verification is a pure table over the
+    /// stat result: a character device the VMM identity can read and
+    /// write passes; missing, a symlink, a regular file, and a character
+    /// device lacking read or write for the VMM identity all refuse,
+    /// naming what was found. (The provider never creates the node — the
+    /// jailer does — so no test can build one on this host; the stat
+    /// inputs are synthetic.)
+    #[test]
+    fn jail_kvm_verdict_accepts_only_a_rw_character_device() {
+        let root_device = JailKvmStat {
+            character_device: true,
+            symbolic_link: false,
+            uid: 0,
+            gid: 0,
+            mode: 0o60666,
+        };
+        // The jailer's node (`crw 10:232`, mode 0666, root-owned): the VMM
+        // identity passes through the other-bits class.
+        assert_eq!(jail_kvm_verdict(Some(root_device), 1000, 1000), Ok(()));
+        // Missing: no node at all.
+        assert_eq!(
+            jail_kvm_verdict(None, 1000, 1000),
+            Err("nothing (no dev/kvm in the jail)".to_string())
+        );
+        // A symlink is refused outright, even to a usable node.
+        let link = JailKvmStat {
+            character_device: false,
+            symbolic_link: true,
+            uid: 0,
+            gid: 0,
+            mode: 0o120777,
+        };
+        assert_eq!(
+            jail_kvm_verdict(Some(link), 1000, 1000),
+            Err("a symbolic link, never accepted (mode 777)".to_string())
+        );
+        // A regular file (the live-run stand-in) never counts.
+        let regular = JailKvmStat {
+            character_device: false,
+            symbolic_link: false,
+            uid: 1000,
+            gid: 1000,
+            mode: 0o100666,
+        };
+        assert_eq!(
+            jail_kvm_verdict(Some(regular), 1000, 1000),
+            Err("not a character device (mode 666)".to_string())
+        );
+        // Root-owned 0600: neither read nor write for the VMM identity.
+        let locked = JailKvmStat {
+            character_device: true,
+            symbolic_link: false,
+            uid: 0,
+            gid: 0,
+            mode: 0o20600,
+        };
+        assert_eq!(
+            jail_kvm_verdict(Some(locked), 1000, 1000),
+            Err("a character device fc_uid 1000 cannot read (uid 0 gid 0 mode 600)".to_string())
+        );
+        // Group-writable but not group-readable: read is checked first.
+        let write_only = JailKvmStat {
+            character_device: true,
+            symbolic_link: false,
+            uid: 1001,
+            gid: 1000,
+            mode: 0o20020,
+        };
+        assert_eq!(
+            jail_kvm_verdict(Some(write_only), 1002, 1000),
+            Err(
+                "a character device fc_uid 1002 cannot read (uid 1001 gid 1000 mode 20)"
+                    .to_string()
+            )
+        );
+        // Readable through the group but not writable: write is named.
+        let read_only = JailKvmStat {
+            character_device: true,
+            symbolic_link: false,
+            uid: 1001,
+            gid: 1000,
+            mode: 0o20040,
+        };
+        assert_eq!(
+            jail_kvm_verdict(Some(read_only), 1002, 1000),
+            Err(
+                "a character device fc_uid 1002 cannot write (uid 1001 gid 1000 mode 40)"
+                    .to_string()
+            )
+        );
+        // Root as the VMM identity bypasses mode bits.
+        assert_eq!(jail_kvm_verdict(Some(locked), 0, 0), Ok(()));
     }
 
     /// F3: a jailer that exits non-zero before daemonizing is a typed
@@ -3243,6 +3381,7 @@ mod tests {
             // planted exactly where the workspace link would be.
             let listener =
                 std::os::unix::net::UnixListener::bind(jail_root.join("run/api.sock")).unwrap();
+            std::fs::create_dir_all(jail_root.join("dev")).unwrap();
             let fifo = jail_root.join("dev/kvm");
             // SAFETY: mkfifo takes a path pointer and a mode.
             unsafe {
@@ -3300,7 +3439,8 @@ mod tests {
     /// G3: the attempt directory is a guarded artifact from the moment
     /// its exclusive create succeeds — a refused create records nothing,
     /// and the skeleton that runs afterwards prepares the attempt
-    /// directory itself plus root/run/dev at the fixed 0755 modes.
+    /// directory itself plus root/run at the fixed 0755 modes (dev is the
+    /// jailer's, never pre-created).
     #[cfg(unix)]
     #[test]
     fn attempt_dir_is_guarded_the_moment_its_exclusive_create_succeeds() {
@@ -3325,7 +3465,6 @@ mod tests {
             layout.attempt_dir.clone(),
             layout.jail_root.clone(),
             layout.jail_root.join("run"),
-            layout.jail_root.join("dev"),
         ] {
             let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o755, "{}", dir.display());
@@ -3338,6 +3477,10 @@ mod tests {
         assert!(
             again.attempt_dir.is_none(),
             "a refused create records nothing"
+        );
+        assert!(
+            !layout.jail_root.join("dev").exists(),
+            "the jailer owns dev; the skeleton never pre-creates it"
         );
         let _ = std::fs::remove_dir_all(root);
     }
