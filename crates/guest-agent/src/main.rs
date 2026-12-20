@@ -454,7 +454,9 @@ fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
                 let mut reader = match stream.try_clone() {
                     Ok(reader) => reader,
                     Err(error) => {
-                        eprintln!("vmagent: cannot duplicate connection: {error}");
+                        pid1::log_start_failure(format_args!(
+                            "vmagent: cannot duplicate connection: {error}"
+                        ));
                         continue;
                     }
                 };
