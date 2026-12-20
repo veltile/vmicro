@@ -687,16 +687,16 @@ pub struct PeerCred {
 /// The pure VMM-identity decision behind the Linux
 /// [`proc_identity::resolve_vmm_identity`]: the peer credentials of a
 /// fresh connection to the API socket, the process's `/proc/<pid>/stat`
-/// start token, and the classification of its `/proc/<pid>/root` against
-/// the canonical jail root must ALL hold, or nothing is recorded. The
-/// order of the checks is the order a lying or stale peer fails in:
-/// identity first, then the /proc cross-checks. The typed error stays
-/// `firecracker-vmm-identity-unknown: <reason>` (the caller prefixes it);
-/// every branch fails closed. Pure and table-tested.
+/// start token, and the directory identity of its `/proc/<pid>/root`
+/// against the canonical jail root's must ALL hold, or nothing is
+/// recorded. The order of the checks is the order a lying or stale peer
+/// fails in: identity first, then the /proc cross-checks. The typed
+/// error stays `firecracker-vmm-identity-unknown: <reason>` (the caller
+/// prefixes it); every branch fails closed. Pure and table-tested.
 pub fn identity_verdict(
     peer: std::io::Result<PeerCred>,
     start_ticks: Option<u64>,
-    root_link: RootLinkClass,
+    root: RootLinkClass,
     fc_uid: u32,
     fc_gid: u32,
 ) -> Result<VmmIdentity, &'static str> {
@@ -719,7 +719,7 @@ pub fn identity_verdict(
     let Some(proc_start) = start_ticks else {
         return Err("the /proc start token could not be read");
     };
-    match root_link {
+    match root {
         RootLinkClass::InJail => Ok(VmmIdentity {
             pid: credentials.pid,
             proc_start,
@@ -860,13 +860,13 @@ mod proc_identity {
     /// Resolve the VMM identity behind `api_socket`: connect (a dedicated
     /// short connection — the API sockets tolerate them), read the peer
     /// credentials, and prove the identity with [`super::identity_verdict`]
-    /// (jail identity, `/proc` start token, `/proc/<pid>/root` against the
-    /// canonical jail root). The probe retries until `deadline` because a
-    /// listener seen by the probe may still be closing; a VERDICT failure
-    /// returns at once — a mismatching uid or gid, a missing start token
-    /// or a root outside the jail never heals. Every failure is the typed
-    /// `firecracker-vmm-identity-unknown: <reason>`: spawn fails closed
-    /// instead of recording a guess.
+    /// (jail identity, `/proc` start token, `/proc/<pid>/root` directory
+    /// identity against the canonical jail root's). The probe retries
+    /// until `deadline` because a listener seen by the probe may still be
+    /// closing; a VERDICT failure returns at once — a mismatching uid or
+    /// gid, a missing start token or a root outside the jail never heals.
+    /// Every failure is the typed `firecracker-vmm-identity-unknown:
+    /// <reason>`: spawn fails closed instead of recording a guess.
     #[cfg(target_os = "linux")]
     pub fn resolve_vmm_identity(
         api_socket: &Path,
@@ -881,6 +881,15 @@ mod proc_identity {
                 "firecracker-vmm-identity-unknown: the jail root could not be canonicalized"
                     .to_string()
             })?;
+        // The jail root's directory id is read ONCE from the canonical
+        // path: the third identity cross-check compares directory ids
+        // and never path strings, because the jailer-launched VMM's
+        // `/proc/<pid>/root` readlinks as `/` on this lab's kernel
+        // (r3l4 boots 2/2b/2c) while the directory it resolves to IS
+        // the jail root (same dev and inode).
+        let jail_root_id = super::directory_id(&canonical_jail_root).map_err(|_| {
+            "firecracker-vmm-identity-unknown: the jail root could not be stat-ed".to_string()
+        })?;
         let mut last = "the credential probe never completed".to_string();
         while std::time::Instant::now() < deadline {
             let peer = match UnixStream::connect(api_socket) {
@@ -898,18 +907,12 @@ mod proc_identity {
             let start_ticks = std::fs::read_to_string(format!("/proc/{}/stat", credentials.pid))
                 .ok()
                 .and_then(|stat| super::start_ticks_from_stat(&stat));
-            let root_link = super::classify_root_link(
-                std::fs::read_link(format!("/proc/{}/root", credentials.pid)),
-                &canonical_jail_root,
-            );
-            return super::identity_verdict(
-                Ok(credentials),
-                start_ticks,
-                root_link,
-                fc_uid,
-                fc_gid,
-            )
-            .map_err(|reason| format!("firecracker-vmm-identity-unknown: {reason}"));
+            // Ids and not the readlink string: the link of a
+            // jailer-launched VMM renders `/` here, so a string
+            // comparison could never hold (see [`classify_root`]).
+            let root = super::classify_root(super::proc_root_id(credentials.pid), jail_root_id);
+            return super::identity_verdict(Ok(credentials), start_ticks, root, fc_uid, fc_gid)
+                .map_err(|reason| format!("firecracker-vmm-identity-unknown: {reason}"));
         }
         Err(format!("firecracker-vmm-identity-unknown: {last}"))
     }
@@ -1890,14 +1893,12 @@ fn root_link_is_jail(link: &std::ffi::OsStr, jail_root_canonical: &Path) -> bool
     link.as_encoded_bytes() == jail_root_canonical.as_os_str().as_encoded_bytes()
 }
 
-/// The per-pid classification of one `/proc/<pid>/root` readlink result,
-/// pure so it is testable on every host: a link equal to the canonical
-/// jail root proves the process is chrooted into THIS jail; a different
-/// link proves it is elsewhere; `NotFound` proves the process is gone
-/// (it exited between the /proc listing and the readlink); and every
-/// other read error — a VMM running as another uid the caller may not
-/// inspect — proves NOTHING ([`RootLinkClass::Unknown`]), which fails
-/// the sweep closed.
+/// The verdict for one process's `/proc/<pid>/root` against THIS jail,
+/// inside the jail, provably elsewhere, provably gone, or unknown
+/// ([`RootLinkClass::Unknown`] fails the sweep closed). Two classifiers
+/// produce it: [`classify_root`] compares directory identities, and
+/// [`classify_root_link`] compares the readlink string (the sweep's
+/// path until it is rewired to ids).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RootLinkClass {
     InJail,
@@ -1919,6 +1920,65 @@ pub fn classify_root_link(
         RootLinkClass::InJail
     } else {
         RootLinkClass::Outside
+    }
+}
+
+/// The directory identity one `stat(2)` reports: the device and inode
+/// numbers that pair a path with ITS filesystem object, independent of
+/// how any path or symlink to it renders. A jailer-launched VMM's
+/// `/proc/<pid>/root` readlink renders `/` on kernels where the VMM's
+/// root view is re-rooted (lab r3l4 boots 2/2b/2c, three reproductions:
+/// the link string is `/` while the stat-ed directory IS the jail root,
+/// inode 646 == 646), so the identity checks compare these ids and
+/// never path strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryId {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// The id of the directory `path` resolves to: `std::fs::metadata`
+/// follows symlinks — including the `/proc/<pid>/root` magic link — to
+/// the directory itself.
+#[cfg(unix)]
+fn directory_id(path: &Path) -> std::io::Result<DirectoryId> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok(DirectoryId {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+/// The id of the directory a pid's `/proc/<pid>/root` magic link
+/// resolves to — the process's actual root directory, whatever the
+/// link's readlink string renders as.
+#[cfg(target_os = "linux")]
+fn proc_root_id(pid: u32) -> std::io::Result<DirectoryId> {
+    directory_id(Path::new(&format!("/proc/{pid}/root")))
+}
+
+/// The per-pid classification of one `/proc/<pid>/root` stat against
+/// the jail root's id, pure so it is testable on every host: equal ids
+/// prove the process is chrooted into THIS jail; a different directory
+/// proves it is elsewhere; `NotFound` proves the process is gone (it
+/// exited between the /proc listing and the stat); and every other read
+/// error — a VMM running as another uid the caller may not inspect —
+/// proves NOTHING ([`RootLinkClass::Unknown`]), which fails the sweep
+/// closed. Ids and never path strings, because the jailer-launched
+/// VMM's root link readlinks as `/` on this lab's kernel while its root
+/// directory IS the jail (r3l4 boots 2/2b/2c): a string comparison
+/// could never hold there, while a plain chroot's full-path rendering
+/// proves nothing about a re-rooted VMM.
+pub fn classify_root(
+    stat_of_proc_root: std::io::Result<DirectoryId>,
+    jail: DirectoryId,
+) -> RootLinkClass {
+    match stat_of_proc_root {
+        Ok(id) if id == jail => RootLinkClass::InJail,
+        Ok(_) => RootLinkClass::Outside,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => RootLinkClass::Gone,
+        Err(_) => RootLinkClass::Unknown,
     }
 }
 
@@ -3345,11 +3405,11 @@ mod tests {
     }
 
     /// K2: the VMM identity verdict is a pure table over the peer
-    /// credentials, the /proc start token and the jail-root link: only a
-    /// peer with the jail identity whose start token reads AND whose root
-    /// link resolves into the jail is the VMM. Every other combination
-    /// fails closed with a static reason (the typed error is
-    /// `firecracker-vmm-identity-unknown: <reason>`).
+    /// credentials, the /proc start token and the jail-root identity:
+    /// only a peer with the jail identity whose start token reads AND
+    /// whose root directory id equals the jail root's is the VMM. Every
+    /// other combination fails closed with a static reason (the typed
+    /// error is `firecracker-vmm-identity-unknown: <reason>`).
     #[test]
     fn identity_verdict_table_fails_closed_on_every_unproven_input() {
         let jail_peer = PeerCred {
@@ -3918,6 +3978,85 @@ mod tests {
             !layout.jail_root.join("dev").exists(),
             "the jailer owns dev; the skeleton never pre-creates it"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The id classifier is a pure table: equal ids prove the jail, a
+    /// different device or a different inode proves elsewhere, NotFound
+    /// proves the process is gone, and every other read error (a VMM
+    /// running as another uid the caller may not inspect) proves NOTHING.
+    #[test]
+    fn classify_root_table_compares_directory_ids_fail_closed() {
+        let jail = DirectoryId { dev: 3, ino: 646 };
+        // Equal ids: in the jail.
+        assert_eq!(classify_root(Ok(jail), jail), RootLinkClass::InJail);
+        // Same inode number on another device: a different directory.
+        assert_eq!(
+            classify_root(Ok(DirectoryId { dev: 9, ino: 646 }), jail),
+            RootLinkClass::Outside
+        );
+        // A different inode: outside.
+        assert_eq!(
+            classify_root(Ok(DirectoryId { dev: 3, ino: 647 }), jail),
+            RootLinkClass::Outside
+        );
+        // ENOENT: the process exited between the /proc listing and the
+        // stat — gone, not unknown.
+        assert_eq!(
+            classify_root(Err(std::io::Error::from_raw_os_error(libc::ENOENT)), jail),
+            RootLinkClass::Gone
+        );
+        // EACCES/EPERM: a process the caller may not inspect — unknown,
+        // never "outside".
+        assert_eq!(
+            classify_root(Err(std::io::Error::from_raw_os_error(libc::EACCES)), jail),
+            RootLinkClass::Unknown
+        );
+        assert_eq!(
+            classify_root(Err(std::io::Error::from_raw_os_error(libc::EPERM)), jail),
+            RootLinkClass::Unknown
+        );
+    }
+
+    /// The lab fact the classifier encodes (r3l4 boots 2/2b/2c, three
+    /// reproductions): the jailer-launched VMM's `/proc/<pid>/root`
+    /// READLINK renders `/` while the directory it resolves to IS the
+    /// jail root — stat sees the same dev and inode on both sides
+    /// (device 3, inode 646 == 646). The old byte-equality on the link
+    /// string refused every such VMM ("the VMM root is outside the
+    /// jail") because the strings can never match; the id classifier
+    /// does not take the readlink string as an input at all, so the same
+    /// lab situation classifies InJail.
+    #[test]
+    fn jailer_vmm_root_link_renders_slash_but_ids_match_still_in_jail() {
+        // The ids the lab observed: the VMM's proc root IS the jail root.
+        let jail = DirectoryId { dev: 3, ino: 646 };
+        assert_eq!(classify_root(Ok(jail), jail), RootLinkClass::InJail);
+    }
+
+    /// Real directories, real ids: the same directory proves the jail, a
+    /// second directory on the same device proves elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn directory_ids_classify_real_directories() {
+        let root = std::env::temp_dir().join(format!("vmicro-fc-rootid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let jail = root.join("jail");
+        let other = root.join("other");
+        std::fs::create_dir(&jail).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let jail_id = directory_id(&jail).unwrap();
+        let other_id = directory_id(&other).unwrap();
+        assert_ne!(jail_id, other_id, "two created directories differ by id");
+        // A /proc root that resolves into the jail directory: in the jail.
+        assert_eq!(
+            classify_root(directory_id(&jail), jail_id),
+            RootLinkClass::InJail
+        );
+        // A /proc root that resolves into a different directory on the
+        // same device: outside.
+        assert_eq!(classify_root(Ok(other_id), jail_id), RootLinkClass::Outside);
         let _ = std::fs::remove_dir_all(root);
     }
 
