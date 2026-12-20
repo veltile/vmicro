@@ -101,7 +101,11 @@ jobs:
           rustup target add ${{ matrix.target }}
       - run: cargo check --locked --all-targets --target ${{ matrix.target }}
 
-  # No Windows lane: guest-agent (crates/guest-agent) deliberately does not
-  # compile for *-pc-windows-msvc (unix-only libc APIs in pid1.rs, exec.rs,
-  # transfer.rs); a plain `cargo check --locked --all-targets --target
-  # x86_64-pc-windows-msvc` fails with 36 errors, so there is nothing to gate.
+  test-windows-host:
+    name: Windows x64 host CLI admission (not Hyper-V)
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run host CLI fixtures (exclude Unix guest-agent)
+        run: cargo test --locked -p vmicro --test windows_cli_frontend
