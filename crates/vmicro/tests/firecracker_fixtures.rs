@@ -622,9 +622,11 @@ fn terminal_evidence_table_refuses_undecided_and_living_providers() {
 }
 
 /// D1: /proc parsing fixtures. The comm field may contain parentheses and
-/// spaces; the columns after it must not shift. The VMM identity input is
-/// the socket file's own inode (a chrooted VMM never shows its host-absolute
-/// socket path in `/proc/net/unix`), so the owner scan consumes that inode.
+/// spaces; the columns after it must not shift. The start token is one of
+/// the three identity cross-checks (`firecracker::identity_verdict`); the
+/// VMM pid itself comes from the API socket's peer credentials, so the
+/// old socket-inode owner scan is gone (the filesystem entry and the
+/// sockfs socket live in two different inode spaces).
 #[test]
 fn proc_stat_parsing_survives_hostile_comms() {
     let stat = "4242 (fir)ecracker --sock) S 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 77777 1 1";
@@ -635,17 +637,22 @@ fn proc_stat_parsing_survives_hostile_comms() {
     );
     assert_eq!(firecracker::process_state_from_stat(stat), Some('S'));
     assert_eq!(
-        firecracker::socket_inode_from_metadata(false, true, 424242),
-        Ok(424242)
-    );
-    let links = [
-        (9u32, "socket:[424242]".to_string()),
-        (8u32, "anon_inode:[eventfd]".to_string()),
-    ];
-    assert_eq!(
-        firecracker::owner_pid_of_socket(&links, 424242),
-        Some(9),
-        "only the process owning the API socket descriptor is the VMM"
+        firecracker::identity_verdict(
+            Ok(firecracker::PeerCred {
+                pid: 4242,
+                uid: 1000,
+                gid: 1000
+            }),
+            firecracker::start_ticks_from_stat(stat),
+            firecracker::RootLinkClass::InJail,
+            1000,
+            1000
+        ),
+        Ok(firecracker::VmmIdentity {
+            pid: 4242,
+            proc_start: 77777
+        }),
+        "a peer with the jail identity and a readable start token is the VMM"
     );
 }
 

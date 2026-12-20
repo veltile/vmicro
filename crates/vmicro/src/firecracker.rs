@@ -660,11 +660,74 @@ pub fn stop_provider(
 
 /// The VMM process identity recorded for one spawn attempt: the pid of the
 /// long-lived Firecracker process itself plus its `/proc/<pid>/stat` start
-/// time, the same token `crate::process_start_token` re-derives later.
+/// time, the same token `crate::process_start_token` re-derives later. The
+/// pid is proven with the API socket's peer credentials
+/// ([`identity_verdict`]), never guessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmmIdentity {
     pub pid: u32,
     pub proc_start: u64,
+}
+
+/// The credentials Linux reports for an established connection to the
+/// per-attempt API socket (`SO_PEERCRED`, see unix(7)): the pid, uid and
+/// gid in effect when the peer called `listen(2)` — for that socket, the
+/// VMM itself, because the jailer launcher exits on `--daemonize` and only
+/// the VMM binds. The filesystem socket entry and the sockfs socket live
+/// in two different inode spaces, so no stat() of the socket file can
+/// identify anything ([`socket_inode_from_metadata`] was removed for
+/// exactly that reason).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCred {
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// The pure VMM-identity decision behind the Linux
+/// [`proc_identity::resolve_vmm_identity`]: the peer credentials of a
+/// fresh connection to the API socket, the process's `/proc/<pid>/stat`
+/// start token, and the classification of its `/proc/<pid>/root` against
+/// the canonical jail root must ALL hold, or nothing is recorded. The
+/// order of the checks is the order a lying or stale peer fails in:
+/// identity first, then the /proc cross-checks. The typed error stays
+/// `firecracker-vmm-identity-unknown: <reason>` (the caller prefixes it);
+/// every branch fails closed. Pure and table-tested.
+pub fn identity_verdict(
+    peer: std::io::Result<PeerCred>,
+    start_ticks: Option<u64>,
+    root_link: RootLinkClass,
+    fc_uid: u32,
+    fc_gid: u32,
+) -> Result<VmmIdentity, &'static str> {
+    let credentials = match peer {
+        Ok(credentials) => credentials,
+        // A refused connect means nothing answers behind the socket any
+        // more (the VMM exited); every other error is the probe itself
+        // failing (the connect, or the getsockopt on it).
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            return Err("the API socket refused the identity probe connection");
+        }
+        Err(_) => return Err("the peer credentials could not be read"),
+    };
+    if credentials.uid != fc_uid {
+        return Err("the API socket peer runs as another uid than the jail identity");
+    }
+    if credentials.gid != fc_gid {
+        return Err("the API socket peer runs as another gid than the jail identity");
+    }
+    let Some(proc_start) = start_ticks else {
+        return Err("the /proc start token could not be read");
+    };
+    match root_link {
+        RootLinkClass::InJail => Ok(VmmIdentity {
+            pid: credentials.pid,
+            proc_start,
+        }),
+        RootLinkClass::Outside => Err("the VMM root is outside the jail"),
+        RootLinkClass::Gone => Err("the VMM exited before its identity was proven"),
+        RootLinkClass::Unknown => Err("the VMM root link could not be read"),
+    }
 }
 
 /// Observation of the per-attempt Firecracker API socket during teardown.
@@ -690,54 +753,6 @@ pub fn terminal_stop_evidence(pid_gone: bool, api: ApiProbe) -> Result<(), &'sta
         ApiProbe::Answering => Err("api_socket_still_answers"),
         ApiProbe::Unknown(_) => Err("api_socket_evidence_unknown"),
     }
-}
-
-/// The identity input for the owner scan: the inode of the bound API
-/// socket file, classified from a stat result. A symlink or a non-socket
-/// is refused — the per-attempt jail socket is never either, so anything
-/// else under that exact path must not be trusted as VMM evidence. The
-/// kernel records the same inode in `/proc/<pid>/fd` readlinks, so this
-/// inode identifies the VMM without consulting `/proc/net/unix`: a
-/// chrooted VMM binds its socket under its chroot-relative name, and the
-/// text table shows that name (`/run/api.sock`) for every jail, where a
-/// host-absolute match can never succeed.
-#[cfg(any(target_os = "linux", test))]
-pub fn socket_inode_from_metadata(
-    is_symlink: bool,
-    is_socket: bool,
-    inode: u64,
-) -> Result<u64, &'static str> {
-    if is_symlink {
-        return Err("api_socket_is_symlink");
-    }
-    if !is_socket {
-        return Err("api_socket_is_not_a_socket");
-    }
-    Ok(inode)
-}
-
-/// Parse a `/proc/<pid>/fd/<n>` readlink payload of the shape `socket:[ino]`.
-pub fn socket_inode_from_link(link: &str) -> Option<u64> {
-    let inner = link.strip_prefix("socket:[")?.strip_suffix(']')?;
-    inner.parse().ok()
-}
-
-/// The pid whose open descriptor refers to `inode`. Inputs are
-/// `(pid, readlink payload)` rows gathered from `/proc/<pid>/fd`.
-pub fn owner_pid_of_socket<'a>(
-    links: impl IntoIterator<Item = &'a (u32, String)>,
-    inode: u64,
-) -> Option<u32> {
-    let mut owner: Option<u32> = None;
-    for (pid, link) in links {
-        if socket_inode_from_link(link) == Some(inode) {
-            match owner {
-                Some(existing) if existing != *pid => return None,
-                _ => owner = Some(*pid),
-            }
-        }
-    }
-    owner
 }
 
 /// Field 22 of `/proc/<pid>/stat` (process start time in clock ticks),
@@ -773,10 +788,15 @@ pub fn api_socket_path(
         })
 }
 
-/// The VMM pid is derived from who owns the API socket, never from the
-/// short-lived `--daemonize` jailer launcher: only the long-lived VMM binds
-/// that socket, so socket ownership is the provider identity. The /proc
-/// readers below are Linux-only; the socket probe is host-testable.
+/// The VMM identity comes from the kernel, never from the socket FILE:
+/// the process that called `listen(2)` on the API socket IS the VMM (the
+/// `--daemonize` jailer launcher exits and only the VMM binds), and Linux
+/// names it to any client that connects (`SO_PEERCRED` on the established
+/// connection — see unix(7)). The socket file's inode is worthless here:
+/// the filesystem entry and the sockfs socket live in two different inode
+/// spaces (the lab measured 643 vs 422 for one bound socket, with
+/// `/proc/net/unix` agreeing with the `/proc/<pid>/fd` readlink). The
+/// /proc readers below are Linux-only; the socket probe is host-testable.
 #[cfg(any(target_os = "linux", test))]
 mod proc_identity {
     use super::ApiProbe;
@@ -798,73 +818,98 @@ mod proc_identity {
         }
     }
 
-    /// The API socket file's inode, taken from the filesystem. The VMM
-    /// chroots before it binds, so `/proc/net/unix` only ever shows the
-    /// chroot-relative bound name shared by every jail; the socket file's
-    /// own inode is unambiguous and matches the `/proc/<pid>/fd` readlinks.
+    /// The peer credentials of an established connection to the API
+    /// socket (`SO_PEERCRED`): the pid, uid and gid in effect when the
+    /// peer called `listen(2)` — for that socket, the VMM itself. Linux
+    /// only; this is the only code that touches the Linux-only
+    /// `libc::ucred`, so the musl cross-check is its compile.
     #[cfg(target_os = "linux")]
-    fn read_socket_inode(api_socket: &Path) -> Result<u64, &'static str> {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        let metadata =
-            std::fs::symlink_metadata(api_socket).map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => "api_socket_missing",
-                _ => "api_socket_unreadable",
-            })?;
-        super::socket_inode_from_metadata(
-            metadata.file_type().is_symlink(),
-            metadata.file_type().is_socket(),
-            metadata.ino(),
-        )
-    }
-
-    /// Scan `/proc/<pid>/fd` for the open descriptor referring to `inode`.
-    #[cfg(target_os = "linux")]
-    fn socket_owner(inode: u64) -> Result<Option<u32>, &'static str> {
-        let mut links = Vec::new();
-        let entries = std::fs::read_dir("/proc").map_err(|_| "proc_unreadable")?;
-        for entry in entries.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
-                continue; // descriptors of foreign processes stay unreadable
-            };
-            for fd in fds.flatten() {
-                if let Ok(link) = std::fs::read_link(fd.path()) {
-                    links.push((pid, link.to_string_lossy().into_owned()));
-                }
-            }
+    fn peer_credentials(
+        stream: &std::os::unix::net::UnixStream,
+    ) -> std::io::Result<super::PeerCred> {
+        use std::os::fd::AsRawFd;
+        let mut credentials = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut length = size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: getsockopt(SO_PEERCRED) fills exactly the `ucred` the
+        // declared length names.
+        if unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                std::ptr::addr_of_mut!(credentials).cast(),
+                &mut length,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
         }
-        Ok(super::owner_pid_of_socket(&links, inode))
+        // The kernel never reports a negative pid; a wrapped negative
+        // would fail closed at the /proc cross-checks below.
+        Ok(super::PeerCred {
+            pid: u32::try_from(credentials.pid).unwrap_or(u32::MAX),
+            uid: credentials.uid,
+            gid: credentials.gid,
+        })
     }
 
-    /// Resolve the VMM identity behind `api_socket`, polling until
-    /// `deadline` because the listener may still be starting. A deadline
-    /// exhaustion, an ambiguous owner, or an unreadable stat line is an
-    /// error — spawn then fails closed instead of recording a guess.
+    /// Resolve the VMM identity behind `api_socket`: connect (a dedicated
+    /// short connection — the API sockets tolerate them), read the peer
+    /// credentials, and prove the identity with [`super::identity_verdict`]
+    /// (jail identity, `/proc` start token, `/proc/<pid>/root` against the
+    /// canonical jail root). The probe retries until `deadline` because a
+    /// listener seen by the probe may still be closing; a VERDICT failure
+    /// returns at once — a mismatching uid or gid, a missing start token
+    /// or a root outside the jail never heals. Every failure is the typed
+    /// `firecracker-vmm-identity-unknown: <reason>`: spawn fails closed
+    /// instead of recording a guess.
     #[cfg(target_os = "linux")]
     pub fn resolve_vmm_identity(
         api_socket: &Path,
+        jail_root: &Path,
+        fc_uid: u32,
+        fc_gid: u32,
         deadline: std::time::Instant,
     ) -> Result<super::VmmIdentity, String> {
-        let mut last = "identity unresolved".to_string();
+        use std::os::unix::net::UnixStream;
+        let canonical_jail_root = super::canonical_jail_root(std::fs::canonicalize(jail_root))
+            .map_err(|_| {
+                "firecracker-vmm-identity-unknown: the jail root could not be canonicalized"
+                    .to_string()
+            })?;
+        let mut last = "the credential probe never completed".to_string();
         while std::time::Instant::now() < deadline {
-            match read_socket_inode(api_socket)
-                .and_then(|inode| socket_owner(inode).map(|owner| (inode, owner)))
-            {
-                Err(reason) => last = reason.to_string(),
-                Ok((_inode, Some(pid))) => {
-                    return match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                        Ok(stat) => match super::start_ticks_from_stat(&stat) {
-                            Some(proc_start) => Ok(super::VmmIdentity { pid, proc_start }),
-                            None => Err(format!("cannot parse /proc/{pid}/stat start time")),
-                        },
-                        Err(error) => Err(format!("cannot read /proc/{pid}/stat: {error}")),
-                    };
+            let peer = match UnixStream::connect(api_socket) {
+                Err(error) => Err(error),
+                Ok(stream) => peer_credentials(&stream),
+            };
+            let credentials = match peer {
+                Err(error) => {
+                    last = error.to_string();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
                 }
-                Ok((_inode, None)) => last = "no process owns the API socket".to_string(),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+                Ok(credentials) => credentials,
+            };
+            let start_ticks = std::fs::read_to_string(format!("/proc/{}/stat", credentials.pid))
+                .ok()
+                .and_then(|stat| super::start_ticks_from_stat(&stat));
+            let root_link = super::classify_root_link(
+                std::fs::read_link(format!("/proc/{}/root", credentials.pid)),
+                &canonical_jail_root,
+            );
+            return super::identity_verdict(
+                Ok(credentials),
+                start_ticks,
+                root_link,
+                fc_uid,
+                fc_gid,
+            )
+            .map_err(|reason| format!("firecracker-vmm-identity-unknown: {reason}"));
         }
         Err(format!("firecracker-vmm-identity-unknown: {last}"))
     }
@@ -2233,17 +2278,21 @@ fn failed_spawn_guard(
     layout: &FirecrackerLayout,
     api_socket: &Path,
     jailer_started: bool,
+    uid: u32,
+    gid: u32,
     mut error: String,
 ) -> String {
     let mut blocking_pid = None;
     let mut sweep = None;
     if jailer_started {
         // When the API socket already answers, the identified VMM goes
-        // first: socket ownership is the provider identity, and a signed
-        // signal beats a blind sweep.
+        // first: the peer credentials prove which process it is, and a
+        // signed signal beats a blind sweep.
         if probe_api_socket(api_socket) == ApiProbe::Answering {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            if let Ok(identity) = resolve_vmm_identity(api_socket, deadline) {
+            if let Ok(identity) =
+                resolve_vmm_identity(api_socket, &layout.jail_root, uid, gid, deadline)
+            {
                 if !terminate_vmm(identity.pid) {
                     blocking_pid = Some(identity.pid);
                 }
@@ -2700,12 +2749,15 @@ pub fn spawn(
         let expected_version = std::env::var("VMICRO_FC_VERSION").ok();
         compare_provider_versions(vmm_version, &jailer_version, expected_version.as_deref())?;
         // Identify the long-lived VMM behind the API socket BEFORE the VM is
-        // configured: the jailer launcher exits on --daemonize, and only the
-        // VMM itself binds the socket, so socket ownership is the provider
-        // identity recorded in the instance registry.
+        // configured: the jailer launcher exits on --daemonize, and the
+        // process that called listen(2) on the API socket is the VMM —
+        // SO_PEERCRED names it to any client, and the identity is proven
+        // against the jail identity, the /proc start token and the jail
+        // root before it is recorded in the instance registry.
         let vsock = layout.vsock_socket.clone();
         let identity_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let identity = resolve_vmm_identity(&fc_socket, identity_deadline)?;
+        let identity =
+            resolve_vmm_identity(&fc_socket, &layout.jail_root, uid, gid, identity_deadline)?;
         let boot_args = guest_boot_args(std::env::consts::ARCH).map_err(str::to_string)?;
         configure_and_start(&fc_socket, spec, boot_args, spec.cid).inspect_err(|_| {
             // The VMM is identified and the VM start failed: do not leave an
@@ -2743,6 +2795,8 @@ pub fn spawn(
             &layout,
             &layout.api_socket,
             jailer_started,
+            uid,
+            gid,
             error,
         )),
     }
@@ -3210,18 +3264,118 @@ mod tests {
         );
     }
 
-    /// F2: the VMM identity input comes from the socket file's own stat
-    /// result; a symlink or a non-socket under the jail path is refused.
+    /// K2: the VMM identity verdict is a pure table over the peer
+    /// credentials, the /proc start token and the jail-root link: only a
+    /// peer with the jail identity whose start token reads AND whose root
+    /// link resolves into the jail is the VMM. Every other combination
+    /// fails closed with a static reason (the typed error is
+    /// `firecracker-vmm-identity-unknown: <reason>`).
     #[test]
-    fn socket_inode_from_metadata_refuses_symlink_and_non_socket() {
-        assert_eq!(socket_inode_from_metadata(false, true, 12019), Ok(12019));
+    fn identity_verdict_table_fails_closed_on_every_unproven_input() {
+        let jail_peer = PeerCred {
+            pid: 4242,
+            uid: 1000,
+            gid: 1000,
+        };
+        // Ok: the jail identity, a readable start token, the root in the
+        // canonical jail — that is the VMM.
         assert_eq!(
-            socket_inode_from_metadata(true, true, 12019),
-            Err("api_socket_is_symlink")
+            identity_verdict(
+                Ok(jail_peer),
+                Some(77777),
+                RootLinkClass::InJail,
+                1000,
+                1000
+            ),
+            Ok(VmmIdentity {
+                pid: 4242,
+                proc_start: 77777
+            })
         );
+        // Connect refused: nothing answers behind the socket any more.
         assert_eq!(
-            socket_inode_from_metadata(false, false, 12019),
-            Err("api_socket_is_not_a_socket")
+            identity_verdict(
+                Err(std::io::Error::from_raw_os_error(libc::ECONNREFUSED)),
+                Some(77777),
+                RootLinkClass::InJail,
+                1000,
+                1000
+            ),
+            Err("the API socket refused the identity probe connection")
+        );
+        // The probe itself failed (getsockopt on the established
+        // connection — here simulated with ENOTSOCK).
+        assert_eq!(
+            identity_verdict(
+                Err(std::io::Error::from_raw_os_error(libc::ENOTSOCK)),
+                Some(77777),
+                RootLinkClass::InJail,
+                1000,
+                1000
+            ),
+            Err("the peer credentials could not be read")
+        );
+        // uid mismatch: a peer running as another uid is never the VMM.
+        assert_eq!(
+            identity_verdict(
+                Ok(PeerCred {
+                    pid: 4242,
+                    uid: 0,
+                    gid: 1000
+                }),
+                Some(77777),
+                RootLinkClass::InJail,
+                1000,
+                1000
+            ),
+            Err("the API socket peer runs as another uid than the jail identity")
+        );
+        // gid mismatch, checked after the uid.
+        assert_eq!(
+            identity_verdict(
+                Ok(PeerCred {
+                    pid: 4242,
+                    uid: 1000,
+                    gid: 0
+                }),
+                Some(77777),
+                RootLinkClass::InJail,
+                1000,
+                1000
+            ),
+            Err("the API socket peer runs as another gid than the jail identity")
+        );
+        // No start token: /proc/<pid>/stat was unreadable or unparsable.
+        assert_eq!(
+            identity_verdict(Ok(jail_peer), None, RootLinkClass::InJail, 1000, 1000),
+            Err("the /proc start token could not be read")
+        );
+        // The root link resolved elsewhere: outside the jail.
+        assert_eq!(
+            identity_verdict(
+                Ok(jail_peer),
+                Some(77777),
+                RootLinkClass::Outside,
+                1000,
+                1000
+            ),
+            Err("the VMM root is outside the jail")
+        );
+        // The root link could not be read: evidence absent, never a guess.
+        assert_eq!(
+            identity_verdict(
+                Ok(jail_peer),
+                Some(77777),
+                RootLinkClass::Unknown,
+                1000,
+                1000
+            ),
+            Err("the VMM root link could not be read")
+        );
+        // Gone: the VMM exited between the probe and the root readlink.
+        assert_eq!(
+            identity_verdict(Ok(jail_peer), Some(77777), RootLinkClass::Gone, 1000, 1000),
+            Err("the VMM exited before its identity was proven")
         );
     }
 
@@ -4148,27 +4302,11 @@ mod tests {
         assert_eq!(kvm_minor_from_proc_misc(" 238 kvm_extra\n"), None);
     }
 
+    /// K2: the /proc stat parsers survive a comm field containing parens
+    /// and spaces, and refuse a truncated line — the start token is one of
+    /// the three identity cross-checks ([`identity_verdict`]).
     #[test]
-    fn socket_owner_and_stat_ticks_parse_fail_closed() {
-        assert_eq!(socket_inode_from_link("socket:[12019]"), Some(12019));
-        assert_eq!(socket_inode_from_link("socket:[x]"), None);
-        assert_eq!(socket_inode_from_link("[12019]"), None);
-        let links = [
-            (4242u32, "socket:[12019]".to_string()),
-            (99u32, "socket:[12020]".to_string()),
-            (7u32, "/run/firecracker.socket".to_string()),
-        ];
-        assert_eq!(owner_pid_of_socket(&links, 12019), Some(4242));
-        assert_eq!(owner_pid_of_socket(&links, 12020), Some(99));
-        assert_eq!(owner_pid_of_socket(&links, 1), None);
-        // Two different pids owning the same socket inode is ambiguous.
-        let conflicting = [
-            (4242u32, "socket:[12019]".to_string()),
-            (4243u32, "socket:[12019]".to_string()),
-        ];
-        assert_eq!(owner_pid_of_socket(&conflicting, 12019), None);
-        // The stat parser must survive a comm field containing parens and
-        // spaces, and refuse a truncated line.
+    fn stat_ticks_parse_fail_closed() {
         let stat = "4242 (firecracker: --api-sock) S 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 77777 1 1 18446744073709551615 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1";
         assert_eq!(start_ticks_from_stat(stat), Some(77777));
         assert_eq!(process_state_from_stat(stat), Some('S'));
