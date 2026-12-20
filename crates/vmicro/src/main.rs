@@ -1023,12 +1023,17 @@ fn run(command: Command) -> u8 {
             }
             // The instance's provider footprint (if any) goes before the
             // generic directory purge: the receipt checks above proved the
-            // instance stopped, a still-chrooted process refuses here, and
-            // removing the jail and workspace first keeps the order
-            // retry-safe — a failed directory purge leaves a state where a
-            // second purge succeeds.
+            // instance stopped, the manifest is bound to the receipt's
+            // attempt id before anything is removed, a still-chrooted
+            // process refuses here, and removing the jail and workspace
+            // first keeps the order retry-safe — a failed directory purge
+            // leaves a state where a second purge succeeds.
             #[cfg(unix)]
-            if let Err(error) = remove_provider_artifacts(&paths.state_dir, &name) {
+            if let Err(error) = remove_provider_artifacts(
+                &paths.state_dir,
+                &name,
+                stop_receipt_attempt_id(&name, attempt.as_deref(), &paths).as_deref(),
+            ) {
                 eprintln!("purge refused or failed: {error}");
                 return 1;
             }
@@ -1050,7 +1055,12 @@ fn run(command: Command) -> u8 {
 }
 
 /// Remove the Firecracker provider footprint of one instance, BEFORE the
-/// generic instance-directory purge: refuse with
+/// generic instance-directory purge: bind the manifest to the stop
+/// receipt first (when the receipt carries an attempt id, its LAST jail
+/// entry must name that attempt's jail — otherwise refuse with
+/// `provider manifest does not match the stop receipt` and remove
+/// nothing, so a corrupted-but-parseable provider.json cannot aim the
+/// purge at another instance's jail), then refuse with
 /// `firecracker_jail_still_in_use: <pid>` while a process is still
 /// chrooted into ANY jail the manifest names, then remove every jail
 /// directory (an already-removed jail is fine — the retry path), then
@@ -1060,7 +1070,11 @@ fn run(command: Command) -> u8 {
 /// purge leaves a state where a second purge succeeds, and provider.json
 /// itself goes with the directory purge.
 #[cfg(unix)]
-fn remove_provider_artifacts(state: &std::path::Path, name: &str) -> Result<(), String> {
+fn remove_provider_artifacts(
+    state: &std::path::Path,
+    name: &str,
+    receipt_attempt_id: Option<&str>,
+) -> Result<(), String> {
     let manifest = state.join(name).join("provider.json");
     let bytes = match std::fs::read(&manifest) {
         Ok(bytes) => bytes,
@@ -1068,6 +1082,20 @@ fn remove_provider_artifacts(state: &std::path::Path, name: &str) -> Result<(), 
         Err(error) => return Err(format!("cannot read {}: {error}", manifest.display())),
     };
     let artifacts = firecracker::ProviderArtifacts::parse(&bytes, state, name)?;
+    if let Some(attempt_id) = receipt_attempt_id {
+        // The parser guarantees a non-empty list and the safe
+        // `<exec>/<16 lowercase hex>` shape, so the last entry always
+        // splits; a split failure would only make the check fail closed.
+        let last_exec = artifacts
+            .jails
+            .last()
+            .and_then(|entry| entry.split_once('/'))
+            .map(|(exec, _)| exec)
+            .unwrap_or("");
+        if !manifest_matches_attempt(&artifacts.jails, last_exec, attempt_id) {
+            return Err("provider manifest does not match the stop receipt".into());
+        }
+    }
     let jails = artifacts.jail_dirs(state);
     firecracker::refuse_jail_in_use(&jails)?;
     // Each jail directory is recursive: staged links, both sockets, and
@@ -3398,6 +3426,29 @@ fn stop_receipt_matches(
         && owner.is_none_or(|value_| value["owner_run_id"].as_str() == Some(value_))
 }
 
+/// The attempt id the stop receipt carries, read the same way
+/// [`stop_receipt_matches`] reads receipts: with an exact attempt the
+/// receipt matched by [`read_exact_receipt`] always carries exactly that
+/// id (it refuses otherwise), so that value IS the receipt's attempt id;
+/// without one, only the legacy flat receipt's `attempt_id` field counts.
+/// `None` — no receipt, or a receipt without an attempt id — leaves the
+/// provider manifest unbound at purge (the receipt gate itself has
+/// already refused anything unpurgeable).
+#[cfg(unix)]
+fn stop_receipt_attempt_id(
+    name: &str,
+    attempt: Option<&str>,
+    paths: &ResolvedPaths,
+) -> Option<String> {
+    if let Some(attempt) = attempt {
+        return Some(attempt.to_owned());
+    }
+    let path = evidence_path(&paths.state_dir, "receipts", name, None).ok()?;
+    let bytes = evidence_bytes(&path).ok()??;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value["attempt_id"].as_str().map(str::to_owned)
+}
+
 struct OwnershipExpected<'a> {
     generation: Option<&'a str>,
     attempt_id: Option<&'a str>,
@@ -4917,6 +4968,20 @@ fn jail_short_id(attempt_id: &str) -> String {
     sha256_hex(attempt_id.as_bytes())[..16].to_string()
 }
 
+/// Whether the provider manifest's LAST jail entry names the jail the
+/// stop receipt's attempt id derives: `<exec file name>/<jail_short_id(attempt id)>`,
+/// with the id hashed exactly as recorded (bytes, no case folding). Pure
+/// and table-tested; purge refuses to remove anything when this does not
+/// hold, so a corrupted-but-parseable provider.json cannot aim the purge
+/// (the SIGKILL sweep and the recursive removals) at another instance's
+/// jail — that would require a 64-bit digest collision with the victim's
+/// attempt id.
+#[cfg(unix)]
+fn manifest_matches_attempt(entries: &[String], exec_file_name: &str, attempt_id: &str) -> bool {
+    let expected = format!("{exec_file_name}/{}", jail_short_id(attempt_id));
+    entries.last().is_some_and(|last| *last == expected)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -4928,8 +4993,9 @@ mod tests {
     use super::{
         Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput,
         firecracker_helper_capability_fields, forwarded_cmdline, helper_capability_fields,
-        hyperv_powershell, jail_short_id, mint_attempt_id, resolve_spawn_spec, sha256_hex,
-        stopped_state_for_record, validate_forwards, version_line, write_stop_receipt,
+        hyperv_powershell, jail_short_id, manifest_matches_attempt, mint_attempt_id,
+        resolve_spawn_spec, sha256_hex, stopped_state_for_record, validate_forwards, version_line,
+        write_stop_receipt,
     };
 
     /// A gone pid is a confirmed stop only for records whose identity can
@@ -5583,6 +5649,76 @@ mod tests {
         );
     }
 
+    /// J6: the purge-time manifest binding — the LAST jail entry must be
+    /// `<exec file name>/<jail_short_id(stop receipt attempt id)>`; a
+    /// different attempt, an empty list, and a case-changed attempt id
+    /// (the bytes are hashed exactly as recorded, never folded) all
+    /// refuse. The digests in the recorded entries are the SAME
+    /// independently pinned values the `jail_short_id` test uses
+    /// (`printf '%s' <id> | shasum -a 256`), never derived from the code
+    /// under test.
+    #[test]
+    #[cfg(unix)]
+    fn manifest_matches_attempt_binds_the_last_entry_to_the_receipt() {
+        let pinned_attempt = "b17eb00b5eedc0ffee00000000000001";
+        let pinned_jail = "firecracker/f9fc6e81338a0497";
+        // Match: the last entry names the receipt attempt's jail, alone
+        // or after the older entries of a two-jail resume window.
+        assert!(manifest_matches_attempt(
+            &[pinned_jail.to_string()],
+            "firecracker",
+            pinned_attempt
+        ));
+        assert!(manifest_matches_attempt(
+            &[
+                "firecracker/0123456789abcdef".to_string(),
+                pinned_jail.to_string()
+            ],
+            "firecracker",
+            pinned_attempt
+        ));
+        // A different attempt (same exec, other jail) refuses.
+        assert!(!manifest_matches_attempt(
+            &["firecracker/c5474350eb4731c0".to_string()],
+            "firecracker",
+            pinned_attempt
+        ));
+        // A different exec file name refuses.
+        assert!(!manifest_matches_attempt(
+            &[pinned_jail.to_string()],
+            "other-firecracker",
+            pinned_attempt
+        ));
+        // An empty list has no last entry and refuses.
+        assert!(!manifest_matches_attempt(
+            &[],
+            "firecracker",
+            pinned_attempt
+        ));
+        // An uppercase attempt id is hashed exactly as recorded: the
+        // entry carrying the UPPERCASE id's own digest (pinned with
+        // `printf '%s' B17EB00B5EEDC0FFEE0000000000000A | shasum -a 256`)
+        // matches that id and nothing else; the lowercased id — whose
+        // digest differs — never matches the uppercase receipt.
+        let uppercase = "B17EB00B5EEDC0FFEE0000000000000A";
+        let uppercase_jail = "firecracker/9ab919e6724ca776";
+        assert!(manifest_matches_attempt(
+            &[uppercase_jail.to_string()],
+            "firecracker",
+            uppercase
+        ));
+        assert!(!manifest_matches_attempt(
+            &[uppercase_jail.to_string()],
+            "firecracker",
+            "b17eb00b5eedc0ffee0000000000000a",
+        ));
+        assert_eq!(
+            jail_short_id("b17eb00b5eedc0ffee0000000000000a"),
+            "1e9bce8305abf9ee",
+            "the lowercase bytes hash differently (pinned independently)"
+        );
+    }
+
     /// G4: a supervisor failure after the provider spawn returned runs
     /// the same failure guard; the message names what failed and how the
     /// started VMM was disposed of — stopped with its jail removed, or
@@ -5797,8 +5933,9 @@ mod tests {
         assert!(listener.is_ok());
 
         // First pass: the provider artifacts go first; the generic purge
-        // refuses on the planted foreign file.
-        super::remove_provider_artifacts(&state, "demo").unwrap();
+        // refuses on the planted foreign file. (No receipt attempt id:
+        // the J6 manifest binding does not apply.)
+        super::remove_provider_artifacts(&state, "demo", None).unwrap();
         assert!(!jail.exists(), "the jail directory is removed first");
         assert!(!workspace.exists(), "then the workspace file");
         assert!(
@@ -5812,7 +5949,7 @@ mod tests {
         );
 
         // Second pass: the same sequence succeeds and removes nothing twice.
-        super::remove_provider_artifacts(&state, "demo").unwrap();
+        super::remove_provider_artifacts(&state, "demo", None).unwrap();
         assert!(!jail.exists());
         assert!(!workspace.exists());
         assert!(
@@ -5842,7 +5979,7 @@ mod tests {
         std::fs::create_dir_all(second_jail.join("root/run")).unwrap();
         let two_workspace = state.join("workspace-twodemo-ab12cd34ef56.ext4");
         std::fs::write(&two_workspace, b"disk").unwrap();
-        super::remove_provider_artifacts(&state, "twodemo").unwrap();
+        super::remove_provider_artifacts(&state, "twodemo", None).unwrap();
         assert!(!first_jail.exists(), "every listed jail goes");
         assert!(!second_jail.exists(), "every listed jail goes");
         assert!(!two_workspace.exists());
@@ -5852,9 +5989,73 @@ mod tests {
         std::fs::create_dir_all(&vz_dir).unwrap();
         std::fs::write(vz_dir.join("instance.json"), br#"{"pid":2}"#).unwrap();
         std::fs::write(vz_dir.join("disk.json"), br#"{"disk_id":"v"}"#).unwrap();
-        super::remove_provider_artifacts(&state, "vzdemo").unwrap();
+        super::remove_provider_artifacts(&state, "vzdemo", None).unwrap();
         super::purge_instance_directory(&vz_dir).unwrap();
         assert!(!vz_dir.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// J6: at purge, when the stop receipt carries an attempt id, the
+    /// manifest's LAST jail entry must name that attempt's jail —
+    /// otherwise the purge refuses with a typed error and removes
+    /// NOTHING (the jail, the workspace and the manifest all stay), and
+    /// a manifest that does match removes exactly its own jail.
+    #[cfg(unix)]
+    #[test]
+    fn purge_refuses_a_manifest_that_does_not_match_the_stop_receipt() {
+        let root =
+            std::path::PathBuf::from(format!("/tmp/vmicro-purge-bind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        let instance_dir = state.join("demo");
+        std::fs::create_dir_all(&instance_dir).unwrap();
+        std::fs::write(instance_dir.join("disk.json"), br#"{"disk_id":"d"}"#).unwrap();
+        // The manifest names a jail the receipt attempt does NOT derive.
+        std::fs::write(
+            instance_dir.join("provider.json"),
+            br#"{"provider":"firecracker","jails":["firecracker/0123456789abcdef"],"workspace":"workspace-demo-ab12cd34ef56.ext4"}"#,
+        )
+        .unwrap();
+        let workspace = state.join("workspace-demo-ab12cd34ef56.ext4");
+        std::fs::write(&workspace, b"disk").unwrap();
+        let foreign_jail = state.join("firecracker").join("0123456789abcdef");
+        std::fs::create_dir_all(foreign_jail.join("root/run")).unwrap();
+        // The receipt attempt b17eb00b5eedc0ffee00000000000001 derives
+        // firecracker/f9fc6e81338a0497 (digest pinned with shasum -a 256).
+        let error = super::remove_provider_artifacts(
+            &state,
+            "demo",
+            Some("b17eb00b5eedc0ffee00000000000001"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error, "provider manifest does not match the stop receipt",
+            "the mismatch refuses"
+        );
+        assert!(foreign_jail.exists(), "nothing was removed");
+        assert!(workspace.exists(), "nothing was removed");
+        assert!(
+            instance_dir.join("provider.json").exists(),
+            "nothing was removed"
+        );
+        // The receipt carrying no attempt id leaves the manifest unbound.
+        super::remove_provider_artifacts(&state, "demo", None).unwrap();
+        assert!(!foreign_jail.exists());
+        assert!(!workspace.exists());
+        // A manifest that DOES match the receipt attempt purges normally.
+        std::fs::create_dir_all(&instance_dir).unwrap();
+        std::fs::write(
+            instance_dir.join("provider.json"),
+            br#"{"provider":"firecracker","jails":["firecracker/f9fc6e81338a0497"],"workspace":"workspace-demo-ab12cd34ef56.ext4"}"#,
+        )
+        .unwrap();
+        std::fs::write(&workspace, b"disk").unwrap();
+        let own_jail = state.join("firecracker").join("f9fc6e81338a0497");
+        std::fs::create_dir_all(own_jail.join("root/run")).unwrap();
+        super::remove_provider_artifacts(&state, "demo", Some("b17eb00b5eedc0ffee00000000000001"))
+            .unwrap();
+        assert!(!own_jail.exists(), "the matching jail is removed");
+        assert!(!workspace.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }
