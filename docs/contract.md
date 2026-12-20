@@ -386,7 +386,10 @@ connection: InvalidPortRequest`), and must then read one line back: exactly
 dialer accepts any decimal u32 and does not use it, bounding the line at 64 bytes). From
 that line on, the stream is RAW bytes in both directions — no headers, no credit updates,
 no packet boundaries; a guest RST, a missing guest listener or the VMM's kill timer simply
-closes the stream, which the host reads as EOF. Older Firecracker releases that expected
+closes the stream, which the host reads as EOF. vmicro's dialer repeats the whole
+handshake until its deadline (200 ms between attempts), so a command issued shortly
+after `spawn` waits for the guest agent instead of failing on the first closed stream;
+a wrong reply line still fails at once. Older Firecracker releases that expected
 binary vsock packets over the UDS are **not supported** by this dialer. The handshake has
 unit coverage against an equivalent fake peer (request line, reply line and its error
 cases, and the raw stream) and was exercised live on 2026-12-20 in the laboratory:
