@@ -22,7 +22,9 @@ the Python reference peer for the test suites. Spec:
 vmcrate consumes vmicro as a **pinned external binary**, following the
 house external-pinned-binary pattern (vmcrate ADR-0001). `backends/micro.rs`
 invokes the pinned `vmicro` binary through the documented CLI and exit-code
-contract, using the `MICRO_BIN` configuration key for its checksum. The two
+contract. `MICRO_BIN` selects the binary; the checksum expectation comes
+from the `VMCRATE_MICRO_SHA256` environment variable, checked against the
+resolved file before invocation. The two
 repositories have no Rust dependency between them. A checksum mismatch fails
 closed. That contract is drafted in
 [`docs/contract.md`](docs/contract.md) (**DRAFT, pending architect
