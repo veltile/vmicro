@@ -2459,14 +2459,12 @@ fn transfer_client(
     let (_, instance) = read_instance(name, paths)?;
     let dialer = match guest_transport(name, &instance, paths)? {
         Transport::Vsock => {
-            let cid = instance.vsock_cid.ok_or_else(|| {
-                format!("instance {name} records no vsock CID; guest operations are refused")
-            })?;
-            HostDialer::Firecracker(firecracker::VsockDialer::new(
-                instance.socket_path,
-                cid,
-                1024,
-            ))
+            if instance.vsock_cid.is_none() {
+                return Err(format!(
+                    "instance {name} records no vsock CID; guest operations are refused"
+                ));
+            }
+            HostDialer::Firecracker(firecracker::VsockDialer::new(instance.socket_path, 1024))
         }
         Transport::Unix => HostDialer::Unix(
             UnixSocketDialer::new(instance.socket_path).map_err(|e| e.to_string())?,
@@ -2935,14 +2933,12 @@ fn client_for_instance(
 ) -> Result<SerialRpcClient<HostDialer>, String> {
     let dialer = match guest_transport(name, i, paths)? {
         Transport::Vsock => {
-            let cid = i.vsock_cid.ok_or_else(|| {
-                format!("instance {name} records no vsock CID; guest operations are refused")
-            })?;
-            HostDialer::Firecracker(firecracker::VsockDialer::new(
-                i.socket_path.clone(),
-                cid,
-                1024,
-            ))
+            if i.vsock_cid.is_none() {
+                return Err(format!(
+                    "instance {name} records no vsock CID; guest operations are refused"
+                ));
+            }
+            HostDialer::Firecracker(firecracker::VsockDialer::new(i.socket_path.clone(), 1024))
         }
         Transport::Unix => HostDialer::Unix(
             UnixSocketDialer::new(i.socket_path.clone()).map_err(|e| e.to_string())?,
