@@ -2407,7 +2407,7 @@ const CONSOLE_LOG_NAME: &str = "console.log";
 #[cfg(target_os = "linux")]
 fn jailer_log_head(log_path: &Path) -> String {
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(log_path) else {
+    let Ok(file) = std::fs::File::open(log_path) else {
         return String::new();
     };
     let mut head = Vec::new();
