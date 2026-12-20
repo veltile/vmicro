@@ -3010,7 +3010,9 @@ fn admit_flush(
         .map_err(|error| format!("cannot lock the instance for flush: {error}"))?;
     let (_, record) = read_instance(name, paths)?;
     validate_committed_vz_record(name, &record, paths)?;
-    if !verify_process_identity(name, record.pid as i32, &record)? {
+    if !verify_process_identity(name, record.pid as i32, &record)
+        .map_err(|error| error.to_string())?
+    {
         return Err("guest process is no longer running".into());
     }
     if generation.is_some_and(|g| record.generation.as_deref() != Some(g))
@@ -4229,7 +4231,7 @@ fn stop_unix(
                         );
                     }
                     Err(msg) => {
-                        eprintln!("{msg}");
+                        eprintln!("{msg} (before shutdown signal)");
                         return 1;
                     }
                 }
@@ -4272,8 +4274,25 @@ fn stop_unix(
                 dead = true;
                 false
             }
+            #[cfg(target_os = "macos")]
+            Err(error @ StopIdentityError::Unavailable { .. }) => {
+                // Birth-token retrieval can become unavailable while a
+                // terminating VZ helper still answers kill(pid, 0). Do not
+                // escalate or equate unavailable identity with death.
+                // Wait only for independent kernel death evidence, then
+                // keep the original in-memory marker for terminal binding.
+                if !await_vz_post_signal_death(
+                    || process_confirmed_dead(pid),
+                    || std::thread::sleep(Duration::from_millis(100)),
+                ) {
+                    eprintln!("{error} (after shutdown signal; death unconfirmed)");
+                    return 1;
+                }
+                dead = true;
+                false
+            }
             Err(msg) => {
-                eprintln!("{msg}");
+                eprintln!("{msg} (after shutdown signal)");
                 return 1;
             }
             Ok(true) => true,
@@ -4343,7 +4362,7 @@ fn stop_unix(
                     &_lock,
                 ),
                 Err(msg) => {
-                    eprintln!("{msg}");
+                    eprintln!("{msg} (final teardown identity check)");
                     1
                 }
             }
@@ -4367,23 +4386,63 @@ fn stop_unix(
         }
     }
 }
+#[cfg(target_os = "macos")]
+fn await_vz_post_signal_death(
+    mut confirms_death: impl FnMut() -> bool,
+    mut wait: impl FnMut(),
+) -> bool {
+    const MAX_WAITS: usize = 20;
+    if confirms_death() {
+        return true;
+    }
+    for _ in 0..MAX_WAITS {
+        wait();
+        if confirms_death() {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(unix)]
-fn verify_process_identity(name: &str, pid: i32, instance: &Instance) -> Result<bool, String> {
+#[derive(Debug)]
+enum StopIdentityError<'a> {
+    NoBirthToken { name: &'a str },
+    Unavailable { name: &'a str },
+    Changed,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for StopIdentityError<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoBirthToken { name } => write!(
+                out,
+                "record predates process-identity binding; reconcile it manually (instance {name})"
+            ),
+            Self::Unavailable { name } => {
+                write!(out, "cannot read process identity for {name}; stop refused")
+            }
+            Self::Changed => write!(out, "process identity does not match the record"),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn verify_process_identity<'a>(
+    name: &'a str,
+    pid: i32,
+    instance: &Instance,
+) -> Result<bool, StopIdentityError<'a>> {
     if process_confirmed_dead(pid) {
         return Ok(false);
     }
     let Some(expected) = instance.proc_start else {
-        return Err(format!(
-            "record predates process-identity binding; reconcile it manually (instance {name})"
-        ));
+        return Err(StopIdentityError::NoBirthToken { name });
     };
     match process_start_token(pid as u32) {
-        None => Err(format!(
-            "cannot read process identity for {name}; stop refused"
-        )),
-        Some(actual) if actual != expected => {
-            Err("process identity does not match the record".into())
-        }
+        None => Err(StopIdentityError::Unavailable { name }),
+        Some(actual) if actual != expected => Err(StopIdentityError::Changed),
         Some(_) => Ok(true),
     }
 }
@@ -5305,6 +5364,25 @@ mod tests {
         .unwrap_err();
         assert!(dead.contains("no longer running"), "{dead}");
         let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vz_post_signal_death_wait_requires_positive_kernel_evidence() {
+        let checks = std::cell::Cell::new(0);
+        let mut waits = 0;
+        assert!(crate::await_vz_post_signal_death(
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() == 3
+            },
+            || waits += 1,
+        ));
+        assert_eq!((checks.get(), waits), (3, 2));
+
+        let mut waits = 0;
+        assert!(!crate::await_vz_post_signal_death(|| false, || waits += 1));
+        assert_eq!(waits, 20);
     }
 
     /// D3 regression: a VZ finish without positive terminal evidence must
