@@ -271,6 +271,146 @@ pub fn refuse_existing_jail(attempt_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The provider footprint of one Firecracker instance, self-describing in
+/// `<state>/<name>/provider.json`. The jail (directory) and the workspace
+/// (disk file) are exactly what a `purge` — and a verified `resume`
+/// retiring its previous attempt — must remove beyond the generic
+/// instance files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderArtifacts {
+    /// The jail directory `<state>/<exec file name>/<jail id>`.
+    pub jail: PathBuf,
+    /// The jail id component (16 lowercase hex digits).
+    pub jail_id: String,
+    /// The workspace disk FILE NAME under `<state>`.
+    pub workspace: String,
+}
+
+/// The exact field set a provider.json may carry; anything else is an
+/// error (fail closed).
+const PROVIDER_MANIFEST_FIELDS: [&str; 3] = ["provider", "jail", "workspace"];
+
+impl ProviderArtifacts {
+    /// Parse and validate a provider.json payload. Fail closed:
+    /// `provider` must be `firecracker`; `jail` must be exactly `<one
+    /// safe path component>/<16 lowercase hex digits>` and, rebuilt
+    /// through [`firecracker_layout`], provably resolves under
+    /// `<state>`; `workspace` must be exactly
+    /// `workspace-<name>-<generation: up to 64 lowercase hex digits>.ext4`;
+    /// unknown fields and trailing bytes are errors.
+    pub fn parse(bytes: &[u8], state: &Path, name: &str) -> Result<ProviderArtifacts, String> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|error| format!("invalid provider.json: {error}"))?;
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|error| format!("invalid provider.json: {error}"))?;
+        let object = value
+            .as_object()
+            .ok_or("invalid provider.json: expected a JSON object")?;
+        for key in object.keys() {
+            if !PROVIDER_MANIFEST_FIELDS.contains(&key.as_str()) {
+                return Err(format!("invalid provider.json: unrecognized field {key:?}"));
+            }
+        }
+        if object.get("provider").and_then(serde_json::Value::as_str) != Some("firecracker") {
+            return Err("invalid provider.json: provider must be \"firecracker\"".into());
+        }
+        let jail_text = object
+            .get("jail")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("invalid provider.json: jail must be a string")?;
+        let (exec, jail_id) = jail_text
+            .split_once('/')
+            .ok_or("invalid provider.json: jail must be <exec file name>/<jail id>")?;
+        if valid_exec_file_name(exec).is_err() {
+            return Err(format!(
+                "invalid provider.json: jail {jail_text:?} is not a safe path under the state root"
+            ));
+        }
+        // Rebuild the layout: the jail id must be exactly 16 lowercase hex
+        // digits, so the path provably resolves under <state> as one
+        // `<exec>/<jail id>` component pair.
+        let layout = firecracker_layout(state, exec, jail_id)
+            .map_err(|error| format!("invalid provider.json: jail {jail_text:?}: {error}"))?;
+        let workspace = object
+            .get("workspace")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("invalid provider.json: workspace must be a string")?;
+        let generation = workspace
+            .strip_prefix(format!("workspace-{name}-").as_str())
+            .and_then(|rest| rest.strip_suffix(".ext4"))
+            .ok_or_else(|| {
+                format!(
+                    "invalid provider.json: workspace must be exactly workspace-{name}-<generation>.ext4"
+                )
+            })?;
+        let generation_is_valid = !generation.is_empty()
+            && generation.len() <= 64
+            && generation
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        if !generation_is_valid {
+            return Err(
+                "invalid provider.json: workspace generation must be 1..=64 lowercase hex digits"
+                    .into(),
+            );
+        }
+        Ok(ProviderArtifacts {
+            jail: layout.attempt_dir,
+            jail_id: layout.short_id,
+            workspace: workspace.to_owned(),
+        })
+    }
+}
+
+/// Write `<state>/<name>/provider.json` — the instance's self-describing
+/// provider footprint. Always written AFTER the workspace exists and
+/// BEFORE the jailer starts, so a parseable manifest always names a real
+/// workspace.
+#[cfg(unix)]
+pub fn write_provider_manifest(
+    path: &Path,
+    exec_file_name: &str,
+    jail_id: &str,
+    workspace: &str,
+) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "provider": "firecracker",
+        "jail": format!("{exec_file_name}/{jail_id}"),
+        "workspace": workspace,
+    });
+    let bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// Refuse while a process is still chrooted into this jail: the typed
+/// `firecracker_jail_still_in_use: <pid>` names the first blocking pid.
+/// A jail whose root cannot be canonicalized is already gone (nothing
+/// can be in use — the retry path). Without /proc (a non-Linux host) no
+/// Firecracker jail can be running, so nothing blocks here; the jail
+/// directory removal below still proves the footprint gone or fails.
+#[cfg(unix)]
+pub fn refuse_jail_in_use(jail_dir: &Path) -> Result<(), String> {
+    // Without /proc (a non-Linux host) no Firecracker jail can be running,
+    // so nothing can block here.
+    #[cfg(not(target_os = "linux"))]
+    let _ = jail_dir;
+    #[cfg(target_os = "linux")]
+    {
+        let jail_root = jail_dir.join("root");
+        // A jail whose root cannot be canonicalized is already gone
+        // (nothing can be in use — the retry path).
+        let Ok(jail_root_canonical) = std::fs::canonicalize(&jail_root) else {
+            return Ok(());
+        };
+        let in_jail = pids_chrooted_into(&jail_root_canonical)
+            .map_err(|error| format!("cannot inspect /proc: {error}"))?;
+        if let Some(pid) = in_jail.first() {
+            return Err(format!("firecracker_jail_still_in_use: {pid}"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Eq, PartialEq)]
 pub struct WorkspaceIdentity {
     pub disk_id: String,
@@ -1492,22 +1632,30 @@ pub struct CreatedArtifacts {
     pub workspace: Option<PathBuf>,
     /// The disk identity sidecar `disk.json` (`create` only).
     pub metadata: Option<PathBuf>,
+    /// The self-describing provider footprint `provider.json` (`create`
+    /// only: a resume keeps the previous attempt's value).
+    pub provider_manifest: Option<PathBuf>,
     /// The `<state>/<name>` directory holding the spawn's own files.
     pub instance_dir: Option<PathBuf>,
 }
 
 /// The removal plan for a failed spawn, in removal order: the files of a
-/// `create` first, then the `<state>/<name>` directory (removed only when
-/// it is now empty), and the attempt directory always last (it is this
-/// spawn's own directory and is removed recursively). A `resume` plans
-/// ONLY the attempt directory: its workspace, disk identity, and instance
-/// directory existed before the spawn and are never removed on failure.
+/// `create` (workspace, disk identity, provider manifest) first, then the
+/// `<state>/<name>` directory (removed only when it is now empty), and
+/// the attempt directory always last (it is this spawn's own directory
+/// and is removed recursively). A `resume` plans ONLY the attempt
+/// directory: its workspace, disk identity, and instance directory
+/// existed before the spawn and are never removed on failure.
 pub fn failed_spawn_cleanup_plan(intent: &str, created: &CreatedArtifacts) -> Vec<PathBuf> {
     let mut plan = Vec::new();
     if intent == "create" {
-        for path in [created.workspace.as_ref(), created.metadata.as_ref()]
-            .into_iter()
-            .flatten()
+        for path in [
+            created.workspace.as_ref(),
+            created.metadata.as_ref(),
+            created.provider_manifest.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             plan.push(path.to_path_buf());
         }
@@ -1575,14 +1723,12 @@ pub fn remove_created_artifacts(plan: &[PathBuf], attempt_dir: Option<&Path>) ->
 /// The pids whose `/proc/<pid>/root` resolves exactly to the canonical
 /// jail root: every process chrooted into THIS jail. Pids that cannot be
 /// read (an unprivileged caller, another uid) are invisible here and are
-/// decided by signal failures and the re-read instead.
+/// decided by signal failures and the re-read instead. An unreadable
+/// /proc is an error, never "empty" (fail closed).
 #[cfg(target_os = "linux")]
-fn pids_chrooted_into(jail_root_canonical: &Path) -> Vec<u32> {
+fn pids_chrooted_into(jail_root_canonical: &Path) -> std::io::Result<Vec<u32>> {
     let mut pids = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return pids;
-    };
-    for entry in entries.flatten() {
+    for entry in std::fs::read_dir("/proc")?.flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
@@ -1594,15 +1740,15 @@ fn pids_chrooted_into(jail_root_canonical: &Path) -> Vec<u32> {
             pids.push(pid);
         }
     }
-    pids
+    Ok(pids)
 }
 
 /// Stop everything chrooted into THIS jail: SIGKILL what the scans
 /// identify, wait at most 2 s, and re-read until the deadline. Returns
 /// whether the jail is PROVABLY empty and, when it is not, a pid that
-/// could not be provably stopped (0 when even the canonical jail root
-/// could not be derived — no process could be named). A process that
-/// cannot be read or signalled counts as not provably stopped.
+/// could not be provably stopped (0 when no process could be named — an
+/// unreadable /proc or an unresolvable jail root). A process that cannot
+/// be read or signalled counts as not provably stopped.
 #[cfg(target_os = "linux")]
 fn sweep_jail(jail_root: &Path) -> (bool, Option<u32>) {
     let Ok(jail_root_canonical) = std::fs::canonicalize(jail_root) else {
@@ -1610,7 +1756,9 @@ fn sweep_jail(jail_root: &Path) -> (bool, Option<u32>) {
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
-        let remaining = pids_chrooted_into(&jail_root_canonical);
+        let Ok(remaining) = pids_chrooted_into(&jail_root_canonical) else {
+            return (false, Some(0));
+        };
         if remaining.is_empty() {
             return (true, None);
         }
@@ -1622,6 +1770,50 @@ fn sweep_jail(jail_root: &Path) -> (bool, Option<u32>) {
             return (false, Some(remaining[0]));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// A verified resume retires the PREVIOUS attempt's jail named in an
+/// existing provider manifest: the same parse/validate and sweep rules as
+/// a purge apply (only a provably empty jail is removed), the manifest is
+/// overwritten with THIS attempt's jail first, and any failure is
+/// reported on stderr — never fatal; purge still names the leftovers.
+#[cfg(target_os = "linux")]
+fn retire_previous_jail(
+    manifest_path: &Path,
+    state: &Path,
+    name: &str,
+    exec: &str,
+    jail_id: &str,
+    workspace: &str,
+) {
+    let previous = std::fs::read(manifest_path)
+        .ok()
+        .and_then(|bytes| ProviderArtifacts::parse(&bytes, state, name).ok());
+    if let Err(error) = write_provider_manifest(manifest_path, exec, jail_id, workspace) {
+        eprintln!("spawn: cannot update the provider manifest: {error}");
+        return;
+    }
+    let Some(previous) = previous else {
+        return; // no parseable previous footprint: nothing to retire
+    };
+    if previous.jail == state.join(exec).join(jail_id) {
+        return; // the same jail: nothing to retire
+    }
+    let (empty, unprovable) = sweep_jail(&previous.jail.join("root"));
+    if !empty {
+        eprintln!(
+            "spawn: the previous jail {} was kept: {} could not be provably stopped",
+            previous.jail.display(),
+            unprovable.unwrap_or(0)
+        );
+        return;
+    }
+    if let Err(error) = std::fs::remove_dir_all(&previous.jail) {
+        eprintln!(
+            "spawn: the previous jail {} could not be removed: {error}",
+            previous.jail.display()
+        );
     }
 }
 
@@ -1853,8 +2045,10 @@ pub fn spawn(
     // (1) the state directory, then the workspace refusal or open.
     std::fs::create_dir_all(state)
         .map_err(|e| format!("cannot create Firecracker state directory: {e}"))?;
-    let workspace = state.join(format!("workspace-{}-{}.ext4", spec.name, spec.generation));
+    let workspace_file_name = format!("workspace-{}-{}.ext4", spec.name, spec.generation);
+    let workspace = state.join(&workspace_file_name);
     let metadata = state.join(&spec.name).join("disk.json");
+    let manifest = state.join(&spec.name).join("provider.json");
     let instance_dir = state.join(&spec.name);
     let identity = WorkspaceIdentity {
         disk_id: spec.disk_id.clone(),
@@ -1885,6 +2079,7 @@ pub fn spawn(
     if spec.intent == "create" {
         created.workspace = Some(workspace.clone());
         created.metadata = Some(metadata.clone());
+        created.provider_manifest = Some(manifest.clone());
     }
     let mut jailer_started = false;
     let outcome = (|| -> Result<SpawnedVmm, String> {
@@ -1913,8 +2108,14 @@ pub fn spawn(
                 },
             )?;
         }
-        // (5) the provider manifest goes here (written by the supervisor's
-        // provider-footprint step, before the jailer starts).
+        // (5) the provider manifest: the instance's provider footprint is
+        // self-describing, so purge (and a later resume) can find the jail
+        // and the workspace. Written after the workspace exists and
+        // BEFORE the jailer starts. A resume keeps the PREVIOUS attempt's
+        // value until the new VMM runs (retired below).
+        if spec.intent == "create" {
+            write_provider_manifest(&manifest, &exec, &layout.short_id, &workspace_file_name)?;
+        }
         // (6) staging: directories the VMM uid can traverse (done above),
         // the pinned kernel and rootfs as hard links (or a verified copy),
         // the VM's own workspace disk linked and owned by the jail
@@ -1978,6 +2179,19 @@ pub fn spawn(
             // orphan provider running with no instance record.
             terminate_vmm(identity.pid);
         })?;
+        // The new VMM is configured and running: the PREVIOUS attempt's
+        // jail (named in an existing provider manifest) can retire now —
+        // the manifest held its value until the new VMM was verified.
+        if spec.intent == "resume" {
+            retire_previous_jail(
+                &manifest,
+                state,
+                &spec.name,
+                &exec,
+                &layout.short_id,
+                &workspace_file_name,
+            );
+        }
         Ok(SpawnedVmm {
             pid: identity.pid,
             proc_start: identity.proc_start,
@@ -2623,6 +2837,7 @@ mod tests {
             attempt_dir: Some(attempt_dir.clone()),
             workspace: Some(PathBuf::from("/state/workspace-demo-g1.ext4")),
             metadata: Some(PathBuf::from("/state/demo/disk.json")),
+            provider_manifest: Some(PathBuf::from("/state/demo/provider.json")),
             instance_dir: Some(PathBuf::from("/state/demo")),
         };
         assert_eq!(
@@ -2630,6 +2845,7 @@ mod tests {
             vec![
                 PathBuf::from("/state/workspace-demo-g1.ext4"),
                 PathBuf::from("/state/demo/disk.json"),
+                PathBuf::from("/state/demo/provider.json"),
                 PathBuf::from("/state/demo"),
                 attempt_dir.clone(),
             ],
@@ -2705,6 +2921,7 @@ mod tests {
                 attempt_dir: Some(attempt_dir.clone()),
                 workspace: Some(root.join("workspace-demo-g1.ext4")),
                 metadata: Some(instance_dir.join("disk.json")),
+                provider_manifest: Some(instance_dir.join("provider.json")),
                 instance_dir: Some(instance_dir.clone()),
             };
             let plan = failed_spawn_cleanup_plan("create", &created);
@@ -3056,6 +3273,137 @@ mod tests {
             Path::new("/state/firecracker/0123456789abcdef/root/run/api.sock")
         );
         assert!(api_socket_path(Path::new("/state"), "firecracker", "short").is_err());
+    }
+
+    /// F6: the provider manifest parses fail closed — exactly the three
+    /// fields, a safe jail under <state>, and the instance's own
+    /// generation-suffixed workspace; everything else is an error.
+    #[test]
+    fn provider_artifacts_parse_fails_closed() {
+        let state = Path::new("/state");
+        let valid = format!(
+            r#"{{"provider":"firecracker","jail":"firecracker/{}","workspace":"workspace-demo-{}.ext4"}}"#,
+            "0123456789abcdef", "ab12cd34ef56"
+        );
+        let artifacts = ProviderArtifacts::parse(valid.as_bytes(), state, "demo").unwrap();
+        assert_eq!(
+            artifacts.jail,
+            PathBuf::from("/state/firecracker/0123456789abcdef")
+        );
+        assert_eq!(artifacts.jail_id, "0123456789abcdef");
+        assert_eq!(artifacts.workspace, "workspace-demo-ab12cd34ef56.ext4");
+        // A 64-hex-digit generation is the maximum and still valid.
+        let long = ProviderArtifacts::parse(
+            format!(
+                r#"{{"provider":"firecracker","jail":"firecracker/{}","workspace":"workspace-demo-{}.ext4"}}"#,
+                "0123456789abcdef",
+                "a".repeat(64)
+            )
+            .as_bytes(),
+            state,
+            "demo",
+        )
+        .unwrap();
+        assert_eq!(
+            long.workspace,
+            format!("workspace-demo-{}.ext4", "a".repeat(64))
+        );
+
+        let manifest = |jail: &str, workspace: &str, provider: &str| {
+            format!(r#"{{"provider":"{provider}","jail":"{jail}","workspace":"{workspace}"}}"#)
+        };
+        // `..` in the jail is never a safe path component.
+        let error = ProviderArtifacts::parse(
+            manifest(
+                "../elsewhere/0123456789abcdef",
+                "workspace-demo-ab12cd34ef56.ext4",
+                "firecracker",
+            )
+            .as_bytes(),
+            state,
+            "demo",
+        )
+        .unwrap_err();
+        assert!(error.contains("invalid provider.json"), "{error}");
+        // A jail outside <state> (an absolute path) is refused.
+        assert!(
+            ProviderArtifacts::parse(
+                manifest(
+                    "/elsewhere/0123456789abcdef",
+                    "workspace-demo-ab12cd34ef56.ext4",
+                    "firecracker"
+                )
+                .as_bytes(),
+                state,
+                "demo",
+            )
+            .is_err()
+        );
+        // Uppercase hex in the jail id is refused.
+        assert!(
+            ProviderArtifacts::parse(
+                manifest(
+                    "firecracker/0123456789ABCDEF",
+                    "workspace-demo-ab12cd34ef56.ext4",
+                    "firecracker"
+                )
+                .as_bytes(),
+                state,
+                "demo",
+            )
+            .is_err()
+        );
+        // A workspace of ANOTHER instance is refused.
+        assert!(
+            ProviderArtifacts::parse(
+                manifest(
+                    "firecracker/0123456789abcdef",
+                    "workspace-other-ab12cd34ef56.ext4",
+                    "firecracker"
+                )
+                .as_bytes(),
+                state,
+                "demo",
+            )
+            .is_err()
+        );
+        // Uppercase generation hex is refused.
+        assert!(
+            ProviderArtifacts::parse(
+                manifest(
+                    "firecracker/0123456789abcdef",
+                    "workspace-demo-AB12CD34EF56.ext4",
+                    "firecracker"
+                )
+                .as_bytes(),
+                state,
+                "demo",
+            )
+            .is_err()
+        );
+        // A wrong provider field is refused.
+        assert!(
+            ProviderArtifacts::parse(
+                manifest(
+                    "firecracker/0123456789abcdef",
+                    "workspace-demo-ab12cd34ef56.ext4",
+                    "vz"
+                )
+                .as_bytes(),
+                state,
+                "demo",
+            )
+            .is_err()
+        );
+        // Trailing junk after the JSON object is refused.
+        let junk = format!("{valid} trailing");
+        assert!(ProviderArtifacts::parse(junk.as_bytes(), state, "demo").is_err());
+        // An unrecognized extra field is refused (fail closed).
+        let extra = format!(
+            r#"{{"provider":"firecracker","jail":"firecracker/{}","workspace":"workspace-demo-ab12cd34ef56.ext4","extra":1}}"#,
+            "0123456789abcdef"
+        );
+        assert!(ProviderArtifacts::parse(extra.as_bytes(), state, "demo").is_err());
     }
 
     #[cfg(unix)]
