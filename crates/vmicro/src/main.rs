@@ -5558,12 +5558,12 @@ mod tests {
             "the same fixed prefix must not map to one jail id"
         );
         assert_eq!(
-            jail_short_id("0000000198a7b3c4d5e6f7a8"),
-            "a183d3af226e229c"
+            jail_short_id("0000000198a7b3c4d5e6f7a8b9c0d1e2"),
+            "c2b4e97ce1d962a6"
         );
         assert_eq!(
-            jail_short_id("0000000199a7b3c4d5e6f7a8"),
-            "5c105b804f0f5b45"
+            jail_short_id("0000000199a7b3c4d5e6f7a8b9c0d1e2"),
+            "0aefd8ee43494741"
         );
     }
 
