@@ -21,8 +21,10 @@
 //!   ([`log_line`]) that ignores stderr write failures (a PID 1 without a
 //!   console has no working stderr — `eprintln!` panics exactly there) and
 //!   additionally mirrors the line to `/dev/kmsg` when that device can be
-//!   opened: the kernel console carries the record to the host's
-//!   `console.log` even when the agent's own stdio is lost.
+//!   opened — the open retried on every line until the first success, so
+//!   the first line's failure (it runs before the agent mounts devtmpfs)
+//!   does not silence the mirror: the kernel console carries the record to
+//!   the host's `console.log` even when the agent's own stdio is lost.
 //!
 //! None of this runs when the agent is not PID 1 (host builds, tests): the
 //! platform init already reaps orphans, and mounts would be hostile.
@@ -62,24 +64,67 @@ const REAP_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(target_os = "linux")]
 const KMSG_PATH: &str = "/dev/kmsg";
 
-/// The `/dev/kmsg` sink, opened for writing once per process (best
-/// effort): `None` from the first failed open on, so a missing or
-/// unwritable device costs one open attempt, not one per line.
+/// The state of the process-wide `/dev/kmsg` sink: the open file is kept
+/// for the process lifetime once opened; until the first success every
+/// [`log_line`] retries (a failed open is never remembered — see
+/// [`kmsg_sink_state`]).
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KmsgSinkState {
+    /// No file is held: the next [`log_line`] attempts the open again.
+    Retry,
+    /// The file is open and kept for the process lifetime.
+    Held,
+}
+
+/// The `/dev/kmsg` retry decision of one [`log_line`] (pure, unit-tested
+/// on every host; the open itself is OS behaviour): `opened` says whether
+/// this line's open attempt succeeded. Until the first success the sink
+/// stays [`KmsgSinkState::Retry`] — a failed open is never remembered,
+/// because the first [`log_line`] runs before the agent mounts devtmpfs
+/// and on an image whose `/dev` starts as an empty directory every early
+/// attempt fails; after the first success the sink is
+/// [`KmsgSinkState::Held`] and no later line opens again.
+#[cfg(any(target_os = "linux", test))]
+fn kmsg_sink_state(state: KmsgSinkState, opened: bool) -> KmsgSinkState {
+    if state == KmsgSinkState::Held || opened {
+        KmsgSinkState::Held
+    } else {
+        KmsgSinkState::Retry
+    }
+}
+
+/// The process-wide `/dev/kmsg` sink, retried on every [`log_line`] until
+/// the first success ([`kmsg_sink_state`]) and then kept for the process
+/// lifetime.
 #[cfg(target_os = "linux")]
-static KMSG: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+static KMSG: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+
+/// The process-wide `/dev/kmsg` sink, if it is open (Linux only).
+#[cfg(target_os = "linux")]
+fn kmsg_sink() -> Option<&'static std::fs::File> {
+    if let Some(kmsg) = KMSG.get() {
+        return Some(kmsg);
+    }
+    // Best effort: the open of a device path does not block, a failure is
+    // not logged (the logger cannot report its own failure) and never
+    // panics — it is simply not remembered.
+    let opened = std::fs::OpenOptions::new().write(true).open(KMSG_PATH).ok();
+    if kmsg_sink_state(KmsgSinkState::Retry, opened.is_some()) == KmsgSinkState::Held {
+        // Racing lines each open their own descriptor; one wins the slot
+        // and the losers' duplicates close when they drop here.
+        if let Some(opened) = opened {
+            let _ = KMSG.set(opened);
+        }
+    }
+    KMSG.get()
+}
 
 /// Whether this process was exec'd by the kernel as init (PID 1): the gate
 /// for every PID-1-only behaviour ([`install`], the panic-free [`log_line`]
 /// sink, the transport-end park decision).
 pub fn is_pid1() -> bool {
     std::process::id() == 1
-}
-
-/// The process-wide `/dev/kmsg` sink, if it could be opened (Linux only).
-#[cfg(target_os = "linux")]
-fn kmsg_sink() -> Option<&'static std::fs::File> {
-    KMSG.get_or_init(|| std::fs::OpenOptions::new().write(true).open(KMSG_PATH).ok())
-        .as_ref()
 }
 
 /// Render one diagnostic as a complete log line (message + one trailing
@@ -94,7 +139,9 @@ fn format_log_line(args: fmt::Arguments<'_>) -> String {
 /// Write one diagnostic line with no possibility of panicking: the line
 /// goes to stderr ignoring every write error, and additionally to
 /// `/dev/kmsg` when that device can be opened for writing (Linux only,
-/// best effort, once per process). Unlike `eprintln!`, a lost or broken
+/// best effort — the open is retried on every line until the first
+/// success, then the file is kept for the process lifetime). Unlike
+/// `eprintln!`, a lost or broken
 /// stderr only drops the message — `eprintln!` panics ("failed printing
 /// to stderr") exactly in the PID-1-without-a-console situation this
 /// logger exists for.
@@ -426,8 +473,8 @@ fn clamp_pids() {}
 #[cfg(test)]
 mod tests {
     use super::{
-        AGENT_CGROUP, CGROUP_ROOT, PARK_TICK, TransportEnd, format_log_line, pids_setup_plan,
-        transport_end_decision,
+        AGENT_CGROUP, CGROUP_ROOT, KmsgSinkState, PARK_TICK, TransportEnd, format_log_line,
+        kmsg_sink_state, pids_setup_plan, transport_end_decision,
     };
     use std::time::Duration;
 
@@ -459,6 +506,27 @@ mod tests {
         );
         assert_eq!(format_log_line(format_args!("")), "\n");
         assert_eq!(format_log_line(format_args!("a\n")), "a\n\n");
+    }
+
+    /// The `/dev/kmsg` retry table: until the first success a failed open
+    /// is never remembered (every later [`log_line`] retries — the first
+    /// line runs before devtmpfs is mounted), and after the first success
+    /// the file is held for the process lifetime with no further open.
+    #[test]
+    fn kmsg_sink_state_retry_table() {
+        let table: &[(KmsgSinkState, bool, KmsgSinkState)] = &[
+            (KmsgSinkState::Retry, false, KmsgSinkState::Retry),
+            (KmsgSinkState::Retry, true, KmsgSinkState::Held),
+            (KmsgSinkState::Held, false, KmsgSinkState::Held),
+            (KmsgSinkState::Held, true, KmsgSinkState::Held),
+        ];
+        for &(state, opened, expected) in table {
+            assert_eq!(
+                kmsg_sink_state(state, opened),
+                expected,
+                "state = {state:?}, opened = {opened}"
+            );
+        }
     }
 
     /// The end-of-transport decision table: as PID 1 the agent parks
