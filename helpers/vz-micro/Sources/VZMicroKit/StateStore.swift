@@ -710,3 +710,11 @@ public enum StateStore {
         try handle.synchronize()
     }
 }
+
+#if VELTILE_ROUTE_LAB
+extension SpawnReservation {
+    func matchesRouteLabRecord(_ record: InstanceRecord) -> Bool {
+        matches(record)
+    }
+}
+#endif
