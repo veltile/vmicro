@@ -20,6 +20,28 @@ struct VZRouteSocketID: Hashable {
     fileprivate let key = UUID()
 }
 
+/// Host-local monotonic timestamps, not wall clock or guest-provided input.
+struct VZRouteInboundOffer {
+    let id: VZRouteSocketID
+    let acceptedAt: DispatchTime
+    let deadline: DispatchTime
+}
+
+enum VZRouteSetupBudget {
+    static func inboundDeadline(acceptedAt: DispatchTime) -> DispatchTime {
+        acceptedAt + .seconds(2)
+    }
+
+    static func outboundDeadline(now: DispatchTime, requested: DispatchTime) -> DispatchTime? {
+        let deadline = min(requested, now + .seconds(5))
+        return isLive(deadline, at: now) ? deadline : nil
+    }
+
+    static func isLive(_ deadline: DispatchTime, at now: DispatchTime) -> Bool {
+        now < deadline
+    }
+}
+
 /// Queue-confined slots. A timed-out dial holds its capacity until the
 /// framework actually completes: not cancelling VZ's dial is not permission
 /// to accumulate more of them.
@@ -37,7 +59,7 @@ final class VZRouteSlots<Connection> {
     private let capacity: Int
     private let close: (Connection) -> Void
     private var sockets: [VZRouteSocketID: OpenSocket] = [:]
-    private var offers: [(VZRouteSocketID, DispatchTime)] = []
+    private var offers: [VZRouteInboundOffer] = []
     private var dialing: Set<VZRouteSocketID> = []
     private var closed = false
 
@@ -51,23 +73,25 @@ final class VZRouteSlots<Connection> {
         !closed && sockets.count + dialing.count < capacity
     }
 
-    func offer(_ connection: Connection, until: DispatchTime) -> Bool {
-        guard hasSlot else { return false }
+    func offer(_ connection: Connection, acceptedAt: DispatchTime, now: DispatchTime) -> Bool {
+        let deadline = VZRouteSetupBudget.inboundDeadline(acceptedAt: acceptedAt)
+        guard hasSlot, acceptedAt <= now, VZRouteSetupBudget.isLive(deadline, at: now)
+        else { return false }
         let id = VZRouteSocketID()
         sockets[id] = OpenSocket(connection: connection, direction: .inbound)
-        offers.append((id, until))
+        offers.append(VZRouteInboundOffer(id: id, acceptedAt: acceptedAt, deadline: deadline))
         return true
     }
 
-    func takeOffer(now: DispatchTime) -> VZRouteSocketID? {
+    func takeOffer(now: DispatchTime) -> VZRouteInboundOffer? {
         expireOffers(now: now)
         guard !offers.isEmpty else { return nil }
-        return offers.removeFirst().0
+        return offers.removeFirst()
     }
 
     func expireOffers(now: DispatchTime) {
-        let expired = offers.filter { $0.1 <= now }.map { $0.0 }
-        offers.removeAll { $0.1 <= now }
+        let expired = offers.filter { !VZRouteSetupBudget.isLive($0.deadline, at: now) }.map(\.id)
+        offers.removeAll { !VZRouteSetupBudget.isLive($0.deadline, at: now) }
         for id in expired { release(id) }
     }
 
@@ -97,14 +121,14 @@ final class VZRouteSlots<Connection> {
         _ id: VZRouteSocketID,
         _ body: (Connection, Direction) throws -> T
     ) rethrows -> T? {
-        guard !offers.contains(where: { $0.0 == id }), let socket = sockets[id] else {
+        guard !offers.contains(where: { $0.id == id }), let socket = sockets[id] else {
             return nil
         }
         return try body(socket.connection, socket.direction)
     }
 
     func release(_ id: VZRouteSocketID) {
-        offers.removeAll { $0.0 == id }
+        offers.removeAll { $0.id == id }
         if let socket = sockets.removeValue(forKey: id) { close(socket.connection) }
     }
 
@@ -220,6 +244,7 @@ final class VZRouteTransport: NSObject, VZVirtioSocketListenerDelegate {
         from socketDevice: VZVirtioSocketDevice
     ) -> Bool {
         dispatchPrecondition(condition: .onQueue(.main))
+        let acceptedAt = DispatchTime.now()
         guard armed, !invalidated, machine.state == .running,
               listener === self.listener, socketDevice === device,
               connection.destinationPort == VZRoutePorts.ingress,
@@ -229,18 +254,23 @@ final class VZRouteTransport: NSObject, VZVirtioSocketListenerDelegate {
         slots.expireOffers(now: now)
         // Acceptance retains exactly this connection; returning false leaves
         // the rejected connection and its descriptor under VZ ownership.
-        return slots.offer(connection, until: now + .seconds(5))
+        return slots.offer(connection, acceptedAt: acceptedAt, now: now)
     }
 
     /// Poll bounded ingress offers on the VM queue. The delegate never calls
     /// broker code synchronously while Virtualization is accepting a socket.
-    func takeInboundOffer() -> VZRouteSocketID? {
+    /// The broker must consume the returned deadline unchanged (or earlier).
+    /// Claiming an offer never restarts setup; the broker releases a claimed
+    /// socket if setup expires. Established streams use their own relay budgets.
+    func takeInboundOffer() -> VZRouteInboundOffer? {
         dispatchPrecondition(condition: .onQueue(.main))
         guard armed, !invalidated, machine.state == .running else { return nil }
         return slots.takeOffer(now: .now())
     }
 
+    /// The caller supplies the already-running, same-host setup deadline.
     func connectGuestService(
+        deadline requested: DispatchTime,
         completion: @escaping (Result<VZRouteSocketID, VZRouteTransportError>) -> Void
     ) {
         dispatchPrecondition(condition: .onQueue(.main))
@@ -248,12 +278,18 @@ final class VZRouteTransport: NSObject, VZVirtioSocketListenerDelegate {
             completion(.failure(.notArmed))
             return
         }
-        slots.expireOffers(now: .now())
+        let now = DispatchTime.now()
+        slots.expireOffers(now: now)
+        guard let deadline = VZRouteSetupBudget.outboundDeadline(now: now, requested: requested)
+        else {
+            completion(.failure(.deadline))
+            return
+        }
         guard let id = slots.beginDial() else {
             completion(.failure(.capacity))
             return
         }
-        pending[id] = PendingDial(deadline: .now() + .seconds(5), completion: completion)
+        pending[id] = PendingDial(deadline: deadline, completion: completion)
         device.connect(toPort: VZRoutePorts.service) { [weak self] result in
             dispatchPrecondition(condition: .onQueue(.main))
             guard let self else {
@@ -268,11 +304,15 @@ final class VZRouteTransport: NSObject, VZVirtioSocketListenerDelegate {
         _ id: VZRouteSocketID, result: Result<VZVirtioSocketConnection, Error>
     ) {
         let request = pending.removeValue(forKey: id)
-        let timely = request.map { $0.deadline > .now() } ?? false
         let connection = try? result.get()
-        let usable = timely && !invalidated && machine.state == .running
+        let timelyBeforePreparation = request.map {
+            VZRouteSetupBudget.isLive($0.deadline, at: .now())
+        } ?? false
+        let prepared = timelyBeforePreparation && !invalidated && machine.state == .running
             && connection?.destinationPort == VZRoutePorts.service
             && connection.map(Self.prepareDescriptor) == true
+        let timely = request.map { VZRouteSetupBudget.isLive($0.deadline, at: .now()) } ?? false
+        let usable = prepared && timely
         let accepted = slots.completeDial(id, connection: connection, usable: usable)
         if let accepted {
             request?.completion(.success(accepted))

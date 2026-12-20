@@ -34,14 +34,14 @@ import Testing
         var closed: [Int] = []
         let slots = VZRouteSlots<Int>(capacity: 2) { closed.append($0) }
         let now = DispatchTime(uptimeNanoseconds: 100)
-        #expect(slots.offer(10, until: now + .seconds(1)))
+        #expect(slots.offer(10, acceptedAt: now, now: now))
         let outbound = try #require(slots.beginDial())
         #expect(slots.beginDial() == nil)
-        #expect(!slots.offer(11, until: now + .seconds(1)))
+        #expect(!slots.offer(11, acceptedAt: now, now: now))
         #expect(closed.isEmpty) // false tells the framework to reject; no owned close
         let inbound = try #require(slots.takeOffer(now: now))
         #expect(slots.takeOffer(now: now) == nil)
-        #expect(slots.withSocket(inbound) { value, direction in
+        #expect(slots.withSocket(inbound.id) { value, direction in
             value == 10 && direction == .inbound
         } == true)
         #expect(slots.withSocket(outbound) { _, _ in true } == nil)
@@ -49,8 +49,8 @@ import Testing
         #expect(slots.withSocket(outbound) { value, direction in
             value == 12 && direction == .outbound
         } == true)
-        slots.release(inbound)
-        slots.release(inbound)
+        slots.release(inbound.id)
+        slots.release(inbound.id)
         #expect(closed == [10])
         slots.invalidate()
         slots.invalidate()
@@ -61,27 +61,58 @@ import Testing
     @Test func expiredOfferClosesWithoutBeingExposedAndLeavesFifoOrder() throws {
         var closed: [Int] = []
         let slots = VZRouteSlots<Int>(capacity: 3) { closed.append($0) }
-        let now = DispatchTime(uptimeNanoseconds: 100)
-        #expect(slots.offer(1, until: now))
-        #expect(slots.offer(2, until: now + .seconds(1)))
-        #expect(slots.offer(3, until: now + .seconds(1)))
+        let now = DispatchTime(uptimeNanoseconds: 3_000_000_000)
+        #expect(slots.offer(1, acceptedAt: now - .seconds(2), now: now - .seconds(2)))
+        #expect(slots.offer(2, acceptedAt: now, now: now))
+        #expect(slots.offer(3, acceptedAt: now, now: now))
         let first = try #require(slots.takeOffer(now: now))
         let second = try #require(slots.takeOffer(now: now))
-        #expect(slots.withSocket(first) { socket, _ in socket } == 2)
-        #expect(slots.withSocket(second) { socket, _ in socket } == 3)
+        #expect(slots.withSocket(first.id) { socket, _ in socket } == 2)
+        #expect(slots.withSocket(second.id) { socket, _ in socket } == 3)
         #expect(closed == [1])
         slots.invalidate()
         #expect(Set(closed) == [1, 2, 3])
+    }
+
+    @Test func queuedOfferKeepsAbsoluteAcceptTickAndDeadline() throws {
+        let slots = VZRouteSlots<Int>(capacity: 1) { _ in }
+        let accepted = DispatchTime(uptimeNanoseconds: 2_000_000_000)
+        let deadline = accepted + .seconds(2)
+        #expect(!slots.offer(1, acceptedAt: accepted, now: deadline))
+        #expect(slots.offer(2, acceptedAt: accepted, now: accepted))
+        let offered = try #require(slots.takeOffer(now: deadline - .milliseconds(1)))
+        #expect(offered.acceptedAt == accepted)
+        #expect(offered.deadline == deadline)
+        #expect(VZRouteSetupBudget.outboundDeadline(now: deadline - .milliseconds(1), requested: offered.deadline)
+                == deadline)
+        #expect(VZRouteSetupBudget.outboundDeadline(now: deadline, requested: offered.deadline) == nil)
+        slots.release(offered.id)
+    }
+
+    @Test func outboundCapNeverExtendsTheCallerDeadline() {
+        let now = DispatchTime(uptimeNanoseconds: 3_000_000_000)
+        #expect(VZRouteSetupBudget.outboundDeadline(now: now, requested: now - .milliseconds(1)) == nil)
+        #expect(VZRouteSetupBudget.outboundDeadline(now: now, requested: now) == nil)
+        #expect(VZRouteSetupBudget.outboundDeadline(now: now, requested: now + .milliseconds(300))
+                == now + .milliseconds(300))
+        #expect(VZRouteSetupBudget.outboundDeadline(now: now, requested: now + .seconds(30))
+                == now + .seconds(5))
+        #expect(!VZRouteSetupBudget.isLive(now, at: now))
     }
 
     @Test func lateAndInvalidatedDialsCloseWithoutExposingDescriptors() throws {
         var closed: [Int] = []
         let old = VZRouteSlots<Int>(capacity: 1) { closed.append($0) }
         let current = VZRouteSlots<Int>(capacity: 1) { closed.append($0) }
+        let started = DispatchTime(uptimeNanoseconds: 10_000_000_000)
+        let deadline = try #require(VZRouteSetupBudget.outboundDeadline(
+            now: started, requested: started + .milliseconds(100)))
         let expired = try #require(old.beginDial())
         // Reporting a deadline to the broker alone cannot add capacity.
         #expect(old.beginDial() == nil)
-        #expect(old.completeDial(expired, connection: 7, usable: false) == nil)
+        #expect(old.completeDial(
+            expired, connection: 7, usable: VZRouteSetupBudget.isLive(deadline, at: deadline)
+        ) == nil)
         let pending = try #require(old.beginDial())
         old.invalidate()
         #expect(old.completeDial(pending, connection: 8, usable: true) == nil)
