@@ -1052,12 +1052,13 @@ fn run(command: Command) -> u8 {
 /// Remove the Firecracker provider footprint of one instance, BEFORE the
 /// generic instance-directory purge: refuse with
 /// `firecracker_jail_still_in_use: <pid>` while a process is still
-/// chrooted into the jail, then remove the jail directory, then the
-/// workspace file (a regular file, never a symlink; both may already be
-/// gone — the retry path). An instance without a provider.json (every
-/// other provider) is a no-op. This order is retry-safe: a failure of the
-/// directory purge leaves a state where a second purge succeeds, and
-/// provider.json itself goes with the directory purge.
+/// chrooted into ANY jail the manifest names, then remove every jail
+/// directory (an already-removed jail is fine — the retry path), then
+/// the workspace file (a regular file, never a symlink; it may already
+/// be gone). An instance without a provider.json (every other provider)
+/// is a no-op. This order is retry-safe: a failure of the directory
+/// purge leaves a state where a second purge succeeds, and provider.json
+/// itself goes with the directory purge.
 #[cfg(unix)]
 fn remove_provider_artifacts(state: &std::path::Path, name: &str) -> Result<(), String> {
     let manifest = state.join(name).join("provider.json");
@@ -1067,16 +1068,16 @@ fn remove_provider_artifacts(state: &std::path::Path, name: &str) -> Result<(), 
         Err(error) => return Err(format!("cannot read {}: {error}", manifest.display())),
     };
     let artifacts = firecracker::ProviderArtifacts::parse(&bytes, state, name)?;
-    firecracker::refuse_jail_in_use(&artifacts.jail)?;
-    // The jail directory is recursive: staged links, both sockets, and the
-    // kvm node. An already-removed jail is not an error (retry).
-    if let Err(error) = std::fs::remove_dir_all(&artifacts.jail)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(format!(
-            "cannot remove jail {}: {error}",
-            artifacts.jail.display()
-        ));
+    let jails = artifacts.jail_dirs(state);
+    firecracker::refuse_jail_in_use(&jails)?;
+    // Each jail directory is recursive: staged links, both sockets, and
+    // the kvm node. An already-removed jail is not an error (retry).
+    for jail in &jails {
+        if let Err(error) = std::fs::remove_dir_all(jail)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("cannot remove jail {}: {error}", jail.display()));
+        }
     }
     let workspace = state.join(&artifacts.workspace);
     let Ok(workspace_meta) = std::fs::symlink_metadata(&workspace) else {
@@ -5691,7 +5692,7 @@ mod tests {
         std::fs::write(instance_dir.join("disk.json"), br#"{"disk_id":"d"}"#).unwrap();
         std::fs::write(
             instance_dir.join("provider.json"),
-            br#"{"provider":"firecracker","jail":"firecracker/0123456789abcdef","workspace":"workspace-demo-ab12cd34ef56.ext4"}"#,
+            br#"{"provider":"firecracker","jails":["firecracker/0123456789abcdef"],"workspace":"workspace-demo-ab12cd34ef56.ext4"}"#,
         )
         .unwrap();
         let workspace = state.join("workspace-demo-ab12cd34ef56.ext4");
@@ -5733,6 +5734,30 @@ mod tests {
         std::fs::remove_file(instance_dir.join("stale.lock")).unwrap();
         super::purge_instance_directory(&instance_dir).unwrap();
         assert!(!instance_dir.exists());
+
+        // G5: a manifest naming TWO jails (a resume between its pre-jailer
+        // write and its verified rewrite) makes the purge look at every
+        // listed jail: all of them are removed and the workspace goes.
+        // (The refusal while a listed jail still holds a live VMM is the
+        // Linux /proc refusal — first live execution is the lab's.)
+        let two_dir = state.join("twodemo");
+        std::fs::create_dir_all(&two_dir).unwrap();
+        std::fs::write(two_dir.join("disk.json"), br#"{"disk_id":"t"}"#).unwrap();
+        std::fs::write(
+            two_dir.join("provider.json"),
+            br#"{"provider":"firecracker","jails":["firecracker/aaaaaaaaaaaaaaaa","firecracker/bbbbbbbbbbbbbbbb"],"workspace":"workspace-twodemo-ab12cd34ef56.ext4"}"#,
+        )
+        .unwrap();
+        let first_jail = state.join("firecracker").join("aaaaaaaaaaaaaaaa");
+        let second_jail = state.join("firecracker").join("bbbbbbbbbbbbbbbb");
+        std::fs::create_dir_all(first_jail.join("root/run")).unwrap();
+        std::fs::create_dir_all(second_jail.join("root/run")).unwrap();
+        let two_workspace = state.join("workspace-twodemo-ab12cd34ef56.ext4");
+        std::fs::write(&two_workspace, b"disk").unwrap();
+        super::remove_provider_artifacts(&state, "twodemo").unwrap();
+        assert!(!first_jail.exists(), "every listed jail goes");
+        assert!(!second_jail.exists(), "every listed jail goes");
+        assert!(!two_workspace.exists());
 
         // A VZ-style instance (no provider.json) purges as before.
         let vz_dir = state.join("vzdemo");
