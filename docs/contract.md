@@ -376,23 +376,38 @@ legacy pre-CID records reserve their old name-derived CID so a fresh
 allocation cannot collide with a running legacy VM), persisted as
 `vsock_cid`, and dialed from the record — never from a name-derived path.
 
-Per the **firecracker vsock protocol (published)**, each packet has an
-8-byte little-endian `{op:u32,len:u32}` header followed by `len` payload
-bytes. Ops are REQUEST=1 (host connect), RESPONSE=2 (guest accepts), RST=3,
-RW=4 (stream data), and CREDIT_UPDATE=6. REQUEST and RESPONSE carry a
-24-byte little-endian `{src_cid:u64,dst_cid:u64,src_port:u32,dst_port:u32}`
-payload; after RESPONSE, RW payloads form the byte stream and may be split
-across packets. This framing has unit coverage against an equivalent fake
-peer, but is **implemented** only; it is not live-verified on a Firecracker
-host. Stop does not manage host network namespaces. Any namespace left by
+Per the **firecracker vsock UDS protocol (Firecracker v1.19.0, verified against its source,
+`src/vmm/src/devices/virtio/vsock/unix/muxer.rs` at tag `v1.19.0`)**, a host-initiated
+connection over the VMM's vsock UDS is not a packet. The host writes one text line,
+`connect <port>\n` (the VMM accepts at most 32 bytes, parses the port as u32, and answers a
+malformed line with `InvalidPortRequest` — logged as `vsock: error adding local-init
+connection: InvalidPortRequest`), and must then read one line back: exactly
+`OK <local_port>\n`, where `<local_port>` is the local port the VMM allocated (vmicro's
+dialer accepts any decimal u32 and does not use it, bounding the line at 64 bytes). From
+that line on, the stream is RAW bytes in both directions — no headers, no credit updates,
+no packet boundaries; a guest RST, a missing guest listener or the VMM's kill timer simply
+closes the stream, which the host reads as EOF. Older Firecracker releases that expected
+binary vsock packets over the UDS are **not supported** by this dialer. The handshake has
+unit coverage against an equivalent fake peer (request line, reply line and its error
+cases, and the raw stream); it is not live-verified on a Firecracker host.
+Stop does not manage host network namespaces. Any namespace left by
 an older build is neither adopted nor removed.
 
-**Live evidence.** As of 2026-12-20 the jailed spawn path has been
-exercised only in a disposable nested-KVM laboratory during development, as
-root. It has never been run on a production KVM host; the capability path
-for non-root callers and `resume` have never been exercised live; the vsock
-framing has unit coverage against a fake peer only. The verified status of
-the paired release is recorded in vmcrate's support matrix and release
+**Live evidence.** As of 2026-12-20 the jailed spawn path has been exercised only in a
+disposable nested-KVM laboratory during development, as root, in five runs; it has never
+been run on a production KVM host. The fifth run (Firecracker and jailer v1.19.0, a
+CI-built guest kernel) reached, as product runs: the typed refusals, the failure guard, the
+VMM identity (peer credentials, start token and the directory identity of the jail),
+`spawn`, `stop` of a live VM, `purge`, auto-minted attempt ids and a `resume` (create →
+stop → resume → stop → purge). It also found three defects, each fixed afterwards with
+offline coverage only: the host side of the vsock spoke a binary framing that current
+Firecracker rejects — it now speaks the text handshake described above; after a lifecycle
+containing a resume was purged, the next lifecycle of the same name could not be stopped —
+on macOS the purge journal's retirement record now proves the old chain complete, while
+Linux production has no purge journal and the refusal stands there; and `exec` into the
+guest has therefore never completed on a Firecracker host — no nonce has crossed the
+channel. The capability path for non-root callers has never been exercised live. The
+verified status of the paired release is recorded in vmcrate's support matrix and release
 notes, not here.
 
 ### Windows Hyper-V provider
@@ -434,9 +449,11 @@ transports: console stdio is the default (`init=/vmagent`), `--vsock
 to the host CID 2 for the VZ runtime — booted as `init=/vmagent --vsock`
 (hvc0 console and virtio-socket are independent devices) — `--vsock-listen
 [port]` binds the guest vsock port for host-initiated connections (the
-Firecracker runtime, whose host side dials the guest over the VMM's vsock
-UDS) — and `--listen <path>` serves per AF_UNIX connection for host-side
-tests. A Linux Hyper-V
+Firecracker runtime, whose host side connects to the VMM's vsock UDS,
+performs the one-line `connect <port>` handshake, and then exchanges raw
+bytes; the guest CID is configured in the VMM only and appears nowhere in
+the handshake) — and `--listen <path>` serves per AF_UNIX connection for
+host-side tests. A Linux Hyper-V
 guest can use `--hypervsock --hypervsock-vmid <32-hex>
 --hypervsock-service <uuid>` to dial AF_HYPERV family 43 with configured
 16-byte VM and service IDs; it uses the same bounded retry and console

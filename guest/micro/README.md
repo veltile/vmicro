@@ -84,10 +84,11 @@ transport for the macOS VZ runtime, whose helper bridges guest vsock port
 1024 to an AF_UNIX socket on the host. `--vsock-listen [port]` (default
 port 1024) instead listens on the guest vsock port for host-initiated
 connections — the transport for the Firecracker runtime, whose host side
-connects to the vsock UDS the VMM exposes and sends the vsock CONNECT
-packet for the guest CID and port, so the guest must listen. The listener
+connects to the vsock UDS the VMM exposes, writes the text line
+`connect <port>\n`, reads `OK <local_port>\n`, and from then on exchanges
+raw bytes, so the guest must listen. The listener
 binds `VMADDR_CID_ANY` and therefore answers on whichever CID the guest
-was allocated. The framed protocol is identical in both modes. Booting
+was allocated. The agent's framed RPC protocol is identical in both modes. Booting
 the image in vsock mode means `init=/vmagent --vsock` (VZ) or
 `init=/vmagent --vsock-listen` (Firecracker) on the kernel cmdline (hvc0
 console and virtio-socket are independent devices; nothing else on the
