@@ -289,11 +289,15 @@ dev/kvm in the jail (<what was found>)` through the failure guard.
 **The failure guard.** Every failure after the guard is armed stops what
 may be running and removes exactly what this spawn created, so the SAME
 command can be retried: when the API socket answers, the identified VMM is
-terminated first; then `/proc` is swept for processes whose root is the
-canonical jail root and SIGKILLed, with a bounded (2 s) re-read. A process
-id may in theory be reused between the sweep's scan and its `SIGKILL`
-(root-only path, canonical-root equality check, sub-millisecond window) —
-a residual risk this design narrows but does not eliminate. Removal
+terminated first; then `/proc` is swept for processes whose
+`/proc/<pid>/root`, stat-ed through the magic link, has the same
+`(st_dev, st_ino)` as the jail root directory — directory identity, never
+the link's path string, which renders `/` for a jailer-launched VMM on the
+laboratory kernel — and what is found is SIGKILLed, with a bounded (2 s)
+re-read. A process id may in theory be reused between the sweep's scan and
+its `SIGKILL` (root-only path, directory-id equality against the canonical
+jail root, sub-millisecond window) — a residual risk this design narrows
+but does not eliminate. Removal
 happens when the jailer never started or the sweep PROVES the jail empty:
 for `create` the workspace, `disk.json`, `provider.json`, the (now-empty)
 `<state_dir>/<name>` and the attempt directory; for `resume` the attempt
@@ -301,7 +305,8 @@ directory only. Otherwise nothing is removed and the error ends
 `; the jail <path> was kept: <pid> could not be provably stopped` (or `an
 unreadable process could not be provably stopped`, or `the caller is not
 root; other users' processes may be invisible`). The sweep fails closed: a
-root link that cannot be read makes the sweep Undetermined, and a
+proc root that cannot be stat-ed, a jail root that cannot be canonicalized
+or stat-ed, or an unreadable `/proc` makes the sweep Undetermined, and a
 **non-root caller never gets a removal once the jailer was started** —
 under a hidepid `/proc` mount other users' processes are invisible rather
 than unreadable, so an empty listing proves nothing (root is unaffected).
@@ -356,7 +361,12 @@ refused for manual reconciliation — a gone pid alone is never terminal
 proof for such records. **VMM identity.** After connecting to the API
 socket, SO_PEERCRED names the process that called listen() on it — the VMM
 (pid, uid, gid) — cross-checked with the recorded `/proc/<pid>/stat` start
-token and with `/proc/<pid>/root` resolving to the jail's canonical root.
+token and with `/proc/<pid>/root` stat-ed through the magic link to the
+directory itself having the same `(st_dev, st_ino)` as the canonical jail
+root directory. The link's string is never read or compared: on kernels
+where a jailer-launched VMM's `/proc/<pid>/root` readlink renders `/`
+(observed three times in the laboratory, stat showing the same device and
+inode on both sides), a string comparison could never hold.
 This replaces the socket-inode resolver, which always failed on Linux:
 the socket file's `stat()` inode and the sockfs inode behind
 `/proc/<pid>/fd` are different inode spaces. The vsock guest
