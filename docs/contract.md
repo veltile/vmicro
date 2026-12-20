@@ -190,106 +190,186 @@ changes command success or output behavior.
 
 ### Linux Firecracker provider (FC-1)
 
-**Implemented, not live-verified.** Everything in this section is
-host-probed by unit and fixture tests only
-(`crates/vmicro/src/firecracker.rs`,
-`crates/vmicro/tests/firecracker_fixtures.rs`); no Firecracker VMM has
-been started live by this repository.
-
 On Linux, `spawn` selects Firecracker when `fc_bin` is configured in
-`config.toml` or `VMICRO_FC_BIN` is set (configuring only the jailer does
-not select the provider). The provider does not configure a NIC or create
-or join a host network namespace. It creates a 2 GiB ext4 writable
-workspace disk and boots `vmlinux` with a read-only rootfs, a writable
-workspace virtio drive and virtio-vsock. The guest PID-1 mounts `/dev/vdb`
-at `/workspace` when present; failure is logged and boot continues.
+`config.toml` or `VMICRO_FC_BIN` is set. `fc_jailer` / `VMICRO_FC_JAILER`
+select the jailer; absent values use `firecracker` and `jailer` from PATH.
+`mkfs.ext4` and `/usr/bin/id` must also be available. `fc_uid` and `fc_gid`
+select the jailed VMM identity (default 1000). The jailer default seccomp
+filter remains enabled. The provider does not configure a NIC or create or
+join a host network namespace. It creates a 2 GiB ext4 writable workspace
+disk and boots `vmlinux` with a read-only rootfs, a writable workspace
+virtio drive and virtio-vsock; the guest PID-1 mounts `/dev/vdb` at
+`/workspace` when present; failure is logged and boot continues.
 
-Configuration, as implemented today:
+`vmicro capabilities` on such a host answers
+`{"schema_version":1,"delegated_spawn":true,"project_flush":true,"helpers":{"process_identity":…,"disk_id":…,"intent":true}}`,
+where `disk_id` is true only when `/dev/kvm` is a character device that
+opens for read and write (never a regular file) — the read-write `/dev/kvm`
+open the spawn path itself requires before any effect.
 
-- Config keys: `fc_bin`, `fc_jailer`, `fc_uid`, `fc_gid`.
-- Environment: `VMICRO_FC_BIN` and `VMICRO_FC_JAILER` override the
-  corresponding config keys; precedence is environment, then config, then
-  the PATH names `firecracker` and `jailer`. `VMICRO_FC_VERSION` is a
-  strict extra pin: after the jailer and VMM versions are checked against
-  each other, both must equal it exactly or the spawn refuses with
-  `firecracker-version-pin-mismatch`.
-- `fc_uid` / `fc_gid` select the jailer identity (default 1000); they
-  have no environment override.
-- `mkfs.ext4` is resolved from PATH (there is no config key for it) and,
-  like the resolved `firecracker` and `jailer` binaries and `/usr/bin/id`
-  (the Unix state-root validation shells out to `id -u`), must exist on
-  the host.
-- The jailer chroots into `<state_dir>/firecracker/<attempt_id>/root` and
-  drops to the configured uid/gid, so it must run as root or with
-  `CAP_SYS_CHROOT`, `CAP_SETUID`, and `CAP_SETGID`. The jailer default
-  seccomp filter remains enabled.
-- Socket path length is bounded: both per-attempt AF_UNIX paths (the API
-  socket `<state_dir>/firecracker/<attempt_id>/root/run/firecracker.socket`
-  and the guest control listener
-  `<state_dir>/firecracker/<attempt_id>/root/run/bewray-vsock_<port>`)
-  must fit `sockaddr_un` including its trailing NUL (108 bytes on Linux).
-  The API socket suffix alone is 73 bytes, so the state directory must
-  satisfy `len(state_dir) <= 34`; the guest control listener allows 35
-  with the four-digit default port 1024 and tightens back to 34 for a
-  five-digit `vsock_port_id` (10000–65535). A longer root refuses with
-  `firecracker_unix_path_too_long`.
+**Privilege.** Before any effect, a jailed spawn decides privilege: root
+(euid 0) passes; any other caller needs ALL of `CAP_SYS_CHROOT`,
+`CAP_SETUID`, `CAP_SETGID` and `CAP_KILL`, plus `CAP_CHOWN` when `fc_uid`
+differs from the caller's euid. No `CAP_MKNOD` is required: the jailer
+creates the jail's `dev/kvm` node itself. An unreadable `CapEff` mask
+counts as no capability, and the refusal
+(`firecracker_jail_privilege_required`, naming what is missing) happens
+before the state directory, the workspace or the jail exist. The capability
+path follows from what the jailer and the provider do — `chroot(2)`, the
+uid/gid drop, and stopping a failed VMM that may run as another uid.
 
-Linux also accepts the existing optional `attempt_id`, `disk_id`,
-`image_digest`, and `vsock_port_id` spawn fields; they remain optional for
-backward compatibility. Each attempt uses a jail under
-`<state_dir>/firecracker/<attempt_id>/root`; vmicro generates an attempt ID
-when omitted. Create refuses an existing workspace and formats the new disk
-once, publishing `{disk_id,digest}` to `<state_dir>/<name>/disk.json`. Resume
-requires that disk and metadata, verifies both identity values before provider
-side effects, and opens the disk without truncating or formatting it. If
-`disk_id` is omitted on create, vmicro binds it to the generated attempt ID.
-The recorded digest is `image_digest` when supplied, otherwise the locally
-computed bundle digest (or `unverified-local-image` for explicit unpinned
-kernel/rootfs paths).
+**Jails and ids.** The attempt id is 32 hex digits (generated as 32
+lowercase hex digits of the minting timestamp when omitted); the jail id is
+the first 16 lowercase hex digits of SHA-256 over the attempt id's bytes,
+and names both the jail directory and the jailer's `--id`. Every attempt
+uses the jail `<state_dir>/<exec file name>/<jail id>` with chroot root
+`<state_dir>/<exec file name>/<jail id>/root`, created exclusively
+(`create_dir`): an existing directory refuses with
+`firecracker_jail_already_exists`. The API socket is
+`<jail root>/run/api.sock` and the recorded per-attempt vsock UDS is
+`<state_dir>/<exec file name>/<jail id>/root/run/vsock.sock` (with the
+default exec file name `firecracker` the concrete path is
+`<state_dir>/firecracker/<jail id>/root[/run/…]`). Because a `sockaddr_un`
+path is at most 108 bytes including its NUL, the operator budget is
+**`len(state_dir) + len(exec file name) ≤ 69` bytes**: the vsock socket
+binds first (its path is 38 bytes over the sum; the API socket would allow
+71), and the layout refuses any per-attempt socket path of 108 bytes or
+more, naming the offending path and its length.
 
-The guest control socket for one attempt is the Firecracker host-side
-vsock UDS
-`<state_dir>/firecracker/<attempt_id>/root/run/bewray-vsock_<port>`
-(`crates/vmicro/src/firecracker.rs`, `firecracker_layout` and its
-`guest_control_listener`; the default `vsock_port_id` is 1024). The
-instance record carries that path as `socket_path` with
-`transport: "vsock"` and the allocated `vsock_cid`, and guest operations
-dial from the record — never from a name-derived path. Per the
-**firecracker vsock protocol (published)**, each packet has an 8-byte
-little-endian `{op:u32,len:u32}`
-header followed by `len` payload bytes. Ops are REQUEST=1 (host connect),
-RESPONSE=2 (guest accepts), RST=3, RW=4 (stream data), and CREDIT_UPDATE=6.
-REQUEST and RESPONSE carry a 24-byte little-endian
-`{src_cid:u64,dst_cid:u64,src_port:u32,dst_port:u32}` payload; after RESPONSE,
-RW payloads form the byte stream and may be split across packets. This framing
-has unit coverage against an equivalent fake peer, but is **implemented**
-only; it is not live-verified on a Firecracker host. Stop does not manage
-host network namespaces. Any namespace left by an older build is neither
-adopted nor removed.
+**Refusals before effects** (in order): the tools and image files exist and
+both images open for reading; the layout; an existing jail; a positive
+vsock port; the privilege decision; the workspace ownership decision; KVM —
+`/proc/misc` lists kvm and THIS caller can open `/dev/kvm` for read and
+write (`firecracker_kvm_unavailable`); the VMM identity's mode-bit read
+access to the kernel and rootfs (`firecracker_jail_access_refused: fc_uid
+<n> cannot read <path> (uid <u> gid <g> mode <octal>); make the bundle
+readable by that identity`); a jailer `--version` probe.
 
-The Firecracker instance record carries the identity of the long-lived VMM
-process: `pid` is the provider that binds the per-attempt API socket (never
-the short-lived `--daemonize` jailer launcher), and `proc_start` is that
-pid's `/proc/<pid>/stat` start-time token, verified immediately after the
-record is written (a failed verification terminates the started VMM and
-leaves no record). The vsock guest CID is allocated by the supervisor per
-attempt under the lifecycle lock (smallest guest CID not held by any
-recorded instance; legacy pre-CID records reserve their old name-derived
-CID so a fresh allocation cannot collide with a running legacy VM), is
-persisted as `vsock_cid` in the record, and the host dialer reads it back
-from the record — no name-derived allocation. The stop decision goes
-through the provider planning
-path and then signals exactly that held pid and waits for its confirmed
-exit within a bounded deadline before escalating. Cleanup happens only
-after positive terminal evidence: the recorded pid and start token are
-provably gone AND the per-attempt API socket no longer answers. An
-identity mismatch, a process still alive at the deadline, or an
-undecidable outcome refuses with a nonzero exit and keeps every file,
-reporting an unknown/uncertain state. An instance record whose
-`proc_start` cannot be re-derived (the pre-identity record format) is
-reported `process_unknown` and its stop is refused for manual
-reconciliation — a gone pid alone is never terminal proof for such
-records.
+**Effects, in order:** the state directory and the workspace refusal/open;
+the exclusive jail skeleton (attempt directory, `root`, `root/run` at 0755
+— the jailer owns `dev`); from the exclusive create on, a failure guard is
+armed; the workspace create/mkfs (`create` refuses an existing workspace;
+`resume` opens the disk without truncating or formatting it and verifies
+its recorded `{disk_id,digest}` first); `<state_dir>/<name>/provider.json`;
+staging (pinned kernel and rootfs as hard links, or verified copies, 0644;
+the workspace linked and owned per the ownership decision, 0600; staged
+access re-verified by mode bits); the jailer; then the 15-second API socket
+wait (`firecracker-socket-timeout`), the KVM verification, the `/` and
+`/version` probes, the version comparison (`VMICRO_FC_VERSION` pin), the
+VMM identity, and configure-and-start.
+
+**The jailer's stdio and the guest console.** The jailer runs with stdin
+and stdout null and stderr in `<attempt dir>/jailer.log` (created by
+vmicro). A jailer that exits non-zero before daemonizing is a typed error
+at once (`firecracker-preflight: jailer exited with <status>: <first 2 KiB
+of jailer.log>`) — this was confirmed live on 2026-12-20. The guest console
+is NOT captured: the jailer's daemonize sends the VMM's own stdio to
+`/dev/null`; a guest boot failure is therefore not visible to the host
+through a console log.
+
+**KVM verification.** The provider never creates `<jail root>/dev/kvm` —
+the jailer does (it exits 1 before daemonizing over an existing node). Once
+the API socket proves the jailer finished, the node must be a character
+device the VMM identity can read and write by mode bits; otherwise the
+spawn fails `firecracker_kvm_unavailable: the jailer did not provide
+dev/kvm in the jail (<what was found>)` through the failure guard.
+
+**The failure guard.** Every failure after the guard is armed stops what
+may be running and removes exactly what this spawn created, so the SAME
+command can be retried: when the API socket answers, the identified VMM is
+terminated first; then `/proc` is swept for processes whose root is the
+canonical jail root and SIGKILLed, with a bounded (2 s) re-read. Removal
+happens when the jailer never started or the sweep PROVES the jail empty:
+for `create` the workspace, `disk.json`, `provider.json`, the (now-empty)
+`<state_dir>/<name>` and the attempt directory; for `resume` the attempt
+directory only. Otherwise nothing is removed and the error ends
+`; the jail <path> was kept: <pid> could not be provably stopped` (or `an
+unreadable process could not be provably stopped`, or `the caller is not
+root; other users' processes may be invisible`). The sweep fails closed: a
+root link that cannot be read makes the sweep Undetermined, and a
+**non-root caller never gets a removal once the jailer was started** —
+under a hidepid `/proc` mount other users' processes are invisible rather
+than unreadable, so an empty listing proves nothing (root is unaffected).
+Removal failures are named in the error. The same guard runs for
+supervisor failures after the spawn returned (the instance directory, the
+record write, the identity re-verification): the recorded VMM is
+terminated, the jail swept, the verdict applied, and no instance record is
+kept.
+
+**The provider manifest.** `<state_dir>/<name>/provider.json` is
+`{"provider":"firecracker","jails":["<exec file name>/<16 lowercase hex>",
+…],"workspace":"workspace-<name>-<generation: ≤64 lowercase hex>.ext4"}` —
+every jail that may hold a live VMM at any moment, never empty, no
+duplicates, every entry validated to resolve under `<state_dir>`, plus the
+exact workspace file name. It is written after the workspace exists and
+before the jailer starts: `create` lists this attempt's jail; `resume`
+lists the previous entries ahead of the new one, and after the new VMM is
+verified each previous jail is swept, removed only when proven empty, and
+the manifest is rewritten with the new jail plus any jail whose retirement
+did not complete (so a leftover stays named and purgeable).
+
+**Purge.** Purge is gated by the stop receipts (name, generation, owner,
+attempt; flush `confirmed` or `skipped`) before anything is removed. The
+provider footprint then goes before the generic directory purge. When the
+stop receipt carries an attempt id, the manifest's LAST jail entry must
+equal `<exec file name>/<jail_short_id(attempt id)>` — the first 16
+lowercase hex digits of SHA-256 over the receipt's attempt id bytes —
+otherwise purge refuses with `provider manifest does not match the stop
+receipt` and removes nothing (a corrupted-but-parseable manifest cannot aim
+the purge at another instance's jail). A process still chrooted into ANY
+listed jail refuses with `firecracker_jail_still_in_use: <pid>`; this
+per-pid check is **defense-in-depth behind the stop receipts** (a hidepid
+host can hide a resident from it). Then every listed jail directory is
+removed, then the workspace file (a regular file, never a symlink), then
+the generic instance-directory purge (which admits `provider.json`). The
+order is retry-safe. Instances of other providers (no `provider.json`)
+purge exactly as before.
+
+**Stop.** The record carries the long-lived VMM's pid (the process that
+binds the per-attempt API socket, never the short-lived daemonized
+launcher) and its `/proc/<pid>/stat` start-time token, re-verified right
+after the record is written. The stop decision goes through the provider
+planning path and then signals exactly that held pid and waits for its
+confirmed exit within a bounded deadline before escalating. Terminal stop
+evidence is that pid provably gone AND the per-attempt API socket provably
+silent; anything less refuses and keeps every file. An identity mismatch, a
+process still alive at the deadline, or an undecidable outcome refuses with
+a nonzero exit and keeps every file, reporting an unknown/uncertain state.
+An instance record whose `proc_start` cannot be re-derived (the
+pre-identity record format) is reported `process_unknown` and its stop is
+refused for manual reconciliation — a gone pid alone is never terminal
+proof for such records. **VMM identity.** After connecting to the API
+socket, SO_PEERCRED names the process that called listen() on it — the VMM
+(pid, uid, gid) — cross-checked with the recorded `/proc/<pid>/stat` start
+token and with `/proc/<pid>/root` resolving to the jail's canonical root.
+(The lead's statement of the code that is landing; the lead confirms it
+after the fix is integrated. It replaces the socket-inode resolver, which
+always failed on Linux: the socket file's `stat()` inode and the sockfs
+inode behind `/proc/<pid>/fd` are different inode spaces.) The vsock guest
+CID is allocated per attempt under
+the lifecycle lock (smallest guest CID not held by any recorded instance;
+legacy pre-CID records reserve their old name-derived CID so a fresh
+allocation cannot collide with a running legacy VM), persisted as
+`vsock_cid`, and dialed from the record — never from a name-derived path.
+
+Per the **firecracker vsock protocol (published)**, each packet has an
+8-byte little-endian `{op:u32,len:u32}` header followed by `len` payload
+bytes. Ops are REQUEST=1 (host connect), RESPONSE=2 (guest accepts), RST=3,
+RW=4 (stream data), and CREDIT_UPDATE=6. REQUEST and RESPONSE carry a
+24-byte little-endian `{src_cid:u64,dst_cid:u64,src_port:u32,dst_port:u32}`
+payload; after RESPONSE, RW payloads form the byte stream and may be split
+across packets. This framing has unit coverage against an equivalent fake
+peer, but is **implemented** only; it is not live-verified on a Firecracker
+host. Stop does not manage host network namespaces. Any namespace left by
+an older build is neither adopted nor removed.
+
+**Live evidence.** As of 2026-12-20 the jailed spawn path has been
+exercised only in a disposable nested-KVM laboratory during development, as
+root. It has never been run on a production KVM host; the capability path
+for non-root callers and `resume` have never been exercised live; the vsock
+framing has unit coverage against a fake peer only. The verified status of
+the paired release is recorded in vmcrate's support matrix and release
+notes, not here.
 
 ### Windows Hyper-V provider
 
