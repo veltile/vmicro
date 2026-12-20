@@ -7,16 +7,16 @@
 # --all-targets --no-fail-fast` on darwin-arm64 (cargo 1.100.1; measured
 # 2026-12-19 and re-measured 2026-12-20 after the two ungated
 # hyperv_powershell unit tests, the H3.1/H3.2 pid1 logger and
-# park-decision tests and the H4 /dev/kmsg retry-decision test),
-# 20 targets, 348 passed, exit 0. No crate has doc-tests (cargo printed
-# no `Doc-tests` block).
+# park-decision tests and the H4 /dev/kmsg retry-decision and usage-end
+# decision tests), 20 targets, 349 passed, exit 0. No crate has
+# doc-tests (cargo printed no `Doc-tests` block).
 #
 # linux-x86_64 minimums are DERIVED from the `#![cfg(...)]`/`#[cfg(...)]`
 # gates in each file (NOT run — no Linux host in this task); the per-line
 # notes say which counts are derived. For files whose only gate is
 # `#![cfg(unix)]` (or none), the linux-x86_64 set compiles identically, so
 # the untagged minimum equals the macos-aarch64 count.
-lib:guest_agent 12                         # real 21 on macos-aarch64; derived: 23 on linux-x86_64 (3 #[cfg(target_os = "linux")] tests minus 1 #[cfg(not(target_os = "linux"))] test in src/vsock.rs)
+lib:guest_agent 12                         # real 22 on macos-aarch64; derived: 24 on linux-x86_64 (3 #[cfg(target_os = "linux")] tests minus 1 #[cfg(not(target_os = "linux"))] test in src/vsock.rs)
 bin:vmagent 0 none                         # binary harness has no #[cfg(test)] code: 0 unit tests by design; tagged `none` so it is registered but never required
 test:handler 16                            # real 16 on macos-aarch64; derived: 17 on linux-x86_64 (one #[cfg(target_os = "linux")] test)
 test:interop 1                             # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates; drives the native vmagent build)

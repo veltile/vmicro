@@ -200,6 +200,20 @@ pub fn transport_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
     }
 }
 
+/// The pure end-of-usage decision: the ends of argument parsing (a usage
+/// error with its historical exit 2, or `-h`/`--help` with exit 0) follow
+/// the same rule as a transport end — as PID 1 the agent parks (the usage
+/// text was written through the panic-free [`log_line`], never
+/// `println!`: its own argument parsing must not end it any more than a
+/// transport may — a cmdline typo must not kill the VM), and every other
+/// process propagates the historical code unchanged. At parse time the
+/// PID-1 hardening is not installed yet, so this park is a plain sleep
+/// loop; the host stopping the VM reclaims it. See [`TransportEnd`] and
+/// [`transport_end_decision`].
+pub fn usage_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
+    transport_end_decision(is_pid1, code)
+}
+
 /// The park tick of [`park`]: one-second sleeps keep the loop cheap while
 /// a signal between ticks still reaches the handlers immediately.
 const PARK_TICK: Duration = Duration::from_secs(1);
@@ -479,7 +493,7 @@ fn clamp_pids() {}
 mod tests {
     use super::{
         AGENT_CGROUP, CGROUP_ROOT, KmsgSinkState, PARK_TICK, TransportEnd, format_log_line,
-        kmsg_sink_state, pids_setup_plan, transport_end_decision,
+        kmsg_sink_state, pids_setup_plan, transport_end_decision, usage_end_decision,
     };
     use std::time::Duration;
 
@@ -556,6 +570,27 @@ mod tests {
         for &(is_pid1, code, expected) in table {
             assert_eq!(
                 transport_end_decision(is_pid1, code),
+                expected,
+                "is_pid1 = {is_pid1}, code = {code}"
+            );
+        }
+    }
+
+    /// The end-of-usage decision table: as PID 1 a usage error (2) or
+    /// `-h`/`--help` (0) parks exactly like a transport end — the agent's
+    /// own argument parsing must not end it (a cmdline typo must not kill
+    /// the VM); every other process keeps the historical exits unchanged.
+    #[test]
+    fn usage_end_decision_table() {
+        let table: &[(bool, i32, TransportEnd)] = &[
+            (true, 2, TransportEnd::Park),
+            (true, 0, TransportEnd::Park),
+            (false, 2, TransportEnd::Exit(2)),
+            (false, 0, TransportEnd::Exit(0)),
+        ];
+        for &(is_pid1, code, expected) in table {
+            assert_eq!(
+                usage_end_decision(is_pid1, code),
                 expected,
                 "is_pid1 = {is_pid1}, code = {code}"
             );

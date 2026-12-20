@@ -14,7 +14,11 @@
 //! the same decision (`pid1::transport_end_decision`): as PID 1 the agent
 //! never exits because a transport ended or could not start — it logs one
 //! line and parks, and only its SIGTERM handler ends it. argv parsing
-//! never fails open: any unrecognized argument is a usage error.
+//! never fails open: any unrecognized argument is a usage error, and a
+//! usage end goes through the same decision (`pid1::usage_end_decision`)
+//! — as PID 1 the usage text is logged through the panic-free logger
+//! (never `println!`) and the agent parks instead of exiting, because a
+//! cmdline typo must not kill the VM.
 
 use guest_agent::{Agent, DEFAULT_WORKSPACE, forward, hypervsock, pid1, serve_stream, vsock};
 use std::fmt;
@@ -67,6 +71,11 @@ enum Transport {
 }
 
 fn main() -> ExitCode {
+    // Snapshot where parsing begins: every usage end below decides from
+    // this alone ([`usage_error`]/[`usage_help`] ->
+    // `pid1::usage_end_decision`) — before install(), before any
+    // transport; nothing but the process's own PID.
+    let is_pid1 = pid1::is_pid1();
     let mut transport: Option<Transport> = None;
     let mut workspace: Option<PathBuf> = None;
     let mut stdio = false;
@@ -81,8 +90,10 @@ fn main() -> ExitCode {
             "--listen" => match args.next() {
                 Some(value) => transport = Some(Transport::Listen(PathBuf::from(value))),
                 None => {
-                    eprintln!("vmagent: --listen requires a path\n{USAGE}");
-                    return ExitCode::from(2);
+                    return usage_error(
+                        is_pid1,
+                        format_args!("vmagent: --listen requires a path\n{USAGE}"),
+                    );
                 }
             },
             "--forward" => match args.next() {
@@ -96,47 +107,63 @@ fn main() -> ExitCode {
                         forwards.push(item)
                     }
                     Ok(_) => {
-                        eprintln!(
-                            "vmagent: duplicate forward port or more than 8 forwards\n{USAGE}"
+                        return usage_error(
+                            is_pid1,
+                            format_args!(
+                                "vmagent: duplicate forward port or more than 8 forwards\n{USAGE}"
+                            ),
                         );
-                        return ExitCode::from(2);
                     }
                     Err(message) => {
-                        eprintln!("vmagent: --forward {message}\n{USAGE}");
-                        return ExitCode::from(2);
+                        return usage_error(
+                            is_pid1,
+                            format_args!("vmagent: --forward {message}\n{USAGE}"),
+                        );
                     }
                 },
                 None => {
-                    eprintln!("vmagent: --forward requires <port>:<socket>\n{USAGE}");
-                    return ExitCode::from(2);
+                    return usage_error(
+                        is_pid1,
+                        format_args!("vmagent: --forward requires <port>:<socket>\n{USAGE}"),
+                    );
                 }
             },
             "--hypervsock-vmid" | "--hypervsock-service" => {
                 let option = name.clone();
                 let Some(value) = args.next() else {
-                    eprintln!("vmagent: {option} requires a 16-byte hex identifier\n{USAGE}");
-                    return ExitCode::from(2);
+                    return usage_error(
+                        is_pid1,
+                        format_args!(
+                            "vmagent: {option} requires a 16-byte hex identifier\n{USAGE}"
+                        ),
+                    );
                 };
                 match hypervsock::parse_hex_id(&value.to_string_lossy()) {
                     Ok(id) if option == "--hypervsock-vmid" => hyper_vmid = Some(id),
                     Ok(id) => hyper_service = Some(id),
                     Err(message) => {
-                        eprintln!("vmagent: {option}: {message}\n{USAGE}");
-                        return ExitCode::from(2);
+                        return usage_error(
+                            is_pid1,
+                            format_args!("vmagent: {option}: {message}\n{USAGE}"),
+                        );
                     }
                 }
             }
             "--hypervsock" => {
                 if !cfg!(target_os = "linux") {
-                    eprintln!("vmagent: --hypervsock requires Linux hv_sock\n{USAGE}");
-                    return ExitCode::from(2);
+                    return usage_error(
+                        is_pid1,
+                        format_args!("vmagent: --hypervsock requires Linux hv_sock\n{USAGE}"),
+                    );
                 }
                 hyper_mode = true;
             }
             "--vsock" => {
                 if !vsock::SUPPORTED {
-                    eprintln!("vmagent: --vsock requires a linux guest (AF_VSOCK)\n{USAGE}");
-                    return ExitCode::from(2);
+                    return usage_error(
+                        is_pid1,
+                        format_args!("vmagent: --vsock requires a linux guest (AF_VSOCK)\n{USAGE}"),
+                    );
                 }
                 // Optional port: a following non-flag argument is the
                 // port; a flag (or end of argv) selects the default
@@ -144,23 +171,31 @@ fn main() -> ExitCode {
                 let port = match vsock::parse_optional_port(args.next().as_deref()) {
                     Ok(port) => port,
                     Err(message) => {
-                        eprintln!("vmagent: --vsock {message}\n{USAGE}");
-                        return ExitCode::from(2);
+                        return usage_error(
+                            is_pid1,
+                            format_args!("vmagent: --vsock {message}\n{USAGE}"),
+                        );
                     }
                 };
                 transport = Some(Transport::Vsock(port));
             }
             "--vsock-listen" => {
                 if !vsock::SUPPORTED {
-                    eprintln!("vmagent: --vsock-listen requires a linux guest (AF_VSOCK)\n{USAGE}");
-                    return ExitCode::from(2);
+                    return usage_error(
+                        is_pid1,
+                        format_args!(
+                            "vmagent: --vsock-listen requires a linux guest (AF_VSOCK)\n{USAGE}"
+                        ),
+                    );
                 }
                 // Optional port, parsed by the same rule as --vsock.
                 let port = match vsock::parse_optional_port(args.next().as_deref()) {
                     Ok(port) => port,
                     Err(message) => {
-                        eprintln!("vmagent: --vsock-listen {message}\n{USAGE}");
-                        return ExitCode::from(2);
+                        return usage_error(
+                            is_pid1,
+                            format_args!("vmagent: --vsock-listen {message}\n{USAGE}"),
+                        );
                     }
                 };
                 transport = Some(Transport::VsockListen(port));
@@ -168,18 +203,21 @@ fn main() -> ExitCode {
             "--workspace" => match args.next() {
                 Some(value) => workspace = Some(PathBuf::from(value)),
                 None => {
-                    eprintln!("vmagent: --workspace requires a directory\n{USAGE}");
-                    return ExitCode::from(2);
+                    return usage_error(
+                        is_pid1,
+                        format_args!("vmagent: --workspace requires a directory\n{USAGE}"),
+                    );
                 }
             },
             "--stdio" => stdio = true,
             "-h" | "--help" => {
-                println!("{USAGE}");
-                return ExitCode::SUCCESS;
+                return usage_help(is_pid1, format_args!("{USAGE}"));
             }
             other => {
-                eprintln!("vmagent: unrecognized argument {other:?}\n{USAGE}");
-                return ExitCode::from(2);
+                return usage_error(
+                    is_pid1,
+                    format_args!("vmagent: unrecognized argument {other:?}\n{USAGE}"),
+                );
             }
         }
     }
@@ -187,21 +225,25 @@ fn main() -> ExitCode {
         match (hyper_vmid, hyper_service) {
             (Some(vmid), Some(service)) => transport = Some(Transport::HyperVsock(vmid, service)),
             _ => {
-                eprintln!(
-                    "vmagent: --hypervsock requires --hypervsock-vmid and --hypervsock-service\n{USAGE}"
+                return usage_error(
+                    is_pid1,
+                    format_args!(
+                        "vmagent: --hypervsock requires --hypervsock-vmid and --hypervsock-service\n{USAGE}"
+                    ),
                 );
-                return ExitCode::from(2);
             }
         }
     }
     if stdio && transport.is_some() {
-        eprintln!("vmagent: --stdio cannot be combined with a transport mode\n{USAGE}");
-        return ExitCode::from(2);
+        return usage_error(
+            is_pid1,
+            format_args!("vmagent: --stdio cannot be combined with a transport mode\n{USAGE}"),
+        );
     }
 
     // PID-1 hardening only applies when the kernel exec'd us as init; on a
     // normal host this is a no-op (see guest_agent::pid1).
-    if pid1::is_pid1() {
+    if is_pid1 {
         pid1::install();
     }
 
@@ -212,6 +254,42 @@ fn main() -> ExitCode {
         Some(Transport::VsockListen(port)) => vsock_listen_mode(&agent, port, forwards),
         Some(Transport::HyperVsock(vmid, service)) => hypervsock_mode(&agent, vmid, service),
         None => console_mode(&agent),
+    }
+}
+
+/// The usage-error end of argument parsing (exit 2), decided by
+/// `pid1::usage_end_decision`: any process but PID 1 prints the message on
+/// stderr and exits 2 — unchanged; as PID 1 the message goes through the
+/// panic-free [`pid1::log_line`] (never `eprintln!`) and the agent parks,
+/// because its own argument parsing must not end it any more than a
+/// transport end may.
+fn usage_error(is_pid1: bool, message: fmt::Arguments<'_>) -> ExitCode {
+    match pid1::usage_end_decision(is_pid1, 2) {
+        pid1::TransportEnd::Exit(code) => {
+            eprintln!("{message}");
+            ExitCode::from(code as u8)
+        }
+        pid1::TransportEnd::Park => {
+            pid1::log_line(message);
+            pid1::park()
+        }
+    }
+}
+
+/// The `-h`/`--help` end of argument parsing (exit 0): like
+/// [`usage_error`], with the historical exit 0 and the usage text on
+/// stdout (stderr carries diagnostics only) — as PID 1 it parks instead,
+/// since printing help must not end the machine's init.
+fn usage_help(is_pid1: bool, message: fmt::Arguments<'_>) -> ExitCode {
+    match pid1::usage_end_decision(is_pid1, 0) {
+        pid1::TransportEnd::Exit(code) => {
+            println!("{message}");
+            ExitCode::from(code as u8)
+        }
+        pid1::TransportEnd::Park => {
+            pid1::log_line(message);
+            pid1::park()
+        }
     }
 }
 
