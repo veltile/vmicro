@@ -112,6 +112,8 @@ pub mod forward;
 #[cfg(unix)]
 pub mod hypervsock;
 pub mod pid1;
+#[cfg(test)]
+mod route_services;
 #[cfg(any(target_os = "linux", test))]
 mod stats;
 pub mod transfer;
