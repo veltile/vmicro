@@ -1,0 +1,9 @@
+[default]
+extend-ignore-identifiers-re = [
+    "(?i)vsock",
+    "(?i)hvsock",
+    "(?i)microvm",
+]
+
+[files]
+extend-exclude = ["Cargo.lock"]

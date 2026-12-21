@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'rc/**']
+  pull_request:
+    branches: [main, 'rc/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fmt:
+    name: formatting (rustfmt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      # The toolchain is not pinned in this file: rustup installs the
+      # rust-toolchain.toml pin (1.100.1, profile minimal, with its
+      # rustfmt/clippy components) on the first cargo invocation.
+      - run: ./scripts/check.sh --fmt
+
+  clippy:
+    name: lint (clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/check.sh --lint
+      - name: Staged Rust lint audit (report only until debt is cleared)
+        continue-on-error: true
+        run: ./scripts/check.sh --lint-audit
+
+  typos:
+    name: spelling (typos)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Version pinned to the typos-cli verified locally for this lane.
+      - run: cargo install --locked typos-cli --version 1.53.0
+      - run: typos
+
+  test-macos:
+    name: tests + inventory (macos-15, aarch64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Full workspace test run
+        env:
+          CHECK_TEST_LOG: test-log.txt
+        run: ./scripts/check.sh --test
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-log-macos-15
+          path: test-log.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  test-linux:
+    name: tests + inventory (ubuntu-latest, x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Full workspace test run (Windows-only suite appears as a 0-test block)
+        env:
+          CHECK_TEST_LOG: test-log.txt
+        run: ./scripts/check.sh --test
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-log-ubuntu-latest
+          path: test-log.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  cross-linux:
+    name: cross-check (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-unknown-linux-musl, x86_64-unknown-linux-gnu]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Install pinned toolchain, then the cross target
+        run: |
+          cargo --version
+          rustup target add ${{ matrix.target }}
+      - run: cargo check --locked --all-targets --target ${{ matrix.target }}
+
+  test-windows-host:
+    name: Windows x64 host CLI admission (not Hyper-V)
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run host CLI fixtures (exclude Unix guest-agent)
+        run: cargo test --locked -p vmicro --test windows_cli_frontend

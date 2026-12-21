@@ -1,0 +1,24 @@
+[package]
+license.workspace = true
+name = "guest-agent"
+version.workspace = true
+edition.workspace = true
+description = "vmagent — the in-VM guest agent peer of the vmcrate serial control protocol, exec'd by the kernel as PID 1 in the micro guest image"
+
+[dependencies]
+micro-rpc = { path = "../micro-rpc" }
+# libc is the only foreign dependency: setsid/setpgid, kill of process
+# groups, waitpid (incl. the PID-1 zombie reaper), sigaction, mount, and
+# termios for the raw console. Everything else is std + micro-rpc.
+libc = "0.2"
+
+[lib]
+name = "guest_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vmagent"
+path = "src/main.rs"
+
+[lints]
+workspace = true

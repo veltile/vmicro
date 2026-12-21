@@ -1,0 +1,9 @@
+KERNEL=vmlinux
+ROOTFS=rootfs.ext4
+CMDLINE=console=ttyS0 quiet init=/vmagent
+ARCH=x86_64
+## CI-built by guest-image workflow run 49075888991; not live-verified (no x86_64 VZ host available).
+SHA256_KERNEL=791e3aeb479c6c166c662fd3bedfb7e0f3f29ad478eae83ca5f961c4190175a8
+SHA256_ROOTFS=b6cdd8fae9105aa46321c677e8feef5d898401e2fbeb9c23a4b1b2c3f3f940ec
+SHA256_VMAGENT=dbc95ea77c2eb21df9a0cbe629c2bcb3b19fe1b93aa6cff787dd56cebfb0f7b7
+BUILT=2026-12-13

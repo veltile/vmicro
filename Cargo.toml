@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/guest-agent", "crates/micro-rpc", "crates/vmicro"]
+
+[workspace.package]
+version = "0.1.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+non_ascii_idents = "deny"
+unused_qualifications = "warn"
+missing_docs = "warn"
+# Native process, signal, socket and filesystem boundaries use audited FFI.
+# Keep explicit unsafe blocks mandatory; see ARCHITECTURE_RULES.md.
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -2 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+# Migration gate: scripts/check.sh --lint-audit enables pedantic, nursery and
+# the additional individual lints before they become mandatory in CI.

@@ -1,0 +1,5 @@
+# Toolchain pinned for reproducibility (matches vmcrate/tartctl).
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

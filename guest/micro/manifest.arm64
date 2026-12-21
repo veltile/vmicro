@@ -1,0 +1,12 @@
+## Live-verified on macOS arm64 (2026-12-13): guest-image CI run 49075888991; artifact kernel SHA-256 verified before boot.
+## Kernel Image SHA-256: 53a3e6a71ed2d5f8d8b76b0d293524ee3c22828d9afdbe0651fabb9e221b0b8f
+## Rootfs SHA-256: 1eeda8ce136597d2bff7e35f0c96517bfeaeb9ffb9060de8c0a392434f161e0e
+## vmicro status PING succeeded; vmagent enforced pids.max=256 (400-fork probe: 251 ok, 149 EAGAIN).
+KERNEL=vmlinux
+ROOTFS=rootfs.ext4
+CMDLINE=console=ttyS0 quiet init=/vmagent
+ARCH=aarch64
+SHA256_KERNEL=53a3e6a71ed2d5f8d8b76b0d293524ee3c22828d9afdbe0651fabb9e221b0b8f
+SHA256_ROOTFS=1eeda8ce136597d2bff7e35f0c96517bfeaeb9ffb9060de8c0a392434f161e0e
+SHA256_VMAGENT=235d6e92ed5ec97b328c66179af1b9e1f4f00a268c506125cc1d5fabfbf98586
+BUILT=2026-12-13

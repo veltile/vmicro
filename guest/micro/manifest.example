@@ -1,0 +1,7 @@
+# Copy to manifest and replace all paths and digests before use.
+KERNEL=/absolute/path/to/vmlinux
+ROOTFS=/absolute/path/to/rootfs.ext4
+CMDLINE=console=ttyS0 quiet ip=off init=/vmagent
+SHA256_KERNEL=PLACEHOLDER
+SHA256_ROOTFS=PLACEHOLDER
+ARCH=x86_64

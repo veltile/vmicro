@@ -1,0 +1,99 @@
+name: micro-kernel
+
+# Deliberately no `schedule` trigger: the guest-image workflow pins the
+# kernel artifact digests (KERNEL_IMAGE_SHA256_* in image.yml), so an
+# unattended rebuild would break that pin every week. The kernel changes
+# only by an explicit dispatch here and a re-pin of its digest.
+on:
+  workflow_dispatch:
+
+env:
+  KERNEL_SOURCE_URL: https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz
+  KERNEL_TARBALL_SHA256: 92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            kernel_arch: arm64
+            image: Image
+            compiler: aarch64-linux-gnu-gcc
+            cross_compile: aarch64-linux-gnu-
+            packages: gcc-aarch64-linux-gnu libncurses-dev flex bison bc libssl-dev libelf-dev cpio
+          - arch: x86_64
+            kernel_arch: x86
+            image: bzImage
+            compiler: gcc
+            cross_compile: ""
+            packages: libncurses-dev flex bison bc libssl-dev libelf-dev cpio
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.packages }} curl xz-utils
+
+      - name: Fetch and verify kernel source
+        env:
+          KERNEL_SHA256: ${{ env.KERNEL_TARBALL_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$KERNEL_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || [[ "$KERNEL_SHA256" == *PLACEHOLDER* ]]; then
+            echo "KERNEL_TARBALL_SHA256 must be a verified 64-hex SHA-256 and must not contain PLACEHOLDER" >&2
+            exit 1
+          fi
+          curl --fail --location --retry 3 "$KERNEL_SOURCE_URL" -o linux-7.3.8.tar.xz
+          printf '%s  %s\n' "$KERNEL_SHA256" linux-7.3.8.tar.xz | sha256sum --check --strict
+
+      - name: Configure and build builtin micro-kernel
+        env:
+          ARCH: ${{ matrix.kernel_arch }}
+          CROSS_COMPILE: ${{ matrix.cross_compile }}
+          KERNEL_COMPILER: ${{ matrix.compiler }}
+          KERNEL_ARCH: ${{ matrix.kernel_arch }}
+          OUTPUT_IMAGE: ${{ matrix.image }}
+          ARTIFACT_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          tar -xf linux-7.3.8.tar.xz
+          cd linux-7.3.8
+          cat > ../micro.config <<'EOF'
+          CONFIG_VIRTIO=y
+          CONFIG_VIRTIO_PCI=y
+          CONFIG_VIRTIO_BLK=y
+          CONFIG_VIRTIO_CONSOLE=y
+          CONFIG_VIRTIO_VSOCKETS=y
+          CONFIG_VSOCKETS=y
+          CONFIG_EXT4_FS=y
+          CONFIG_BLK_DEV_INITRD=y
+          CONFIG_DEVTMPFS=y
+          CONFIG_DEVTMPFS_MOUNT=y
+          CONFIG_CGROUPS=y
+          CONFIG_CGROUP_PIDS=y
+          # CONFIG_VIRTIO_NET is not set
+          EOF
+          make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" defconfig
+          ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" scripts/kconfig/merge_config.sh -m -O . .config ../micro.config
+          make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" olddefconfig
+          for option in VIRTIO VIRTIO_PCI VIRTIO_BLK VIRTIO_CONSOLE VIRTIO_VSOCKETS VSOCKETS EXT4_FS BLK_DEV_INITRD DEVTMPFS DEVTMPFS_MOUNT CGROUPS CGROUP_PIDS; do
+            grep -qx "CONFIG_${option}=y" .config || { echo "Required builtin CONFIG_${option}=y was not retained" >&2; exit 1; }
+          done
+          grep -qx 'CONFIG_VIRTIO_NET=y' .config && { echo 'VIRTIO_NET must not be builtin' >&2; exit 1; } || true
+          cp .config ../kernel.config
+          make -j"$(nproc)" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" "$OUTPUT_IMAGE"
+          mkdir -p ../artifact
+          cp "arch/$KERNEL_ARCH/boot/$OUTPUT_IMAGE" ../artifact/"$OUTPUT_IMAGE"
+          cp .config ../artifact/.config
+          cd ../artifact
+          sha256sum "$OUTPUT_IMAGE" .config > SHA256SUMS
+          printf 'Built with %s (%s)\n' "$KERNEL_COMPILER" "$ARTIFACT_ARCH"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: kernel-${{ matrix.arch }}
+          path: artifact/
+          if-no-files-found: error
+          include-hidden-files: true
