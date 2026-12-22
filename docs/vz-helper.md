@@ -9,11 +9,24 @@ swift build -c release
 swift test                     # Swift Testing suite (no XCTest needed)
 ```
 
-Toolchain quirk on this machine (CLT 6.4.2): running `swift test`
-immediately after `swift build -c release` can lose the Swift Testing
-macro plugin registration ("plugin for module 'TestingMacros' not
-found"); `swift package purge-cache` fixes it. Building and testing in
-that order only affects the test build, never the release binary.
+Toolchain quirk on this machine (Apple Swift 6.4.2, swift-driver 1.168.6,
+CLT package `com.apple.pkg.CLTools_Executables` 27.2.0): running
+`swift test` immediately after `swift build -c release` can lose the
+Swift Testing macro plugin registration ("plugin for module
+'TestingMacros' not found"); `swift package purge-cache` fixes it.
+Building and testing in that order only affects the test build, never
+the release binary. On 2026-12-20 the same failure also appeared on
+plain `swift test` runs with no preceding release build — typically the
+first run after a source edit, failing while the host was under heavy
+parallel CI load, with a later identical run passing — so on this
+machine a failed `swift test` is retried once before it is believed.
+Later that day, four consecutive cold `swift test` runs failed at build
+time with the same error; `swift package purge-cache` followed by a
+rerun, and a rerun after a 15-minute wait, did not help; removing the
+untracked build-output directory `helpers/vz-micro/.build/out` (stale
+XCBuild caches that `purge-cache` does not clear) made the next cold
+run pass (51 tests, exit 0). That is an observation from this one host
+on one day, not a guaranteed remedy.
 
 The package has three targets: `VZMicro` (the executable), `VZMicroKit`
 (testable core: spec validation, instance registry, AF_UNIX listener,
@@ -35,7 +48,9 @@ is:
   "name": "demo",
   "overlay": "/absolute/path/rootfs-overlay.img",
   "vsock_socket": "/absolute/path/relay.sock",
-  "vsock_port_id": 1024
+  "vsock_port_id": 1024,
+  "owner_run_id": "run-123",
+  "generation": "a1b2c3d4"
 }
 ```
 
@@ -44,12 +59,12 @@ is:
   fails closed with exit `2` before the helper touches anything else.
 - `name` is the registry instance name (see below); when absent the helper
   generates a free `vz-<12 hex>` name.
-- `overlay` is optional. When set, the helper reuses an existing non-empty
-  overlay, or clones the base rootfs to it with APFS `clonefile(2)` (copy-on-write)
-  when no non-empty overlay exists, then boots it read-write; the base image is
-  never written. Reuse checks only existence and non-zero size; it does not
-  validate that an existing overlay is intact or belongs to this instance.
-  Clone failure is explicit — there is no full-copy fallback. When absent,
+- `overlay` is optional for create. With `intent: create`, the helper clones
+  the base rootfs to a fresh overlay with APFS `clonefile(2)` (copy-on-write),
+  then boots it read-write; the base image is never written. Existing overlays
+  are refused with a pointer to `resume`. Clone failure is explicit — there is
+  no full-copy fallback. With `intent: resume`, the helper validates and opens
+  the existing recorded overlay; it never creates a replacement. When absent,
   the base rootfs itself is attached
   **read-only**, so a no-overlay spawn cannot mutate the base image either.
 - `vsock_socket` is the AF_UNIX path the helper creates and bridges to the
@@ -58,16 +73,53 @@ is:
   (dead endpoint); a live peer makes spawn fail closed.
 - `vsock_port_id` is optional and defaults to the fixed control port
   **1024** documented below.
+- `owner_run_id` is optional and is persisted in `instance.json`; when set it
+  follows the same 1–128 ASCII instance-name rules as `name`.
+- `generation` is optional; when set it must contain 1–64 hexadecimal
+  characters and becomes the reservation and instance-record generation.
+  Otherwise the helper generates a fresh generation.
+- `intent` is `create` or `resume` (default `create`). `create` may clone a
+  fresh overlay and writes `<root>/<name>/disk.json` once the overlay exists.
+  The file contains a 32-character lowercase hex `disk_id` and the base
+  `image_digest`. `resume` requires the named `<root>/<name>/overlay.img`, a
+  valid `disk.json` matching `expected_disk_id`, a fresh attempt ID, and
+  a matching terminal receipt checked under the shared lifecycle lock.
+  An owned resume also supplies the existing owner and generation. A missing
+  disk or unresolved previous attempt refuses the operation.
 
-The VZ configuration uses `VZLinuxBootLoader` with the command line
+Instance cleanup first reads and decodes `instance.json`. It removes the socket
+and record only for a matching generation (or a legacy record without one).
+Absent records, unreadable/corrupt records, and foreign generations preserve
+both paths and return explicit `recordAbsent`, `recordUnreadable`, or
+`generationMismatch` outcomes. The direct helper stop checks `proc_start` and
+distinguishes alive, finished, and unknown process identity. Unknown identity
+refuses without signaling or cleanup. The lifecycle lock is stored outside
+the deletable instance directory at `<root>/locks/<name>.lifecycle`. Direct
+`vz-micro stop <name>` is for standalone unowned instances only. It refuses
+any recorded owner or attempt, including partially populated bindings, and
+does not signal or clean up those records. A helper-generated claim and
+generation without either managed field are still a standalone record.
 
-    console=hvc0 quiet init=/vmagent root=/dev/vda rw
+A checked requested stop requires the exact `VZVirtualMachine` to report
+`.stopped` on its owner queue and its own stop completion to succeed, in
+either callback order, within five seconds. The schema-1 terminal checkpoint
+then records `stop_reason: "requested"` with `provider_state: "stopped"`.
+A request, helper exit, timeout, unknown state or callback error is not
+provider evidence. The runtime keeps its marker, socket path and attempt
+metadata on unconfirmed requested stop; it does not publish a terminal
+checkpoint. Older checkpoints can be read but are never upgraded in place.
+The provider checkpoint does not attest guest flush or route drain.
 
-To have the guest agent serve the protocol over the bridge (instead of
-only its console), boot it in vsock mode by appending the agent argument:
-`init=/vmagent --vsock` (the kernel passes the remaining command line to
-init as argv). hvc0 console and virtio-socket are independent devices, so
-no other part of the command line changes.
+The VZ configuration uses `VZLinuxBootLoader` with the fixed command line
+
+    console=hvc0 quiet root=/dev/vda rw init=/vmagent --vsock
+
+The helper bakes the `--vsock` agent argument in (`VMEngine.swift`);
+there is no knob to append or remove it (the kernel passes the remaining
+command line to init as argv). The guest always boots in vsock mode, so
+the agent dials the helper's bridge and serves the protocol there, with
+the console as diagnostics-out and its dial-exhaustion fallback. hvc0
+console and virtio-socket are independent devices.
 
 VZ's `VZVirtioConsoleDeviceSerialPortConfiguration` enumerates in the Linux
 guest as `/dev/hvc0` (virtio console) — not `ttyS0` (16550A, used by the
@@ -91,8 +143,10 @@ diagnostics only. The design:
 3. The bridge pairs **one accepted AF_UNIX client at a time** with one
    guest connection and pumps raw bytes in both directions (fd-to-fd,
    64 KiB chunks; `VZVirtioSocketConnection` exposes its socket fd
-   directly). While a pair is active, extra host clients are closed
-   immediately and guest connections are refused (the agent retries).
+   directly). The helper queues up to eight waiting host clients in arrival
+   order, without replaying any request. Additional clients are refused.
+   A guest connection offered while a pair is active is refused (the agent
+   retries).
 4. Guest console output goes to the helper's **stderr** (early-boot
    diagnostics; `quiet` keeps it short). Console input is never delivered,
    so the console cannot become a shadow control channel.
@@ -115,27 +169,32 @@ The helper writes the **same** registry the Rust `vmicro` binary uses, so
 - The helper puts itself in its own process group (`setpgid(0, 0)`), so
   `pid` doubles as the pgid `vmicro stop` signals with
   `kill(-pid, SIGTERM)`.
+- The helper and vmicro share the external `<root>/locks/<name>.lifecycle`
+  lock. Confirmed vmicro stops write `<root>/receipts/<name>.json` only after
+  removing the record; purge requires the matching name and generation receipt
+  before deleting the complete instance directory.
 - SIGTERM/SIGINT handling: the helper stops the VM gracefully
   (`VZVirtualMachine.stop`), removes the bridge socket file and its
   `instance.json`, and exits `0` — well inside the 10 s budget before
   `vmicro stop` escalates to SIGKILL. An unexpected guest stop cleans up
   the same state and exits `1`.
 - The helper also has its own `vz-micro status <name>` /
-  `vz-micro stop <name>` verbs reading the same registry; `vmicro` remains
-  the authoritative CLI (`vmicro status` probes the bridge socket with a
+  `vz-micro stop <name>` verbs reading the same registry. The by-name stop
+  is standalone-only; `vmicro` remains the authoritative CLI (`vmicro status` probes the bridge socket with a
   protocol PING, the helper's status only checks helper liveness).
 
 Guest-side dial contract (crates/guest-agent `--vsock`): the agent dials
 CID 2 port 1024 and serves the same framed protocol as its console mode
 (`vmicro status`'s PING probe and `vmicro exec` therefore work unchanged
 over the bridge once the guest is booted with `--vsock`). Refused dials —
-expected while the listener is not yet armed or a bridge pair is active —
+expected while the listener is not yet armed or the bounded queue is full —
 are retried every 250ms for up to 30s; on exhaustion the agent logs to
 stderr and falls back to console stdio serving, never exiting (it is PID
 1). While the vsock channel is served, the agent does not read the console
 in parallel; console output stays diagnostics-out via stderr (item 4
-above). Each clean frame-boundary EOF is followed by a fresh dial, since
-host clients dial one request per connection.
+above). Each clean frame-boundary EOF is followed by a fresh guest dial.
+A host stats exchange keeps its PING and STATS requests on the same
+connection.
 
 ## Exit behavior
 
@@ -151,10 +210,38 @@ backend errors to that table over the bridge.
 ## Signing and entitlements
 
 Virtualization requires the `com.apple.security.virtualization`
-entitlement for `VZVirtualMachine.start`. For local development the
-repository ships `helpers/vz-micro/vz-micro.entitlements`; if the live
-boot fails with "Operation not permitted", re-sign the built binary ad
-hoc:
+entitlement for `VZVirtualMachine.start`. Verify the exact binary before
+attempting a boot:
+
+```sh
+scripts/check-vz-helper.sh helpers/vz-micro/.build/release/vz-micro
+```
+
+This read-only check runs on macOS with the Xcode command-line tools. It
+requires an executable file, verifies its existing signature with
+`codesign --verify --strict`, and parses its embedded entitlement plist.
+It does not execute, sign, or modify the helper, select a signing identity,
+or start a VM. Passing is not a boot test or proof of distribution trust.
+
+To prepare a signed development copy without changing the build output,
+run the following with an existing privately owned output directory. OUTPUT
+must not exist; a symlink input or an existing output is rejected. The
+script uses only an ad hoc identity, verifies the copy, and creates the
+output atomically without overwriting:
+
+```sh
+scripts/prepare-vz-helper.sh \
+  helpers/vz-micro/.build/release/vz-micro /path/to/private-dir/vz-micro-signed
+export VMICRO_VZ_HELPER=/path/to/private-dir/vz-micro-signed
+```
+
+Check the signed copy with `scripts/check-vz-helper.sh` before using it for
+a boot. The preparation command does not start a VM or access the keychain.
+
+If the check fails (or a local development boot reports “Operation not
+permitted”), inspect the path first. To repair a **local development
+build** explicitly, run this from the repository root. It modifies the
+named binary and uses an ad hoc signature, not a personal identity:
 
 ```sh
 codesign --force --sign - \
@@ -171,6 +258,14 @@ active Xcode toolchain. The final entitlement profile must be tested
 against the shipped launch model.
 
 ## Live boot status
+
+**Local paired smoke, 2026-12-14 (Apple Silicon VZ).** A disposable helper
+copy was signed; the existing helper was not changed. With the older
+attested upstream rootfs, the local vmcrate/vmicro pair reported guest metrics
+as unsupported. A separate derived image with a rebuilt static ARM64 vmagent
+returned CPU ticks 172 → 245, uptime 1.77 → 2.52 s, and MemTotal 486236160 B.
+After stop the instance was confirmed absent. The derived image was not a
+published artifact, and these observations are not a benchmark.
 
 **Live-verified on macOS arm64 with Virtualization.framework (2026-12-13).**
 The boot used the guest-image workflow artifact from GitHub Actions run
@@ -206,3 +301,30 @@ made. The current run's only new timing measured here is stop at 109 ms.
 The x86_64 image was CI-built in run 49075888991 but was not booted live; no
 x86_64 VZ host was available. Windows, Linux/Firecracker, STREAM opcode,
 cancel latency, guest memory, and restart/snapshot are also not verified live.
+
+## Identity, overlays, and capabilities
+
+Published instance records include `proc_start`, a platform-local process
+identity token. Linux records use the `/proc/<pid>/stat` start-time tick count;
+macOS records use nanoseconds since the epoch. These values are never compared
+across platforms. A live legacy record without the token requires manual
+reconciliation. A stop without `--flush-guest` skips only guest flushing; it
+still checks process identity and generation.
+
+The optional `attempt_id` is a 32-hex vmcrate token minted for every create or
+resume attempt and is persisted in the helper's instance record. The helper
+capabilities response includes `process_identity`, `disk_id`, and `intent`.
+
+`create` materializes a fresh overlay and records its id and base digest in
+`disk.json`. `resume` requires that nonempty overlay and metadata, requires a
+matching expected disk id, and never creates a replacement. A process identity
+state of `unknown` is a fail-closed stop refusal; only `alive` may be signaled
+and `finished` may be cleaned up.
+
+`project_flush` is advertised only after a bounded `vz-micro capabilities`
+handshake returns schema version 1 and `owner_generation: true`; it also
+advertises `process_identity`, `disk_id`, and `intent`. Missing or
+legacy helpers report the capability as false. Reservation removal is
+generation-scoped: vmicro removes
+one only when its generation matches the stopped record, or when an absent
+record is paired with the same explicit stop generation.

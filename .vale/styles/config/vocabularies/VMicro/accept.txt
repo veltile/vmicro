@@ -33,3 +33,8 @@ virtio
 vmcrate
 snake_case
 impl
+unix
+revalidates
+plist
+
+deletable

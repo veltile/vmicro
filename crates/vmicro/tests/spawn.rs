@@ -24,6 +24,7 @@ impl Temp {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
         Self(p)
     }
 }
@@ -76,7 +77,7 @@ impl Drop for Temp {
 }
 
 fn base(image: &str) -> Value {
-    json!({"name":"test-vm","image":image,"cpu":2,"memory_mb":1024,"vsock_socket":"/tmp/test.sock"})
+    json!({"intent":"create","name":"test-vm","image":image,"cpu":2,"memory_mb":1024,"vsock_socket":"/tmp/test.sock"})
 }
 
 fn isolated(command: &mut Command, root: &std::path::Path) {
@@ -87,6 +88,149 @@ fn isolated(command: &mut Command, root: &std::path::Path) {
 
 fn write_config(path: &std::path::Path, contents: &str) {
     std::fs::write(path, contents).unwrap();
+}
+
+fn image_digest(bundle: &std::path::Path, state: &std::path::Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_vmicro"))
+        .args(["image", "add", "--path"])
+        .arg(bundle)
+        .env("VMICRO_STATE_DIR", state)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn helper_script(root: &std::path::Path, output: &std::path::Path) -> PathBuf {
+    let script = root.join("runtime.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\ncat > '{}'\nexit 37\n", output.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+fn run_vz_spawn(
+    root: &std::path::Path,
+    script: &std::path::Path,
+    spec: &Value,
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vmicro"));
+    command
+        .arg("spawn")
+        .env("VMICRO_VZ_HELPER", script)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::piped());
+    isolated(&mut command, root);
+    command.env("VMICRO_STATE_DIR", root.join("state"));
+    let mut child = command.spawn().unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), spec).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn spawn_pinned_bundle_rejects_tampered_bytes_before_runtime() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let t = Temp::new();
+    std::fs::write(t.0.join("vmlinux"), b"kernel").unwrap();
+    std::fs::write(t.0.join("rootfs.ext4"), b"rootfs").unwrap();
+    let digest = image_digest(&t.0, &t.0.join("image-state"));
+    std::fs::write(t.0.join("rootfs.ext4"), b"tampered").unwrap();
+    let received = t.0.join("received.json");
+    let script = helper_script(&t.0, &received);
+    let mut spec = base(t.0.to_str().unwrap());
+    spec["image_digest"] = json!(digest);
+    let output = run_vz_spawn(&t.0, &script, &spec);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("image bytes no longer match the pinned digest")
+    );
+    assert!(!received.exists());
+    assert!(!t.0.join("state/test-vm/instance.json").exists());
+}
+
+#[test]
+fn spawn_pinned_bundle_accepts_matching_digest_and_forwards_identity() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let t = Temp::new();
+    std::fs::write(t.0.join("vmlinux"), b"kernel").unwrap();
+    std::fs::write(t.0.join("rootfs.ext4"), b"rootfs").unwrap();
+    let digest = image_digest(&t.0, &t.0.join("image-state"));
+    let received = t.0.join("received.json");
+    let script = helper_script(&t.0, &received);
+    let mut spec = base(t.0.to_str().unwrap());
+    spec["image_digest"] = json!(&digest);
+    spec["generation"] = json!("abc123");
+    spec["owner_run_id"] = json!("run-42");
+    let output = run_vz_spawn(&t.0, &script, &spec);
+    assert_eq!(output.status.code(), Some(37));
+    let received: Value = serde_json::from_slice(&std::fs::read(received).unwrap()).unwrap();
+    assert_eq!(received["generation"], "abc123");
+    assert_eq!(received["owner_run_id"], "run-42");
+    let pinned =
+        t.0.join("state/images/objects")
+            .join(digest.trim_start_matches("sha256:"));
+    assert_eq!(received["kernel"], pinned.join("vmlinux").to_str().unwrap());
+    assert_eq!(
+        received["rootfs"],
+        pinned.join("rootfs.ext4").to_str().unwrap()
+    );
+    std::fs::write(t.0.join("rootfs.ext4"), b"source later changed").unwrap();
+    assert_eq!(
+        std::fs::read(pinned.join("rootfs.ext4")).unwrap(),
+        b"rootfs"
+    );
+}
+
+#[test]
+fn spawn_digest_pin_rejects_explicit_paths_and_invalid_bindings_before_runtime() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let t = Temp::new();
+    std::fs::write(t.0.join("vmlinux"), b"kernel").unwrap();
+    std::fs::write(t.0.join("rootfs.ext4"), b"rootfs").unwrap();
+    let received = t.0.join("received.json");
+    let script = helper_script(&t.0, &received);
+    for spec in [
+        json!({"name":"test-vm","kernel":t.0.join("vmlinux"),"rootfs":t.0.join("rootfs.ext4"),"image_digest":format!("sha256:{}", "a".repeat(64)),"cpu":2,"memory_mb":1024,"vsock_socket":"/tmp/test.sock"}),
+        json!({"name":"test-vm","image":t.0,"image_digest":"SHA256:bad","cpu":2,"memory_mb":1024,"vsock_socket":"/tmp/test.sock"}),
+        json!({"name":"test-vm","image":t.0,"generation":"not-hex!","cpu":2,"memory_mb":1024,"vsock_socket":"/tmp/test.sock"}),
+    ] {
+        let output = run_vz_spawn(&t.0, &script, &spec);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!received.exists());
+        assert!(!t.0.join("state/test-vm/instance.json").exists());
+    }
+}
+
+#[test]
+fn spawn_vz_rejects_port_forwards_before_runtime() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let t = Temp::new();
+    std::fs::write(t.0.join("vmlinux"), b"kernel").unwrap();
+    std::fs::write(t.0.join("rootfs.ext4"), b"rootfs").unwrap();
+    let received = t.0.join("received.json");
+    let script = helper_script(&t.0, &received);
+    let mut spec = base(t.0.to_str().unwrap());
+    spec["forwards"] = json!([{"port":1234,"guest_socket":"/run/app.sock"}]);
+    let output = run_vz_spawn(&t.0, &script, &spec);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("port forwards are not supported on this provider")
+    );
+    assert!(!received.exists());
 }
 
 #[test]
@@ -180,6 +324,7 @@ fn missing_runtime_has_actionable_error() {
         .stdin(Stdio::piped())
         .stderr(Stdio::from(File::create(&stderr_path).unwrap()));
     isolated(&mut command, &t.0);
+    command.env("VMICRO_STATE_DIR", t.0.join("state"));
     let mut child = command.spawn().unwrap();
     serde_json::to_writer(child.stdin.take().unwrap(), &base(t.0.to_str().unwrap())).unwrap();
     let status = child.wait().unwrap();
@@ -302,6 +447,7 @@ fn environment_runtime_overrides_config_runtime() {
     command
         .env("VMICRO_CONFIG", &config)
         .env("VMICRO_VZ_HELPER", &env_script);
+    command.env("VMICRO_STATE_DIR", t.0.join("state"));
     let mut child = command.spawn().unwrap();
     serde_json::to_writer(child.stdin.take().unwrap(), &base(t.0.to_str().unwrap())).unwrap();
     let exit_code = child.wait().unwrap().code();
@@ -348,4 +494,72 @@ fn malformed_config_fails_closed_and_unknown_key_warns() {
         _status.code(),
         stderr.contains("unknown config keys")
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_create_cannot_dispatch_over_managed_start_fence() {
+    use std::io::Write;
+
+    let fixture = Temp::new();
+    let root = &fixture.0;
+    let state = root.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let pending = state.join("managed-starts/test-vm/pending.json");
+    std::fs::create_dir_all(pending.parent().unwrap()).unwrap();
+    let marker = br#"{"schema":1,"stage":"dispatch_fenced","name":"test-vm"}"#;
+    std::fs::write(&pending, marker).unwrap();
+
+    let bundle = root.join("bundle");
+    std::fs::create_dir(&bundle).unwrap();
+    std::fs::write(bundle.join("vmlinux"), b"test kernel").unwrap();
+    std::fs::write(bundle.join("rootfs.ext4"), b"test filesystem").unwrap();
+
+    let sentinel = root.join("provider-invoked");
+    let fake_provider = root.join("firecracker");
+    std::fs::write(
+        &fake_provider,
+        format!("#!/bin/sh\n: > '{}'\nexit 97\n", sentinel.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = root.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "fc_bin = {:?}\nfc_jailer = {:?}\n",
+            fake_provider, fake_provider
+        ),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vmicro"));
+    isolated(&mut command, root);
+    let mut child = command
+        .arg("spawn")
+        .env("VMICRO_CONFIG", &config)
+        .env("VMICRO_FC_BIN", &fake_provider)
+        .env("VMICRO_FC_JAILER", &fake_provider)
+        .env("VMICRO_STATE_DIR", &state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(base(bundle.to_str().unwrap()).to_string().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("managed start unresolved under lifecycle lock; provider dispatch refused")
+    );
+    assert!(state.join("locks/test-vm.lifecycle").is_file());
+    assert!(!sentinel.exists());
+    assert_eq!(std::fs::read(&pending).unwrap(), marker);
+    assert!(!state.join("test-vm").exists());
 }

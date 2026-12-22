@@ -136,7 +136,10 @@ fn deadline_ms(from_now: Duration) -> u64 {
 fn native_agent_answers_ping_v1_and_v2_identically_to_the_relay() {
     let mut agent = VmAgent::start();
     assert_eq!(agent.exchange(&[OP_PING]), vec![OP_PING]);
-    assert_eq!(agent.exchange(&[OP_PING, 2]), vec![OP_PING, 0x0D]);
+    assert_eq!(
+        agent.exchange(&[OP_PING, 2]),
+        vec![OP_PING, guest_agent::OP_FEATURES]
+    );
     // PING with a body is refused, and the loop keeps serving.
     let error = agent.exchange(&[OP_PING, 3]);
     assert_eq!(error[0], OP_ERROR);
@@ -386,4 +389,81 @@ fn native_agent_parses_usage_and_flags_fail_closed() {
         .unwrap();
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--listen"));
+}
+
+#[test]
+fn native_agent_vsock_listen_usage_conflicts_fail_closed() {
+    // Neither vsock mode may consume the next flag as an optional port.
+    // Invalid combinations must refuse before a socket can bind or dial.
+    for option in ["--vsock", "--vsock-listen"] {
+        for (bad, diagnostic) in [
+            (vec![option, "abc"], "not a decimal u32"),
+            (vec![option, "0"], "port 0"),
+            (vec![option, "--stdio"], "cannot be combined"),
+            (vec!["--stdio", option], "cannot be combined"),
+            (vec!["--stdio", option, "2048"], "cannot be combined"),
+            (vec![option, "--unknown"], "unrecognized argument"),
+        ] {
+            assert_vsock_usage_refusal(&bad, diagnostic);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert_vsock_usage_refusal(&["--vsock-listen"], "");
+}
+
+fn assert_vsock_usage_refusal(args: &[&str], diagnostic: &str) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vmagent"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            // Only the test-owned subprocess can be running here; do not
+            // leave a listener or a connection retry behind on regression.
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("expected a prompt usage refusal: {args:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let output = child.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{args:?}: {error}");
+    let diagnostic = if cfg!(target_os = "linux") {
+        diagnostic
+    } else {
+        "requires a linux guest"
+    };
+    assert!(error.contains(diagnostic), "{args:?}: {error}");
+}
+
+#[test]
+fn native_console_has_no_shutdown_capability_or_dispatch() {
+    use micro_rpc::{OP_FEATURE_SHUTDOWN, ShutdownPhase, ShutdownRequest};
+    let mut agent = VmAgent::start();
+    let ping = agent.exchange(&[OP_PING, 2]);
+    assert_eq!(ping[1] & OP_FEATURE_SHUTDOWN, 0);
+    let reply = agent.exchange(
+        &ShutdownRequest::new([1; 16], [2; 16])
+            .unwrap()
+            .encode(ShutdownPhase::Prepare),
+    );
+    assert_eq!(reply[0], OP_ERROR);
+    assert_eq!(agent.exit_code(), 1);
+}
+
+#[test]
+fn opting_in_through_stdio_cannot_enable_a_shutdown_controller() {
+    let child = Command::new(env!("CARGO_BIN_EXE_vmagent"))
+        .args(["--stdio", "--shutdown-attempt", &"01".repeat(16)])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(2));
+    assert!(child.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&child.stderr).contains("shutdown requires Linux PID 1"));
 }

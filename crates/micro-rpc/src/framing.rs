@@ -1,25 +1,36 @@
-//! v1 wire helpers: opcode bytes, the frame cap, and the exact
-//! build/parse routines for one framed request/reply pair.
+//! Wire opcodes and payload codecs for serial RPC v1 and v2.
 //!
-//! Ported verbatim from `mod serial_rpc` in vmcrate's `src/guest_transport.rs`
-//! (modulo transport neutrality: the I/O loops take any [`ByteStream`], and
-//! EXEC replies decode into [`ExecOutcome`] instead of a Unix
-//! `ExitStatus` so the crate stays host-agnostic).
+//! The public framing paths also expose length-prefixed stream I/O for
+//! compatibility. The implementation and deadline handling live in a
+//! separate leaf module.
 
 use crate::ExecLimits;
-use crate::dial::ByteStream;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use std::ffi::OsString;
-use std::io;
-use std::time::Instant;
+
+pub(crate) use crate::frame_io::read_frame_bounded;
+pub use crate::frame_io::{read_frame, write_frame};
 
 /// Wire opcodes (see the crate doc comment for the full v1 framing).
 pub const OP_PING: u8 = b'P';
+/// The protocol revision byte carried by a versioned PING request
+/// (`[OP_PING, PROTOCOL_VERSION]`) and expected in the body check of the
+/// versioned PING handler. Both peers use this constant; the wire bytes
+/// are unchanged (2 = v2).
+pub const PROTOCOL_VERSION: u8 = 2;
 /// Execute a guest command using the v1 request and reply body.
 pub const OP_EXEC: u8 = b'E';
 /// Report a rejected or malformed request with a UTF-8 error message.
 pub const OP_ERROR: u8 = b'!';
 /// Persistent duplex stream request: u32 stream id, u32 purpose tag, bytes.
+///
+/// EXPLICIT PROTOCOL DECISION (D8): STREAM stays defined and fail-closed.
+/// No peer advertises [`OP_FEATURE_STREAM`] and both the reference relay
+/// and vmagent answer a STREAM request with one ERROR frame ("stream op
+/// not supported"), so a stream request can never silently half-open. The
+/// opcode and feature bit are reserved on the wire — they must not be
+/// reused for another meaning — and hosts must never send STREAM. The
+/// encode/decode helpers stay for conformance tests only.
 pub const OP_STREAM: u8 = b'S';
 /// Cancel a stream or exec generation, addressed by a u32 identifier.
 pub const OP_CANCEL: u8 = b'X';
@@ -34,11 +45,23 @@ pub const MAX_TRANSFER_BLOB_BYTES: usize = 6 * 1024 * 1024;
 /// Advertises support for the v2 feature bitmask.
 pub const OP_FEATURE_V2: u8 = 0x01;
 /// Advertises support for persistent STREAM connections.
+///
+/// EXPLICIT PROTOCOL DECISION (D8): this bit is never advertised by any
+/// peer; receivers that do implement STREAM only for the broker bridge
+/// must still treat an unadvertised STREAM as a protocol error. Unknown
+/// feature bits stay reserved and ignored.
 pub const OP_FEATURE_STREAM: u8 = 0x02;
 /// Advertises support for cancelling an active operation.
 pub const OP_FEATURE_CANCEL: u8 = 0x04;
 /// Advertises support for deadline-bearing EXEC2 requests.
 pub const OP_FEATURE_EXEC2: u8 = 0x08;
+/// Linux agent supports flushing its root disk before an orderly stop.
+pub const OP_FEATURE_FLUSH_ROOT: u8 = 0x20;
+/// The FLUSH_ROOT acknowledgement also covers the writable guest workspace.
+pub const OP_FEATURE_FLUSH_WORKSPACE: u8 = 0x40;
+/// Flush root filesystem; one-byte request and one-byte acknowledgement.
+pub const OP_FLUSH_ROOT: u8 = b'F';
+
 /// Hard cap for one protocol frame in either direction. The serial RPC
 /// channel v1 has no verified bulk design, so anything larger fails closed.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -343,38 +366,6 @@ fn take_bytes<'a>(payload: &'a [u8], cursor: &mut usize, length: usize) -> Resul
     Ok(bytes)
 }
 
-/// Write one framed request. The cap is checked before any byte moves.
-pub fn write_frame<S: ByteStream>(stream: &mut S, payload: &[u8], deadline: Instant) -> Result<()> {
-    if payload.len() > MAX_FRAME_BYTES {
-        bail!(
-            "serial RPC request of {} bytes exceeds the {MAX_FRAME_BYTES}-byte \
-             protocol cap — bulk transfers do not belong on the control channel",
-            payload.len()
-        );
-    }
-    let mut framed = Vec::with_capacity(4 + payload.len());
-    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    framed.extend_from_slice(payload);
-    write_exact_deadline(stream, &framed, deadline)
-}
-
-/// Read one framed reply, bounded and capped. The announced length is
-/// checked before the body buffer is allocated.
-pub fn read_frame<S: ByteStream>(stream: &mut S, deadline: Instant) -> Result<Vec<u8>> {
-    let mut prefix = [0u8; 4];
-    read_exact_deadline(stream, &mut prefix, deadline)?;
-    let length = u32::from_be_bytes(prefix) as usize;
-    if length > MAX_FRAME_BYTES {
-        bail!(
-            "serial RPC reply announces a {length}-byte frame, above the \
-             {MAX_FRAME_BYTES}-byte protocol cap"
-        );
-    }
-    let mut payload = vec![0u8; length];
-    read_exact_deadline(stream, &mut payload, deadline)?;
-    Ok(payload)
-}
-
 /// Parse an EXEC reply into bounded output. Anything but the exact v1
 /// shape (opcode, exit code, both byte strings, no trailing bytes) fails
 /// closed.
@@ -438,101 +429,9 @@ pub fn parse_error_reply(response: &[u8]) -> Result<String> {
     String::from_utf8(bytes.to_vec()).map_err(|_| anyhow!("serial RPC error reply is not UTF-8"))
 }
 
-fn write_exact_deadline<S: ByteStream>(
-    stream: &mut S,
-    bytes: &[u8],
-    deadline: Instant,
-) -> Result<()> {
-    stream
-        .set_deadline(deadline)
-        .context("serial RPC cannot arm the write deadline")?;
-    let mut offset = 0;
-    while offset < bytes.len() {
-        if Instant::now() >= deadline {
-            bail!("serial RPC exchange timed out");
-        }
-        match stream.write(&bytes[offset..]) {
-            Ok(0) => bail!("serial RPC endpoint closed the connection mid-exchange"),
-            Ok(written) => offset += written,
-            // The armed deadline fired (possibly a few milliseconds before
-            // the wall clock; the loop-top check above owns the verdict).
-            // No re-arm: a socket whose peer closed refuses further arming
-            // on macOS (EINVAL), and its pending I/O is already unblocked.
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error).context("serial RPC write failed"),
-        }
-    }
-    Ok(())
-}
-
-fn read_exact_deadline<S: ByteStream>(
-    stream: &mut S,
-    buffer: &mut [u8],
-    deadline: Instant,
-) -> Result<()> {
-    stream
-        .set_deadline(deadline)
-        .context("serial RPC cannot arm the read deadline")?;
-    let mut read = 0;
-    while read < buffer.len() {
-        if Instant::now() >= deadline {
-            bail!("serial RPC exchange timed out");
-        }
-        match stream.read(&mut buffer[read..]) {
-            Ok(0) => bail!("serial RPC endpoint closed the connection mid-exchange"),
-            Ok(count) => read += count,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error).context("serial RPC read failed"),
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Cursor, Read, Write};
-
-    /// An in-memory `ByteStream`: framing helper tests must not depend on
-    /// Unix sockets, and the fake wire bytes must not share the client's
-    /// code paths (integration tests keep that rule too).
-    struct MemStream {
-        readable: Cursor<Vec<u8>>,
-        written: Vec<u8>,
-    }
-
-    impl MemStream {
-        fn new(readable: Vec<u8>) -> Self {
-            Self {
-                readable: Cursor::new(readable),
-                written: Vec::new(),
-            }
-        }
-    }
-
-    impl Read for MemStream {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.readable.read(buf)
-        }
-    }
-
-    impl Write for MemStream {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.written.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl ByteStream for MemStream {
-        fn set_deadline(&mut self, _deadline: Instant) -> io::Result<()> {
-            Ok(())
-        }
-    }
 
     fn test_limits() -> ExecLimits {
         ExecLimits {
@@ -621,51 +520,6 @@ mod tests {
         let mut malformed = vec![OP_EXEC2, 0, 0, 0, 1];
         malformed.extend_from_slice(&[0; 8]);
         assert!(parse_exec2_request(&malformed).is_err());
-    }
-
-    /// A deadline comfortably in the future: the deadline loops must never
-    /// fire for these in-memory helpers.
-    fn far_deadline() -> Instant {
-        Instant::now() + std::time::Duration::from_secs(60)
-    }
-
-    #[test]
-    fn write_frame_prefixes_the_big_endian_length() {
-        let mut stream = MemStream::new(Vec::new());
-        write_frame(&mut stream, b"payload", far_deadline()).unwrap();
-        assert_eq!(stream.written, {
-            let mut framed = 7u32.to_be_bytes().to_vec();
-            framed.extend_from_slice(b"payload");
-            framed
-        });
-    }
-
-    #[test]
-    fn write_frame_rejects_payloads_above_the_cap_before_writing() {
-        let oversized = vec![0u8; MAX_FRAME_BYTES + 1];
-        let mut stream = MemStream::new(Vec::new());
-        let error = write_frame(&mut stream, &oversized, far_deadline())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("protocol cap"), "{error}");
-        assert!(stream.written.is_empty());
-    }
-
-    #[test]
-    fn read_frame_round_trips_and_rejects_oversize_announcements() {
-        let payload = b"reply-body".to_vec();
-        let mut framed = (payload.len() as u32).to_be_bytes().to_vec();
-        framed.extend_from_slice(&payload);
-        let mut stream = MemStream::new(framed.clone());
-        assert_eq!(read_frame(&mut stream, far_deadline()).unwrap(), payload);
-
-        // An announced frame above the cap is rejected before the body
-        // buffer would be allocated.
-        let mut stream = MemStream::new(u32::MAX.to_be_bytes().to_vec());
-        let error = read_frame(&mut stream, far_deadline())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("protocol cap"), "{error}");
     }
 
     #[test]

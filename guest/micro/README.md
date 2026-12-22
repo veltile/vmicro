@@ -59,8 +59,10 @@ separate `CONFIG_CGROUP2` option is required. The pids controller must be
 available to the unified hierarchy and not attached to a v1 hierarchy.
 
 The x86_64 image and kernel are CI-built but not live-verified because no
-x86_64 VZ host was available. Windows, Linux/Firecracker, STREAM opcode,
-cancel latency, guest memory, and restart/snapshot are also not verified live.
+x86_64 VZ host was available. Windows, STREAM opcode, cancel latency,
+guest memory, and restart/snapshot are also not verified live (the
+Linux/Firecracker transport was exercised live on 2026-12-20 in the
+laboratory — see vmicro's `docs/contract.md`).
 
 ## Agent as PID 1
 
@@ -74,19 +76,34 @@ suites, but it is no longer installed. BusyBox and its applet symlinks are
 removed so the image ships exactly one executable.
 
 vmagent reads and writes protocol frames on `/dev/console` through
-stdin/stdout (default mode). On linux it also has `--vsock [port]` (default
-port 1024): the same framed protocol over an AF_VSOCK connection dialed to
-the host (CID 2) — the transport for the macOS VZ runtime, whose helper
-bridges guest vsock port 1024 to an AF_UNIX socket on the host. Booting the
-image in vsock mode means `init=/vmagent --vsock` on the kernel cmdline
-(hvc0 console and virtio-socket are independent devices; nothing else on
-the command line changes). While `--vsock` is active the console is
-diagnostics-out only (the helper mirrors it to its stderr) — console stdio
-is not served in parallel; if the host listener is unreachable after the
-bounded retry budget (250ms interval, ~30s — pre-listener refusals are
-expected because the helper arms its listener after VM start), vmagent
-logs to stderr and serves the console for the rest of its lifetime instead
-of exiting (it is PID 1). `--listen <path>` for an AF_UNIX listener is
+stdin/stdout (default mode). On linux it also has two AF_VSOCK modes
+carrying the same framed protocol; they differ in who dials — and in
+connection-error policy (dial: a fatal frame error ends that stream
+fail-closed — the process exits non-zero unless it is PID 1, which parks
+instead; listen: the connection is dropped and the next accepted).
+`--vsock [port]` (default port 1024) dials the host (CID 2) — the
+transport for the macOS VZ runtime, whose helper bridges guest vsock port
+1024 to an AF_UNIX socket on the host. `--vsock-listen [port]` (default
+port 1024) instead listens on the guest vsock port for host-initiated
+connections — the transport for the Firecracker runtime, whose host side
+connects to the vsock UDS the VMM exposes, writes the text line
+`connect <port>\n`, reads `OK <local_port>\n`, and from then on exchanges
+raw bytes, so the guest must listen. The listener
+binds `VMADDR_CID_ANY` and therefore answers on whichever CID the guest
+was allocated. The agent's framed RPC protocol is identical in both modes. Booting
+the image in vsock mode means `init=/vmagent --vsock` (VZ) or
+`init=/vmagent --vsock-listen` (Firecracker) on the kernel cmdline (hvc0
+console and virtio-socket are independent devices; nothing else on the
+command line changes). While a vsock mode is active the console is
+diagnostics-out only — console stdio is not served in parallel (the VZ
+helper mirrors it to its stderr). Neither mode lets the agent exit on a
+transport problem (it is PID 1): if the `--vsock` host listener is
+unreachable after the bounded retry budget (250ms interval, ~30s —
+pre-listener refusals are expected because the helper arms its listener
+after VM start), or if `--vsock-listen` cannot bind or listen (port in
+use, vsock unsupported in the guest), vmagent logs to stderr and serves
+the console for the rest of its lifetime instead of exiting.
+`--listen <path>` for an AF_UNIX listener is
 supported but unused by this image (handy for host-side tests). Running as
 PID 1 it also performs the minimal runtime setup the retired init script
 used to do, best-effort with failures logged to stderr but never fatal:
@@ -97,6 +114,17 @@ used to do, best-effort with failures logged to stderr but never fatal:
   controller is usable;
 - kills all child process groups and exits 0 on SIGTERM;
 - reaps reparented grandchildren (zombie reaper).
+
+If no transport is available — every dial or bind failed, or the serving
+loop ended — the agent logs one line (`vmagent: <transport> ended
+(<reason>); PID 1 stays up, the host decides`) and parks in a one-second
+sleep loop: a PID-1 agent ends only through its SIGTERM handler, and the
+host's readiness timeout decides when the VM goes away. The PID-1 mounts
+also set one image requirement: on a read-only rootfs the empty
+directories `/dev`, `/proc`, `/sys` and `/workspace` must exist in the
+image, because the agent mounts devtmpfs, proc and sys itself and cannot
+create mount points it cannot write to, and it creates `/workspace` the
+same way before mounting the `/dev/vdb` workspace disk.
 
 It has no network interface or network configuration, and the image provides
 no shell login or shell access. COPY_IN creates `/workspace` on first use;
@@ -141,3 +169,51 @@ target is not installed, it builds a native binary and installs it only if
 the build host's architecture matches the requested image architecture; a
 cross-architecture image without the musl target is refused with a clear
 prerequisite error (fail-closed — no silent mismatched-arch images).
+
+## End-to-end bundle
+
+The official micro image is deliberately agent-only: exactly one executable
+(`/vmagent` as PID 1), no shell and no `printf`. The consumer runbook's
+documented end-to-end marker recipe (`vmcrate project exec … -- printf
+"e2e-%s\n" "$NONCE"`) therefore cannot run on it.
+`guest/micro/make-e2e-bundle.sh` builds a bundle that can answer the marker:
+it copies an official guest bundle (`vmlinux` + `rootfs.ext4`) into a NEW
+output directory, extracts `bin/busybox.static` from a pinned Alpine
+`busybox-static` APK, verifies every digest, writes the binary into the
+copied rootfs as `/busybox` (mode 0100755), ensures the rootfs copy carries
+the guest mount-point directories `/dev`, `/proc`, `/sys`, `/run`, `/tmp`
+and `/workspace` (the Firecracker provider mounts the rootfs read-only, so
+the agent as PID 1 cannot create them: each missing directory is created
+with debugfs, mode 0755, owned by root, and existing ones are left
+untouched), checks the inode with
+`debugfs stat /busybox` and runs `e2fsck -fn`. Every digest is required,
+unset and `PLACEHOLDER` values are refused, nothing is downloaded, the
+source bundle is never written and an existing output directory is never
+overwritten. The result is a **disposable end-to-end test image, not a
+released image**.
+
+```sh
+E2FSPROGS_SBIN=/opt/homebrew/opt/e2fsprogs/sbin \
+bash guest/micro/make-e2e-bundle.sh \
+  --from <official bundle dir> \
+  --busybox-apk <busybox-static-*.apk> \
+  --out <new dir> \
+  --kernel-sha256 <64 hex> --rootfs-sha256 <64 hex> --busybox-sha256 <64 hex>
+```
+
+The output directory contains `vmlinux`, `rootfs.ext4` and `E2E-BUNDLE.txt`
+(the kernel and rootfs SHA-256 of the output, the busybox SHA-256, the APK
+name, the date and the disposable-image sentence); the same values are
+printed on stdout. The canonical bundle digest is what
+`vmicro image add --path <dir>` computes — this script does not compute it.
+`debugfs`/`e2fsck` are looked up in `$E2FSPROGS_SBIN`, then `$PATH`. Note:
+`debugfs` stamps the injected inode (and the superblock write time) with the
+wall clock, so the output `rootfs.ext4` digest is reproducible only up to
+that injection timestamp; two runs from the same inputs differ in those few
+metadata bytes. The self-test covers every refusal and one happy path built
+from fake inputs (it skips the happy path when the e2fsprogs tools are not
+installed):
+
+```sh
+bash guest/micro/test-make-e2e-bundle.sh
+```

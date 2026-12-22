@@ -1,5 +1,11 @@
 import Foundation
 
+public enum HelperCapabilities {
+    public static func json() -> String {
+        #"{"schema_version":1,"owner_generation":true,"process_identity":true,"disk_id":true,"intent":true}"#
+    }
+}
+
 /// Errors surfaced by the helper. Exit-code mapping lives in `ExitCode`:
 /// usage and spec errors are the caller's input and exit `2`; every other
 /// failure exits `1`.
@@ -7,10 +13,16 @@ public enum HelperError: Error, CustomStringConvertible {
     case usage(String)
     case invalidSpec(String)
     case runtime(String)
+    /// The registry provably has no such instance (a missing record file).
+    /// Absence is distinct from an unreadable record: stop treats absence
+    /// as idempotent success, while a read failure preserves the record for
+    /// reconciliation.
+    case absent(String)
 
     public var description: String {
         switch self {
-        case .usage(let message), .invalidSpec(let message), .runtime(let message):
+        case .usage(let message), .invalidSpec(let message), .runtime(let message),
+            .absent(let message):
             message
         }
     }
@@ -32,6 +44,7 @@ public enum ExitCode {
     public static func code(for error: Error) -> Int32 {
         switch error {
         case HelperError.usage, HelperError.invalidSpec: usage
+        case HelperError.absent: unknownInstance
         default: generic
         }
     }
@@ -54,6 +67,10 @@ public enum ExitCode {
 /// }
 /// ```
 public struct SpawnSpec: Decodable {
+    /// `create` may materialize a fresh overlay; `resume` only reattaches a
+    /// previously recorded disk and never clones a replacement.
+    public let intent: String?
+    public var resolvedIntent: String { intent ?? "create" }
     /// Guest kernel image (required).
     public let kernel: String
     /// Optional initramfs mapped before boot.
@@ -77,6 +94,20 @@ public struct SpawnSpec: Decodable {
     public let vsock_socket: String?
     /// Guest vsock port the helper listens on. Optional; fixed default 1024.
     public let vsock_port_id: UInt32?
+    /// Optional orchestrator run identifier persisted with the instance.
+    public let owner_run_id: String?
+    /// Optional caller-owned generation token. Create allocates one when
+    /// omitted; implicit standalone resume preserves the last proven value.
+    public let generation: String?
+    public let attempt_id: String?
+    /// Optional expected identity for the prior writable disk on resume.
+    public let expected_disk_id: String?
+    /// Optional pinned digest of the booted base image.
+    public let image_digest: String?
+    /// Explicit network additions are rejected: the project profile has no NIC.
+    public let network_enabled: Bool?
+    /// Explicit host port forwarding is outside the strict project profile.
+    public let port_forwards: [Int]?
 
     /// The vsock port bridged to the AF_UNIX socket unless the spec
     /// overrides it. Documented in docs/vz-helper.md.
@@ -85,6 +116,25 @@ public struct SpawnSpec: Decodable {
 
 extension SpawnSpec {
     public func validate() throws {
+        guard resolvedIntent == "create" || resolvedIntent == "resume" else {
+            throw HelperError.invalidSpec("intent must be create or resume")
+        }
+        if resolvedIntent == "resume" && (overlay == nil || expected_disk_id == nil) {
+            throw HelperError.invalidSpec("resume requires the previous disk and its expected disk_id")
+        }
+        if network_enabled == true {
+            throw HelperError.invalidSpec("network devices are forbidden by the strict project profile")
+        }
+        if let port_forwards, !port_forwards.isEmpty {
+            throw HelperError.invalidSpec("port forwards are forbidden by the strict project profile")
+        }
+        if let expected_disk_id {
+            guard expected_disk_id.count == 32,
+                expected_disk_id.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else {
+                throw HelperError.invalidSpec("disk_id must be 32 lowercase hexadecimal characters")
+            }
+        }
+        if let attempt_id { guard attempt_id.count == 32, attempt_id.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102) }) else { throw HelperError.invalidSpec("attempt_id must be 32 hexadecimal characters") } }
         guard cpu > 0 else {
             throw HelperError.invalidSpec("cpu must be positive")
         }
@@ -106,6 +156,15 @@ extension SpawnSpec {
         }
         if let name {
             try Self.validateInstanceName(name)
+        }
+        if let owner_run_id { try Self.validateInstanceName(owner_run_id) }
+        if let generation {
+            guard !generation.isEmpty, generation.utf8.count <= 64,
+                generation.utf8.allSatisfy({ b in
+                    (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+                }) else {
+                throw HelperError.invalidSpec("generation must be 1-64 hexadecimal characters")
+            }
         }
     }
 
@@ -131,7 +190,9 @@ extension SpawnSpec {
     /// Instance names must match the vmicro registry rules exactly
     /// (crates/vmicro/src/main.rs): 1-128 ASCII letters/digits/`-`/`_`/`.`,
     /// excluding `.` and `..`.
-    public static func validateInstanceName(_ name: String) throws {        if name.isEmpty || name.utf8.count > 128 || name == "." || name == ".." {
+    public static func validateInstanceName(_ name: String) throws {
+        if ["locks", "receipts", "images", "reservations", "terminals"].contains(name.lowercased()) { throw HelperError.invalidSpec("reserved instance name: \(name)") }
+        if name.isEmpty || name.utf8.count > 128 || name == "." || name == ".." {
             throw HelperError.invalidSpec("invalid instance name: \(name)")
         }
         let ascii = name.utf8.allSatisfy { b in
@@ -163,6 +224,11 @@ public struct ResolvedSpawn {
     public let bootDiskReadOnly: Bool
     /// State directory for this instance (`<root>/<name>`).
     public let instanceDir: String
+    /// Opaque generation this spawn owns. The name reservation, the
+    /// registry record, and every teardown decision are keyed by it, so a
+    /// late cleanup of an older generation never touches a newer one.
+    public let generation: String
+    public let reservation: SpawnReservation
 }
 
 /// Resolves validated specs against the environment (state root, defaults).
@@ -171,15 +237,33 @@ public enum SpawnResolver {
         try spec.validate()
 
         let root = StateStore.stateRoot()
-        let name: String
-        if let provided = spec.name {
-            name = provided
-            if StateStore.instanceExists(name) {
-                throw HelperError.runtime("instance already exists: \(name)")
+        // Allocate the mutable disk identity before any clone. Resume
+        // instead carries the caller's expected durable disk identity.
+        let resuming = spec.resolvedIntent == "resume"
+        let generation: String? = resuming ? spec.generation : spec.generation ?? StateStore.freshGeneration()
+        if resuming {
+            guard let name = spec.name, spec.attempt_id != nil,
+                spec.owner_run_id == nil || generation != nil,
+                spec.overlay == StateStore.instanceDir(root: root, name: name).appendingPathComponent("overlay.img").path else {
+                throw HelperError.invalidSpec("resume requires its named overlay, a fresh attempt and its owner binding")
             }
-        } else {
-            name = try generateName { candidate in !StateStore.instanceExists(candidate) }
         }
+        let diskID = resuming ? spec.expected_disk_id
+            : (spec.overlay == nil ? nil : StateStore.newOpaqueID())
+        let reservation: SpawnReservation
+        if let provided = spec.name {
+            reservation = try StateStore.reserve(
+                name: provided, generation: generation, ownerRunID: spec.owner_run_id,
+                attemptID: spec.attempt_id, diskID: diskID, resuming: resuming
+            )
+        } else {
+            guard let generation else { throw HelperError.invalidSpec("resume requires its exact named instance") }
+            reservation = try generateAndReserve(
+                generation: generation, ownerRunID: spec.owner_run_id,
+                attemptID: spec.attempt_id, diskID: diskID, resuming: resuming
+            )
+        }
+        let name = reservation.name
         let socketPath = spec.vsock_socket ?? StateStore.instanceDir(root: root, name: name)
             .appendingPathComponent("relay.sock").path
         let bootDisk = spec.overlay ?? spec.rootfs
@@ -190,15 +274,28 @@ public enum SpawnResolver {
             vsockPort: spec.vsock_port_id ?? SpawnSpec.defaultVsockPort,
             bootDisk: bootDisk,
             bootDiskReadOnly: spec.overlay == nil,
-            instanceDir: StateStore.instanceDir(root: root, name: name).path
+            instanceDir: StateStore.instanceDir(root: root, name: name).path,
+            generation: reservation.generation, reservation: reservation
         )
     }
 
-    /// `vz-` + 12 random hex digits, retried on registry collisions.
-    static func generateName(isFree: (String) -> Bool) throws -> String {
+    /// `vz-` + 12 random hex digits; the exclusive reservation decides
+    /// ownership, so a losing concurrent candidate simply retries.
+    static func generateAndReserve(
+        generation: String, ownerRunID: String?, attemptID: String?, diskID: String?, resuming: Bool
+    ) throws -> SpawnReservation {
         for _ in 0..<8 {
             let candidate = "vz-\(String(format: "%06llx%06llx", UInt64.random(in: 0...0xFFFFFF), UInt64.random(in: 0...0xFFFFFF)))"
-            if isFree(candidate) { return candidate }
+            do {
+                return try StateStore.reserve(
+                    name: candidate, generation: generation, ownerRunID: ownerRunID,
+                    attemptID: attemptID, diskID: diskID, resuming: resuming
+                )
+            } catch {
+                // Another client won this candidate between the read and
+                // the exclusive create: try the next one.
+                continue
+            }
         }
         throw HelperError.runtime("could not generate a free instance name")
     }

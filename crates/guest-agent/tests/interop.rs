@@ -9,6 +9,7 @@
 #![cfg(unix)]
 
 use micro_rpc::{ExecLimits, SerialRpcClient, UnixSocketDialer};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +20,7 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 struct VmAgent {
     child: Child,
     root: PathBuf,
+    stderr_path: PathBuf,
 }
 
 impl VmAgent {
@@ -33,6 +35,9 @@ impl VmAgent {
         ));
         std::fs::create_dir_all(&root).unwrap();
         let socket = root.join("vmagent.sock");
+        let _ = std::fs::remove_file(&socket);
+        let stderr_path = root.join("vmagent.stderr");
+        let stderr = std::fs::File::create(&stderr_path).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_vmagent"))
             .arg("--listen")
             .arg(&socket)
@@ -40,17 +45,61 @@ impl VmAgent {
             .arg(root.join("workspace"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr))
             .spawn()
             .expect("spawn the native vmagent build");
-        let agent = Self { child, root };
-        for _ in 0..200 {
-            if socket.exists() {
-                return agent;
+        let mut agent = Self {
+            child,
+            root,
+            stderr_path,
+        };
+        // bind can publish the socket before listen. Keep the existing
+        // startup budget and retry only the readiness PING during that gap.
+        let probe = agent.client();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(Some(status)) = agent.child.try_wait() {
+                panic!(
+                    "vmagent exited ({status}) before serving {}:\n{}",
+                    socket.display(),
+                    agent.stderr_tail()
+                );
             }
-            std::thread::sleep(Duration::from_millis(10));
+            match probe.probe(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Ok(()) => return agent,
+                Err(error)
+                    if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                        )
+                    }) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(
+                        Duration::from_millis(10)
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                }
+                Err(error) => panic!(
+                    "vmagent did not answer PING on {}: {error}:\n{}",
+                    socket.display(),
+                    agent.stderr_tail()
+                ),
+            }
         }
-        panic!("vmagent socket did not appear")
+    }
+
+    fn stderr_tail(&self) -> String {
+        let text = std::fs::read_to_string(&self.stderr_path)
+            .unwrap_or_else(|error| format!("<could not read stderr: {error}>"));
+        text.lines()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn socket(&self) -> PathBuf {
@@ -108,9 +157,31 @@ fn vmagent_v2_client_interop() {
     let agent = VmAgent::start();
     let rpc = agent.client();
 
-    // Versioned PING: the feature mask is identical to the python relay's.
-    assert_eq!(rpc.probe_features(Duration::from_secs(2)).unwrap(), 0x0d);
+    // Versioned PING reports the capabilities of this vmagent build.
+    assert_eq!(
+        rpc.probe_features(Duration::from_secs(2)).unwrap(),
+        guest_agent::OP_FEATURES
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(guest_agent::OP_FEATURES, 0x3d);
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(guest_agent::OP_FEATURES, 0x0d);
     rpc.probe(Duration::from_secs(2)).unwrap();
+
+    let stats = rpc.guest_stats(Duration::from_secs(2)).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let sample = stats.expect("Linux vmagent advertises guest stats");
+        assert!(
+            sample
+                .cpu_ticks
+                .is_some_and(|(total, busy)| total > 0 && busy <= total)
+        );
+        assert!(sample.uptime_ms.is_some());
+        assert!(sample.mem_total_bytes.is_some_and(|bytes| bytes > 0));
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(stats.is_none());
 
     // EXEC: binary stdin round trip and exit codes.
     let input: Vec<u8> = (0..=255).cycle().take(8192).collect();

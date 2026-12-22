@@ -1,0 +1,322 @@
+//! Durable purge preparation, exact cleanup and completion evidence.
+
+use crate::purge_history::{
+    DirectoryIdentity, HistoryScope, JournalRecord, PurgeBinding, PurgePhase, PurgeStamp, SCHEMA,
+    invalid_journal, open_at, open_directory_at,
+};
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+enum JournalState<'a> {
+    NoCheckpoint,
+    Prepared(&'a PurgeStamp),
+    Completed(&'a PurgeStamp),
+}
+
+#[derive(Clone, Copy)]
+#[cfg(test)]
+enum DirectoryObservation {
+    Present(DirectoryIdentity),
+    Absent,
+}
+
+#[derive(Clone, Copy)]
+#[cfg(test)]
+pub(crate) enum DiskObservation<'a> {
+    Recorded(&'a str),
+    Missing,
+    Unknown,
+}
+
+/// Must be gathered independently after locking, never from the request or
+/// the journal. A current stop means the exact latest, confirmed stop receipt
+/// (including any required flush), no marker and no pending spawn. Any
+/// unverified input leaves current_stop as None.
+#[cfg(test)]
+pub(crate) struct PurgeObservation<'a> {
+    pub(crate) current_stop: Option<&'a PurgeBinding>,
+    pub(crate) disk: DiskObservation<'a>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+#[cfg(test)]
+pub(crate) enum PurgeRefusal {
+    StopNotProved,
+    BindingMismatch,
+    RootChanged,
+    DirectoryChanged,
+    DirectoryMissing,
+    DiskNotProved,
+    DiskMismatch,
+    SlotReappeared,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+#[cfg(test)]
+enum CheckpointStep {
+    WritePrepared(PurgeStamp),
+    RetainPrepared,
+    WriteCompleted,
+    RetainCompleted,
+}
+
+#[cfg(test)]
+fn next_checkpoint(
+    expected: &PurgeBinding,
+    observation: PurgeObservation<'_>,
+    state_root: DirectoryIdentity,
+    directory: DirectoryObservation,
+    journal: JournalState<'_>,
+) -> Result<CheckpointStep, PurgeRefusal> {
+    match observation.current_stop {
+        None => return Err(PurgeRefusal::StopNotProved),
+        Some(current) if current != expected => return Err(PurgeRefusal::BindingMismatch),
+        Some(_) => {}
+    }
+    let saved = match journal {
+        JournalState::NoCheckpoint => None,
+        JournalState::Prepared(stamp) | JournalState::Completed(stamp) => Some(stamp),
+    };
+    if let Some(stamp) = saved {
+        if &stamp.binding != expected {
+            return Err(PurgeRefusal::BindingMismatch);
+        }
+        if stamp.state_root != state_root {
+            return Err(PurgeRefusal::RootChanged);
+        }
+    }
+    match directory {
+        DirectoryObservation::Present(directory) => {
+            if matches!(journal, JournalState::Completed(_)) {
+                return Err(PurgeRefusal::SlotReappeared);
+            }
+            if directory.device != state_root.device
+                || saved.is_some_and(|stamp| stamp.directory != directory)
+            {
+                return Err(PurgeRefusal::DirectoryChanged);
+            }
+            match observation.disk {
+                DiskObservation::Recorded(observed) if observed == expected.disk_id => {}
+                DiskObservation::Recorded(_) => return Err(PurgeRefusal::DiskMismatch),
+                DiskObservation::Missing if saved.is_some() => {}
+                DiskObservation::Unknown | DiskObservation::Missing => {
+                    return Err(PurgeRefusal::DiskNotProved);
+                }
+            }
+            if saved.is_some() {
+                // This does not skip the future per-file identity/allowlist checks.
+                return Ok(CheckpointStep::RetainPrepared);
+            }
+            Ok(CheckpointStep::WritePrepared(PurgeStamp {
+                binding: expected.clone(),
+                state_root,
+                directory,
+            }))
+        }
+        DirectoryObservation::Absent => {
+            if !matches!(observation.disk, DiskObservation::Missing) {
+                return Err(PurgeRefusal::DiskNotProved);
+            }
+            match journal {
+                JournalState::NoCheckpoint => Err(PurgeRefusal::DirectoryMissing),
+                JournalState::Prepared(_) => Ok(CheckpointStep::WriteCompleted),
+                JournalState::Completed(_) => Ok(CheckpointStep::RetainCompleted),
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+#[cfg(test)]
+pub(crate) enum PurgeJournalError {
+    Refused(PurgeRefusal),
+    Storage(io::Error),
+}
+
+#[cfg(test)]
+impl From<io::Error> for PurgeJournalError {
+    fn from(error: io::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(test)]
+enum SyncPoint {
+    Payload(PurgePhase),
+    ReceiptScope,
+    ReceiptNamespace,
+    StateRoot,
+    AbsentSlotParent,
+}
+
+/// The scope uses the same permanent lock inode as Rust and Swift lifecycle
+/// operations; it is not a second mutex. The journal cannot outlive that guard.
+/// A modern stop must already have created `receipts/<name>`; no legacy
+/// fallback.
+pub(crate) struct LockedPurgeJournal(HistoryScope);
+
+impl LockedPurgeJournal {
+    pub(crate) fn lock(state_root: &Path, name: &str) -> io::Result<Self> {
+        HistoryScope::open(state_root, name, libc::LOCK_EX).map(Self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoint(
+        &mut self,
+        expected: &PurgeBinding,
+        observation: PurgeObservation<'_>,
+    ) -> Result<PurgePhase, PurgeJournalError> {
+        self.checkpoint_with(expected, observation, |file, _| file.sync_all())
+    }
+
+    #[cfg(test)]
+    fn checkpoint_with(
+        &mut self,
+        expected: &PurgeBinding,
+        observation: PurgeObservation<'_>,
+        mut sync: impl FnMut(&File, SyncPoint) -> io::Result<()>,
+    ) -> Result<PurgePhase, PurgeJournalError> {
+        let name = self.0.name.to_str().map_err(io::Error::other)?;
+        expected.validate(name, &expected.generation)?;
+        self.0.require_no_singleton()?;
+        let prepared = self
+            .0
+            .read_checkpoint(PurgePhase::Prepared, name, &expected.generation)?;
+        let completed =
+            self.0
+                .read_checkpoint(PurgePhase::Completed, name, &expected.generation)?;
+        let state = match (&prepared, &completed) {
+            (None, None) => JournalState::NoCheckpoint,
+            (Some(prepared), None) => JournalState::Prepared(&prepared.record.stamp),
+            (Some(prepared), Some(completed))
+                if prepared.record.stamp == completed.record.stamp =>
+            {
+                JournalState::Completed(&completed.record.stamp)
+            }
+            _ => return Err(invalid_journal("completion without the exact preparation").into()),
+        };
+        let directory = match open_directory_at(&self.0.state_root, &self.0.name) {
+            Ok(directory) => {
+                DirectoryObservation::Present(DirectoryIdentity::from_handle(&directory)?)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => DirectoryObservation::Absent,
+            Err(error) => return Err(error.into()),
+        };
+        let step = next_checkpoint(
+            expected,
+            observation,
+            DirectoryIdentity::from_handle(&self.0.state_root)?,
+            directory,
+            state,
+        )
+        .map_err(PurgeJournalError::Refused)?;
+        if let CheckpointStep::WritePrepared(stamp) = step {
+            self.publish(PurgePhase::Prepared, &stamp, &mut sync)?;
+            return Ok(PurgePhase::Prepared);
+        }
+        let prepared = prepared.ok_or_else(|| invalid_journal("preparation disappeared"))?;
+        // An earlier write can be visible before the containing directories
+        // have synced. Re-prove durability from the already decoded handle.
+        sync(&prepared.file, SyncPoint::Payload(PurgePhase::Prepared))?;
+        self.sync_parents(&mut sync)?;
+        match step {
+            CheckpointStep::RetainPrepared => Ok(PurgePhase::Prepared),
+            CheckpointStep::WriteCompleted => {
+                sync(&self.0.state_root, SyncPoint::AbsentSlotParent)?;
+                self.publish(PurgePhase::Completed, &prepared.record.stamp, &mut sync)?;
+                Ok(PurgePhase::Completed)
+            }
+            CheckpointStep::RetainCompleted => {
+                let completed =
+                    completed.ok_or_else(|| invalid_journal("completion disappeared"))?;
+                sync(&completed.file, SyncPoint::Payload(PurgePhase::Completed))?;
+                self.sync_parents(&mut sync)?;
+                Ok(PurgePhase::Completed)
+            }
+            CheckpointStep::WritePrepared(_) => unreachable!("returned above"),
+        }
+    }
+
+    #[cfg(test)]
+    fn publish(
+        &self,
+        phase: PurgePhase,
+        stamp: &PurgeStamp,
+        sync: &mut impl FnMut(&File, SyncPoint) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let destination = phase.file_name(&stamp.binding.generation)?;
+        let bytes = serde_json::to_vec(&JournalRecord {
+            schema: SCHEMA,
+            phase,
+            context: self.0.context,
+            stamp: stamp.clone(),
+        })
+        .map_err(invalid_journal)?;
+        // The counter also separates retry staging files for the same PID; an
+        // abandoned stage is never read or swept as lifecycle evidence.
+        let (stage, mut file) = (0..8)
+            .find_map(|_| {
+                let serial = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+                let stage = CString::new(format!(".purge-stage-{}-{serial}", std::process::id()))
+                    .expect("ASCII staging name");
+                match open_at(
+                    &self.0.scope,
+                    &stage,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+                    0o600,
+                ) {
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                    result => Some(result.map(|file| (stage, file))),
+                }
+            })
+            .ok_or_else(|| invalid_journal("no purge staging name available"))??;
+        let fd = self.0.scope.as_raw_fd();
+        let published = (|| {
+            file.write_all(&bytes)?;
+            sync(&file, SyncPoint::Payload(phase))?;
+            // Same-directory link never replaces a visible checkpoint.
+            if unsafe { libc::linkat(fd, stage.as_ptr(), fd, destination.as_ptr(), 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        // The only unlink in the journal is its own exclusive temporary file.
+        let unlinked = unsafe { libc::unlinkat(fd, stage.as_ptr(), 0) };
+        let unlink_error = (unlinked != 0).then(io::Error::last_os_error);
+        published?;
+        if let Some(error) = unlink_error {
+            return Err(error);
+        }
+        self.sync_parents(sync)
+    }
+
+    #[cfg(test)]
+    fn sync_parents(
+        &self,
+        sync: &mut impl FnMut(&File, SyncPoint) -> io::Result<()>,
+    ) -> io::Result<()> {
+        sync(&self.0.scope, SyncPoint::ReceiptScope)?;
+        sync(&self.0.receipts, SyncPoint::ReceiptNamespace)?;
+        sync(&self.0.state_root, SyncPoint::StateRoot)
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(target_os = "macos")]
+mod transaction;
+
+#[cfg(target_os = "macos")]
+pub(crate) use transaction::{
+    acknowledge_completed, execute, recreation_evidence,
+    retirement_record_under_held_lifecycle_lock, retry,
+};

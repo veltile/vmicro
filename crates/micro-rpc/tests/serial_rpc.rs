@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 use micro_rpc::{ExecLimits, SerialRpcClient, UnixSocketDialer};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -76,24 +77,8 @@ impl FakeRpc {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let worker_stop = stop.clone();
         let worker_requests = requests.clone();
-        let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
         let worker = std::thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
-            loop {
-                if worker_stop.load(Ordering::Acquire) {
-                    return;
-                }
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let reply = script.lock().unwrap().pop_front().unwrap_or(Reply::Silence);
-                        handle_connection(stream, reply, &worker_requests, &worker_stop);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => return,
-                }
-            }
+            serve_connections(&listener, script.into(), &worker_requests, &worker_stop);
         });
         Self {
             socket,
@@ -115,6 +100,27 @@ impl Drop for FakeRpc {
             let _ = worker.join();
         }
         let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+fn serve_connections(
+    listener: &UnixListener,
+    mut script: VecDeque<Reply>,
+    requests: &Mutex<Vec<RequestRecord>>,
+    stop: &AtomicBool,
+) {
+    listener.set_nonblocking(true).unwrap();
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let reply = script.pop_front().unwrap_or(Reply::Silence);
+                handle_connection(stream, reply, requests, stop);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return,
+        }
     }
 }
 
