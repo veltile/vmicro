@@ -393,41 +393,52 @@ fn native_agent_parses_usage_and_flags_fail_closed() {
 
 #[test]
 fn native_agent_vsock_listen_usage_conflicts_fail_closed() {
-    // --vsock-listen shares the --vsock option grammar and the transport
-    // conflict rules: an invalid port is a usage error, --stdio plus the
-    // transport flag is a usage error, and off linux the mode itself is
-    // refused up front. Every case here exits 2 BEFORE the mode can bind
-    // or serve — that is also what makes the suite safe on a linux host,
-    // where a well-formed --vsock-listen run would listen forever.
-    for bad in [
-        vec!["--vsock-listen", "abc"],
-        vec!["--vsock-listen", "0"],
-        vec!["--vsock-listen", "--stdio"],
-        vec!["--stdio", "--vsock-listen", "2048"],
-    ] {
-        let status = Command::new(env!("CARGO_BIN_EXE_vmagent"))
-            .args(&bad)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(2), "{bad:?}");
+    // Neither vsock mode may consume the next flag as an optional port.
+    // Invalid combinations must refuse before a socket can bind or dial.
+    for option in ["--vsock", "--vsock-listen"] {
+        for (bad, diagnostic) in [
+            (vec![option, "abc"], "not a decimal u32"),
+            (vec![option, "0"], "port 0"),
+            (vec![option, "--stdio"], "cannot be combined"),
+            (vec!["--stdio", option], "cannot be combined"),
+            (vec!["--stdio", option, "2048"], "cannot be combined"),
+            (vec![option, "--unknown"], "unrecognized argument"),
+        ] {
+            assert_vsock_usage_refusal(&bad, diagnostic);
+        }
     }
-    // The bare flag parses to the default port, so on linux it would bind
-    // and serve; off linux it is the unsupported-host refusal. Gate it to
-    // the hosts where it exits instead of serving.
     #[cfg(not(target_os = "linux"))]
-    {
-        let status = Command::new(env!("CARGO_BIN_EXE_vmagent"))
-            .arg("--vsock-listen")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(2));
+    assert_vsock_usage_refusal(&["--vsock-listen"], "");
+}
+
+fn assert_vsock_usage_refusal(args: &[&str], diagnostic: &str) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vmagent"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            // Only the test-owned subprocess can be running here; do not
+            // leave a listener or a connection retry behind on regression.
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("expected a prompt usage refusal: {args:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
+    let output = child.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{args:?}: {error}");
+    let diagnostic = if cfg!(target_os = "linux") {
+        diagnostic
+    } else {
+        "requires a linux guest"
+    };
+    assert!(error.contains(diagnostic), "{args:?}: {error}");
 }
 
 #[test]

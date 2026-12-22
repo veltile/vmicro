@@ -23,7 +23,7 @@
 # the all-host floor.
 lib:guest_agent 22                         # real 22 on macos-aarch64 — the all-host floor (vsock 11 of 14 + pid1 6 + hypervsock 3 + stats 1 + forward 1)
 lib:guest_agent 24 linux-x86_64            # derived linux-x86_64 floor: 24 (22 minus the 1 #[cfg(not(target_os = "linux"))] test in src/vsock.rs, plus its 3 #[cfg(target_os = "linux")] tests; all other unit-test fns are ungated under #[cfg(test)] mods)
-bin:vmagent 0 none                         # binary harness has no #[cfg(test)] code: 0 unit tests by design; tagged `none` so it is registered but never required
+bin:vmagent 1                              # optional vsock port parsing leaves the next flag to the CLI
 test:handler 16                            # real 16 on macos-aarch64; derived: 17 on linux-x86_64 (one #[cfg(target_os = "linux")] test)
 test:interop 1                             # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates; drives the native vmagent build)
 test:stdio_native 11                       # real 11 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] file gate; all 11 #[test] fns ungated — one inner #[cfg(not(target_os = "linux"))] block gate removes no test)

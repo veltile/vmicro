@@ -73,6 +73,19 @@ enum Transport {
     Listen(PathBuf),
 }
 
+/// The next flag is not part of the optional port argument. Preserve it
+/// for the outer parser so a conflict or an unknown option still refuses
+/// before a transport can start.
+fn take_vsock_port(
+    args: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>,
+) -> Result<u32, String> {
+    let port = match args.peek() {
+        Some(next) if !next.as_encoded_bytes().starts_with(b"-") => args.next(),
+        _ => None,
+    };
+    vsock::parse_optional_port(port.as_deref())
+}
+
 fn main() -> ExitCode {
     // Snapshot where parsing begins: every usage end below decides from
     // this alone ([`usage_error`]/[`usage_help`] ->
@@ -87,7 +100,7 @@ fn main() -> ExitCode {
     let mut hyper_mode = false;
     let mut shutdown_attempt = None;
     let mut forwards = Vec::new();
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     while let Some(arg) = args.next() {
         let name = arg.to_string_lossy().into_owned();
         match name.as_str() {
@@ -172,7 +185,7 @@ fn main() -> ExitCode {
                 // Optional port: a following non-flag argument is the
                 // port; a flag (or end of argv) selects the default
                 // bridge port.
-                let port = match vsock::parse_optional_port(args.next().as_deref()) {
+                let port = match take_vsock_port(&mut args) {
                     Ok(port) => port,
                     Err(message) => {
                         return usage_error(
@@ -193,7 +206,7 @@ fn main() -> ExitCode {
                     );
                 }
                 // Optional port, parsed by the same rule as --vsock.
-                let port = match vsock::parse_optional_port(args.next().as_deref()) {
+                let port = match take_vsock_port(&mut args) {
                     Ok(port) => port,
                     Err(message) => {
                         return usage_error(
@@ -621,4 +634,32 @@ fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
     let _ = std::fs::remove_file(path);
     let _ = std::io::stderr().flush();
     transport_end("listen", format_args!("listener ended"), 0)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::take_vsock_port;
+    use guest_agent::vsock::DEFAULT_PORT;
+    use std::ffi::OsString;
+
+    #[test]
+    fn optional_vsock_port_consumes_only_a_port() {
+        for (tokens, port, following) in [
+            (&[][..], Some(DEFAULT_PORT), None),
+            (&["--stdio"][..], Some(DEFAULT_PORT), Some("--stdio")),
+            (&["--unknown"][..], Some(DEFAULT_PORT), Some("--unknown")),
+            (
+                &["--workspace", "dir"][..],
+                Some(DEFAULT_PORT),
+                Some("--workspace"),
+            ),
+            (&["2048", "--stdio"][..], Some(2048), Some("--stdio")),
+            (&["0", "--stdio"][..], None, Some("--stdio")),
+            (&["not-a-port"][..], None, None),
+        ] {
+            let mut args = tokens.iter().copied().map(OsString::from).peekable();
+            assert_eq!(take_vsock_port(&mut args).ok(), port, "{tokens:?}");
+            assert_eq!(args.next(), following.map(OsString::from), "{tokens:?}");
+        }
+    }
 }
