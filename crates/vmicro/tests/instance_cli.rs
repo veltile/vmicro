@@ -1100,6 +1100,49 @@ fn linux_stop_refuses_incomplete_native_records_before_signaling() {
             assert!(!state.join("shutdown-requests").exists());
         }
     }
+    let mut owned = base;
+    owned["owner_run_id"] = json!("run-1");
+    let marker_bytes = serde_json::to_vec(&owned).unwrap();
+    std::fs::write(&marker, &marker_bytes).unwrap();
+    let attempt = "0123456789abcdef0123456789abcdef";
+    for (extra, expected) in [
+        (vec![], "requires exact generation, attempt and owner"),
+        (
+            vec!["--attempt", attempt],
+            "requires exact generation, attempt and owner",
+        ),
+        (
+            vec!["--owner", "run-1"],
+            "requires exact generation, attempt and owner",
+        ),
+        (
+            vec!["--owner", "wrong-owner", "--attempt", attempt],
+            "owner mismatch",
+        ),
+    ] {
+        for flush in [false, true] {
+            let mut cli = Command::new(env!("CARGO_BIN_EXE_vmicro"));
+            cli.args(["stop", "--name", "demo", "--generation", "aaaa1111bbbb"])
+                .args(&extra)
+                .env("VMICRO_STATE_DIR", &state)
+                .env("VMICRO_CONFIG", state.join("missing-config.toml"))
+                .env("VMICRO_FC_BIN", state.join("firecracker"));
+            if flush {
+                cli.arg("--flush-guest");
+            }
+            let refused = cli.output().unwrap();
+            let diagnostic = String::from_utf8_lossy(&refused.stderr);
+            assert_eq!(refused.status.code(), Some(1), "{extra:?}: {diagnostic}");
+            assert!(diagnostic.contains(expected), "{extra:?}: {diagnostic}");
+            assert!(fixture.0.try_wait().unwrap().is_none());
+            assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
+            assert_eq!(std::fs::read(&disk).unwrap(), disk_bytes);
+            assert_eq!(std::fs::read(&reservation).unwrap(), reservation_bytes);
+            assert_eq!(std::fs::read(&socket).unwrap(), b"retained test artifact");
+            assert!(!state.join("receipts").exists());
+            assert!(!state.join("shutdown-requests").exists());
+        }
+    }
 }
 
 #[test]

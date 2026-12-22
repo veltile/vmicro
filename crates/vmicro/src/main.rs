@@ -3015,7 +3015,15 @@ fn admit_flush(
         return Err("runtime ownership does not match".into());
     }
     #[cfg(target_os = "linux")]
-    firecracker_stop_admission(name, &record, paths)?;
+    {
+        managed_firecracker_stop_policy(
+            record.owner_run_id.as_deref(),
+            generation,
+            attempt,
+            owner,
+        )?;
+        firecracker_stop_admission(name, &record, paths)?;
+    }
     Ok(record)
 }
 
@@ -6197,6 +6205,26 @@ mod tests {
             mismatched.contains("ownership does not match"),
             "{mismatched}"
         );
+        #[cfg(target_os = "linux")]
+        {
+            // An exactly bound standalone record still supports a Flush
+            // without an owner. The same request on an owned marker does not.
+            let ownerless =
+                admit_flush("demo", Some("aaaa1111bbbb"), None, None, &paths).unwrap_err();
+            assert!(
+                ownerless.contains("requires exact generation, attempt and owner"),
+                "{ownerless}"
+            );
+            let mut standalone = record(None);
+            standalone.owner_run_id = None;
+            std::fs::write(
+                state.join("demo/instance.json"),
+                serde_json::to_vec(&standalone).unwrap(),
+            )
+            .unwrap();
+            admit_flush("demo", Some("aaaa1111bbbb"), None, None, &paths)
+                .expect("an exact Linux standalone record needs no owner");
+        }
         // A claim-bound record requires generation, attempt, and owner.
         std::fs::write(
             state.join("demo").join("instance.json"),
