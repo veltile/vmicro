@@ -3014,6 +3014,8 @@ fn admit_flush(
     {
         return Err("runtime ownership does not match".into());
     }
+    #[cfg(target_os = "linux")]
+    firecracker_stop_admission(name, &record, paths)?;
     Ok(record)
 }
 
@@ -4423,6 +4425,8 @@ fn stop_unix(
             && current.owner_run_id == instance.owner_run_id
             && current.disk_id == instance.disk_id
             && current.spawn_claim_id == instance.spawn_claim_id
+            && current.transport == instance.transport
+            && current.vsock_cid == instance.vsock_cid
     };
     let firecracker_mode = {
         let _lock = match lock_instance_lifecycle(&paths.state_dir, name) {
@@ -4438,32 +4442,37 @@ fn stop_unix(
                     eprintln!("{error}; stop refused");
                     return 1;
                 }
-                match verify_process_identity(name, pid, &current) {
-                    Ok(true) =>
-                    {
-                        #[cfg(target_os = "linux")]
-                        if let Err(reason) = plan_provider_stop(instance, expected) {
-                            eprintln!("stop refused for instance {name}: {reason}");
-                            return 1;
-                        }
-                    }
-                    Ok(false) => {
-                        return finish_confirmed_dead(
-                            name,
-                            dir,
-                            &current,
-                            paths,
-                            StopFinalization {
-                                options,
-                                firecracker_stop_mode: None,
-                                held: &_lock,
-                            },
-                        );
-                    }
+                let live = match verify_process_identity(name, pid, &current) {
+                    Ok(live) => live,
                     Err(msg) => {
                         eprintln!("{msg} (before shutdown signal)");
                         return 1;
                     }
+                };
+                #[cfg(target_os = "linux")]
+                if let Err(reason) = firecracker_stop_admission(name, &current, paths) {
+                    eprintln!(
+                        "stop refused for instance {name}: {reason}; preserving record and reservation"
+                    );
+                    return 1;
+                }
+                if !live {
+                    return finish_confirmed_dead(
+                        name,
+                        dir,
+                        &current,
+                        paths,
+                        StopFinalization {
+                            options,
+                            firecracker_stop_mode: None,
+                            held: &_lock,
+                        },
+                    );
+                }
+                #[cfg(target_os = "linux")]
+                if let Err(reason) = plan_provider_stop(&current, expected) {
+                    eprintln!("stop refused for instance {name}: {reason}");
+                    return 1;
                 }
             }
             Err(error) if error.starts_with("unknown instance:") && process_confirmed_dead(pid) => {
@@ -4506,7 +4515,18 @@ fn stop_unix(
                 }
             }
         } else {
-            let _ = request_unix_stop(pid, false, signal);
+            // Admission may read disk metadata. Re-derive the process
+            // identity again immediately before requesting the signal.
+            match verify_process_identity(name, pid, instance) {
+                Ok(true) => {
+                    let _ = request_unix_stop(pid, false, signal);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    eprintln!("{error} (before shutdown signal)");
+                    return 1;
+                }
+            }
             None
         }
         #[cfg(not(target_os = "linux"))]
@@ -5015,6 +5035,50 @@ fn verify_process_identity<'a>(
         Some(_) => Ok(true),
     }
 }
+/// Admit a native exact attempt under the instance lifecycle lock, before
+/// a standalone host signal, guest flush/shutdown RPC, or terminal cleanup.
+#[cfg(target_os = "linux")]
+fn firecracker_stop_admission(
+    name: &str,
+    instance: &Instance,
+    paths: &ResolvedPaths,
+) -> Result<(), String> {
+    let attempt = instance
+        .attempt_id
+        .as_deref()
+        .ok_or("record has no attempt binding")?;
+    if !is_valid_attempt_id(attempt) {
+        return Err("record has an invalid attempt binding".into());
+    }
+    if !instance
+        .generation
+        .as_deref()
+        .is_some_and(is_valid_generation)
+    {
+        return Err("record lacks a valid Firecracker generation binding".into());
+    }
+    if instance.proc_start.is_none_or(|birth| birth == 0) {
+        return Err("record lacks a valid process start token".into());
+    }
+    if instance.transport != Some(Transport::Vsock)
+        || !instance
+            .vsock_cid
+            .is_some_and(|cid| cid >= firecracker::FIRST_GUEST_CID)
+    {
+        return Err("stop requires the exact Firecracker vsock endpoint".into());
+    }
+    let exec = firecracker::exec_file_name(&firecracker_configured_bin(paths))?;
+    let layout = firecracker_artifacts::firecracker_layout(
+        &paths.state_dir,
+        &exec,
+        &jail_short_id(attempt),
+    )?;
+    if instance.socket_path != layout.vsock_socket {
+        return Err("recorded Firecracker vsock path is outside the exact attempt layout".into());
+    }
+    checked_firecracker_disk(name, instance, paths)
+}
+
 /// The Firecracker provider stop decision goes through the provider
 /// planning path (`firecracker::stop_provider`, wrapping
 /// `lifecycle::plan_stop`): a live, verified VMM becomes exactly one
@@ -5022,11 +5086,15 @@ fn verify_process_identity<'a>(
 /// signal is sent.
 #[cfg(target_os = "linux")]
 fn plan_provider_stop(instance: &Instance, generation: Option<&str>) -> Result<(), String> {
+    let attempt = instance
+        .attempt_id
+        .as_deref()
+        .ok_or("record has no attempt binding")?;
     let binding = StopBinding {
         owner: instance.owner_run_id.as_deref(),
         generation,
         disk_id: instance.disk_id.as_deref(),
-        attempt_id: instance.attempt_id.as_deref().unwrap_or_default(),
+        attempt_id: attempt,
     };
     match firecracker::stop_provider(binding, StopRuntime::Live, ReceiptState::Missing) {
         firecracker::ProviderResult::Confirmed(StopAction::RequestShutdown) => Ok(()),
@@ -5110,7 +5178,9 @@ fn finish_confirmed_dead(
     // provably gone AND the per-attempt API socket provably silent; a VZ
     // record requires the helper checkpoint corroborating the same spawn.
     #[cfg(target_os = "linux")]
-    if let Err(reason) = firecracker_terminal_evidence(instance, paths) {
+    if let Err(reason) = firecracker_stop_admission(name, instance, paths)
+        .and_then(|()| firecracker_terminal_evidence(instance, paths).map_err(str::to_owned))
+    {
         eprintln!(
             "instance {name}: terminal evidence unavailable ({reason}); outcome unknown, \
              preserving record and reservation"
@@ -6016,9 +6086,8 @@ mod tests {
         );
     }
 
-    /// D5: flush admission is identical for both providers — lock, record
-    /// identity, live process identity, and the caller binding. The dialer
-    /// selection beyond this gate is transport-specific.
+    /// Flush checks the same live-process and caller binding on both
+    /// providers. Linux also requires the record's native attempt layout.
     #[cfg(all(test, unix))]
     #[test]
     fn flush_admission_validates_identity_and_binding() {
@@ -6039,21 +6108,53 @@ mod tests {
             .expect("spawn a long-lived fixture process");
         let pid = child.id();
         let token = process_start_token(pid).expect("live child exposes its start token");
+        #[cfg(target_os = "linux")]
+        let (socket_path, disk_id, transport, vsock_cid) = {
+            let attempt = "0123456789abcdef0123456789abcdef";
+            let disk_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let exec =
+                super::firecracker::exec_file_name(&super::firecracker_configured_bin(&paths))
+                    .unwrap();
+            let layout = super::firecracker_artifacts::firecracker_layout(
+                &state,
+                &exec,
+                &jail_short_id(attempt),
+            )
+            .unwrap();
+            std::fs::write(
+                state.join("demo/disk.json"),
+                format!(r#"{{"disk_id":"{disk_id}"}}"#),
+            )
+            .unwrap();
+            (
+                layout.vsock_socket,
+                Some(disk_id.to_owned()),
+                Transport::Vsock,
+                Some(3),
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (socket_path, disk_id, transport, vsock_cid) = (
+            state.join("demo").join("relay.sock"),
+            None,
+            Transport::Unix,
+            None,
+        );
         let record = |claim: Option<&str>| Instance {
             pid,
-            socket_path: state.join("demo").join("relay.sock"),
+            socket_path: socket_path.clone(),
             image: "image".into(),
             created_unix: 1,
             generation: Some("aaaa1111bbbb".into()),
             attempt_id: Some("0123456789abcdef0123456789abcdef".into()),
-            disk_id: None,
+            disk_id: disk_id.clone(),
             spawn_claim_id: claim.map(str::to_owned),
             service_id: None,
             hyperv_vmid: None,
             owner_run_id: Some("run-1".into()),
             proc_start: Some(token),
-            transport: Some(Transport::Unix),
-            vsock_cid: None,
+            transport: Some(transport),
+            vsock_cid,
             forwards: Vec::new(),
         };
         std::fs::write(

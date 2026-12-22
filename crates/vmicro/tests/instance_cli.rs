@@ -299,6 +299,32 @@ while True:
         let _ = self.child.wait();
     }
 
+    fn stage_linux_terminal_layout(&self, name: &str, disk: &str) -> PathBuf {
+        // This is the persisted slot for an already-dead fixture, not a
+        // Firecracker socket server and not a guest shutdown assertion.
+        let marker = self.state.join(name).join("instance.json");
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        assert_eq!(record["attempt_id"], "0123456789abcdef0123456789abcdef");
+        // First 16 hex digits of SHA-256 of the exact fixture attempt.
+        let run = self.state.join("firecracker/3eb1bd439947eb76/root/run");
+        std::fs::create_dir_all(&run).unwrap();
+        let socket = run.join("vsock.sock");
+        record["socket_path"] = json!(socket);
+        record["transport"] = json!("vsock");
+        record["vsock_cid"] = json!(3);
+        record["spawn_claim_id"] = serde_json::Value::Null;
+        record["disk_id"] = json!(disk);
+        let dir = marker.parent().unwrap();
+        std::fs::write(
+            dir.join("disk.json"),
+            serde_json::to_vec(&json!({"disk_id":disk})).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(marker, serde_json::to_vec(&record).unwrap()).unwrap();
+        socket
+    }
+
     fn publish_committed_claim(&self, name: &str, disk: Option<&str>) {
         let path = self.state.join(name).join("instance.json");
         let mut record: serde_json::Value =
@@ -334,6 +360,9 @@ while True:
     fn vmicro(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vmicro"));
         command.env("VMICRO_STATE_DIR", &self.state);
+        if cfg!(target_os = "linux") {
+            command.env("VMICRO_FC_BIN", self.root.join("firecracker"));
+        }
         command
     }
     /// The VZ helper publishes a terminal checkpoint when it tears its VM
@@ -813,8 +842,11 @@ fn exec_status_stop_and_deadline_contract() {
 
     if cfg!(target_os = "linux") {
         // The relay supplied guest RPC above, not a Firecracker attempt.
-        relay.retire_fixture_process();
         assert_attemptless_stop_refused(&relay, "test", &["stop", "--name", "test"]);
+        assert!(
+            relay.child.try_wait().unwrap().is_none(),
+            "malformed stop must not signal the fixture process"
+        );
         return;
     }
 
@@ -862,6 +894,7 @@ fn assert_attemptless_stop_refused(relay: &Relay, name: &str, args: &[&str]) {
     assert!(socket.exists(), "refusal cannot remove the socket");
     assert_eq!(std::fs::read(reservation).unwrap(), reservation_before);
     assert!(!relay.state.join("receipts").exists());
+    assert!(!relay.state.join("shutdown-requests").exists());
 }
 
 /// A stop bound to a generation is only allowed to tear down exactly that
@@ -912,11 +945,14 @@ fn stop_with_a_foreign_generation_preserves_the_record() {
     assert_eq!(status["generation"], "aaaa1111bbbb");
 
     if cfg!(target_os = "linux") {
-        relay.retire_fixture_process();
         assert_attemptless_stop_refused(
             &relay,
             "test",
             &["stop", "--name", "test", "--generation", "aaaa1111bbbb"],
+        );
+        assert!(
+            relay.child.try_wait().unwrap().is_none(),
+            "malformed stop must not signal the fixture process"
         );
         return;
     }
@@ -929,6 +965,124 @@ fn stop_with_a_foreign_generation_preserves_the_record() {
     assert_eq!(owned.code(), Some(0));
     assert!(!record.exists(), "the owned stop removes the record");
     assert!(!socket.exists(), "the owned stop removes the socket");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_stop_refuses_incomplete_native_records_before_signaling() {
+    use std::os::unix::fs::PermissionsExt as _;
+    struct IdleFixture(std::process::Child, PathBuf);
+    impl Drop for IdleFixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    let state = std::env::temp_dir().join(format!(
+        "vmstop-{}-{}",
+        std::process::id(),
+        RELAY_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let child = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut fixture = IdleFixture(child, state.clone());
+    let slot = state.join("demo");
+    let run = state.join("firecracker/3eb1bd439947eb76/root/run");
+    for dir in [&slot, &run, &state.join("reservations")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let marker = slot.join("instance.json");
+    let disk = slot.join("disk.json");
+    let socket = run.join("vsock.sock");
+    let reservation = state.join("reservations/demo.json");
+    let disk_bytes = br#"{"disk_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#;
+    let reservation_bytes = br#"{"name":"demo","generation":"aaaa1111bbbb","created_unix":1}"#;
+    std::fs::write(&socket, b"retained test artifact").unwrap();
+    std::fs::write(&disk, disk_bytes).unwrap();
+    std::fs::write(&reservation, reservation_bytes).unwrap();
+    for path in [&socket, &disk, &reservation] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let base = json!({
+        "pid": fixture.0.id(), "proc_start": fixture_process_start_token(fixture.0.id()),
+        "socket_path": socket, "image": "fixture", "created_unix": 1, "generation": "aaaa1111bbbb",
+        "attempt_id":"0123456789abcdef0123456789abcdef", "transport":"vsock",
+        "vsock_cid":3, "disk_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    });
+    for (key, value, expected) in [
+        (
+            "attempt_id",
+            serde_json::Value::Null,
+            "record has no attempt binding",
+        ),
+        (
+            "attempt_id",
+            json!("invalid"),
+            "record has an invalid attempt binding",
+        ),
+        (
+            "generation",
+            json!("invalid"),
+            "lacks a valid Firecracker generation",
+        ),
+        (
+            "disk_id",
+            json!("cccccccccccccccccccccccccccccccc"),
+            "disk differs",
+        ),
+        (
+            "vsock_cid",
+            json!(2),
+            "requires the exact Firecracker vsock endpoint",
+        ),
+        (
+            "transport",
+            json!("unix"),
+            "requires the exact Firecracker vsock endpoint",
+        ),
+        (
+            "socket_path",
+            json!(state.join("foreign.sock")),
+            "outside the exact attempt layout",
+        ),
+    ] {
+        let mut altered = base.clone();
+        altered[key] = value;
+        let marker_bytes = serde_json::to_vec(&altered).unwrap();
+        std::fs::write(&marker, &marker_bytes).unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for flush in [false, true] {
+            let mut cli = Command::new(env!("CARGO_BIN_EXE_vmicro"));
+            cli.args(["stop", "--name", "demo"])
+                .env("VMICRO_STATE_DIR", &state)
+                .env("VMICRO_CONFIG", state.join("missing-config.toml"))
+                .env("VMICRO_FC_BIN", state.join("firecracker"));
+            // A malformed attempt cannot be submitted as a CLI argument.
+            // A valid generation still sends --flush-guest through admission.
+            if flush {
+                let generation = altered["generation"].as_str().unwrap();
+                cli.args(["--flush-guest", "--generation", generation]);
+            }
+            let refused = cli.output().unwrap();
+            let diagnostic = String::from_utf8_lossy(&refused.stderr);
+            assert_eq!(refused.status.code(), Some(1), "{key}: {diagnostic}");
+            assert!(diagnostic.contains(expected), "{key}: {diagnostic}");
+            assert!(
+                fixture.0.try_wait().unwrap().is_none(),
+                "{key}: fixture was signaled"
+            );
+            assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
+            assert_eq!(std::fs::read(&disk).unwrap(), disk_bytes);
+            assert_eq!(std::fs::read(&reservation).unwrap(), reservation_bytes);
+            assert_eq!(std::fs::read(&socket).unwrap(), b"retained test artifact");
+            assert!(!state.join("receipts").exists());
+            assert!(!state.join("shutdown-requests").exists());
+        }
+    }
 }
 
 #[test]
@@ -946,11 +1100,14 @@ fn stop_with_matching_generation_removes_socket_and_record() {
     std::fs::write(&record, serde_json::to_vec(&data).unwrap()).unwrap();
     assert!(socket.exists());
     if cfg!(target_os = "linux") {
-        relay.retire_fixture_process();
         assert_attemptless_stop_refused(
             &relay,
             "test",
             &["stop", "--name", "test", "--generation", generation],
+        );
+        assert!(
+            relay.child.try_wait().unwrap().is_none(),
+            "malformed stop must not signal the fixture process"
         );
         return;
     }
@@ -1701,6 +1858,9 @@ fn confirmed_finished_stop_writes_receipt() {
     )
     .unwrap();
     relay.publish_committed_claim("test", Some(disk_id));
+    if cfg!(target_os = "linux") {
+        relay.stage_linux_terminal_layout("test", disk_id);
+    }
     relay.child.kill().unwrap();
     let _ = relay.child.wait();
     let result = relay
@@ -1749,7 +1909,15 @@ fn stop_checkpoint_refusal_preserves_metadata_then_a_normal_retry_finishes() {
     relay.publish_committed_claim("test", None);
     let reservation = relay.state.join("reservations/test.json");
     let marker = relay.state.join("test/instance.json");
-    let socket = relay.state.join("test/relay.sock");
+    let socket = if cfg!(target_os = "linux") {
+        let socket = relay.stage_linux_terminal_layout("test", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        // Terminal cleanup may remove the bound vsock leaf, but not a
+        // different transport path. Non-socket contents are not real peers.
+        std::fs::write(&socket, b"retained test artifact").unwrap();
+        socket
+    } else {
+        relay.state.join("test/relay.sock")
+    };
     let overlay = relay.state.join("test/overlay.img");
     std::fs::write(&overlay, b"fixture disk").unwrap();
     let marker_before = std::fs::read(&marker).unwrap();
@@ -1900,7 +2068,7 @@ fn observed_vz_binding_survives_owned_stop_as_an_exact_receipt() {
         let diagnostic = String::from_utf8_lossy(&stopped.stderr);
         assert_eq!(stopped.status.code(), Some(1), "{diagnostic}");
         assert!(
-            diagnostic.contains("requires guest shutdown; no host signal sent"),
+            diagnostic.contains("stop requires the exact Firecracker vsock endpoint"),
             "{diagnostic}"
         );
         assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
@@ -1994,8 +2162,7 @@ fn confirmed_finished_stop_omits_disk_id_for_legacy_instance() {
     std::fs::write(&record, serde_json::to_vec(&data).unwrap()).unwrap();
     // Legacy flat checkpoint for the attempt-less record shape.
     relay.publish_terminal_checkpoint("test");
-    relay.child.kill().unwrap();
-    let _ = relay.child.wait();
+    relay.retire_fixture_process();
     if cfg!(target_os = "linux") {
         assert_attemptless_stop_refused(
             &relay,
