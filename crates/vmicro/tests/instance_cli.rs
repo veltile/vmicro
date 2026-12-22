@@ -292,6 +292,13 @@ while True:
         self.publish_terminal_checkpoint(name);
     }
 
+    /// Terminal-only reconciliation starts with an exited fixture process.
+    /// It must not use that process's exit as a substitute for an attempt.
+    fn retire_fixture_process(&mut self) {
+        self.child.kill().unwrap();
+        let _ = self.child.wait();
+    }
+
     fn publish_committed_claim(&self, name: &str, disk: Option<&str>) {
         let path = self.state.join(name).join("instance.json");
         let mut record: serde_json::Value =
@@ -463,6 +470,11 @@ fn assert_purge_proof_refusal(field: &str, value: &str, reason: &str) {
     }
     command.arg(format!("--{field}")).arg(value);
     let output = command.output().unwrap();
+    let reason = if cfg!(target_os = "linux") {
+        "exact prior guest shutdown proof required"
+    } else {
+        reason
+    };
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -599,13 +611,60 @@ fn spawn_with_fake_helper(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Selecting the explicit Linux resume path lets proof validation run on
+    // Linux runners without a VMM. Even on regression neither test path
+    // can launch a provider: both runtime paths below are nonexistent.
+    command.env_remove("VMICRO_FC_BIN");
+    if cfg!(target_os = "linux") && spec["intent"] == "resume" {
+        command.env("VMICRO_FC_BIN", relay.root.join("no-firecracker-fixture"));
+        command.env("VMICRO_FC_JAILER", relay.root.join("no-jailer-fixture"));
+    }
     let mut child = command.spawn().unwrap();
     serde_json::to_writer(child.stdin.take().unwrap(), spec).unwrap();
     child.wait_with_output().unwrap()
 }
 
+/// Serialized test input for Linux's historical-receipt reader, not a
+/// provider launch or assertion that a real guest shut down.
+fn write_linux_stop_history(
+    relay: &Relay,
+    name: &str,
+    generation: &str,
+    owner: &str,
+    disk: &str,
+    attempt: &str,
+) -> PathBuf {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let receipts = relay.state.join("receipts");
+    let scope = receipts.join(name);
+    std::fs::create_dir_all(&scope).unwrap();
+    for dir in [&receipts, &scope] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = scope.join(format!("{attempt}.json"));
+    let content = json!({
+        "name": name, "schema": 1, "generation": generation, "owner_run_id": owner,
+        "disk_id": disk, "attempt_id": attempt, "stopped_unix": 1, "flush": "confirmed",
+        "firecracker_stop_mode": "guest_shutdown_accepted_and_terminal_observed",
+    });
+    for (file, value) in [
+        (&path, content),
+        (&scope.join("resume.json"), json!({"attempt_id":attempt})),
+    ] {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(file)
+            .unwrap();
+        serde_json::to_writer(&mut file, &value).unwrap();
+    }
+    path
+}
+
 #[cfg(unix)]
-fn create_then_stop_owned_disk(
+fn stopped_owned_disk_fixture(
     relay: &Relay,
     helper: &std::path::Path,
     bundle: &std::path::Path,
@@ -616,6 +675,21 @@ fn create_then_stop_owned_disk(
     let owner = "run-owner";
     let disk_id = "fedcba9876543210fedcba9876543210";
     let state_dir = relay.state.join(name);
+    if cfg!(target_os = "linux") {
+        // Build stopped-state inputs directly. The VZ helper below is not
+        // an emulated Firecracker worker.
+        std::fs::create_dir(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let disk_path = state_dir.join("disk.json");
+        std::fs::write(
+            &disk_path,
+            serde_json::to_vec(&json!({"disk_id":disk_id})).unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(disk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_linux_stop_history(relay, name, generation, owner, disk_id, attempt);
+        return (name, generation, owner, disk_id);
+    }
     let created = spawn_with_fake_helper(
         relay,
         helper,
@@ -670,7 +744,7 @@ fn bin(name: &str) -> String {
 
 #[test]
 fn exec_status_stop_and_deadline_contract() {
-    let relay = Relay::start();
+    let mut relay = Relay::start();
     relay.make_standalone("test");
     let status = relay
         .vmicro()
@@ -737,6 +811,13 @@ fn exec_status_stop_and_deadline_contract() {
         .unwrap();
     assert_eq!(timeout.status.code(), Some(128));
 
+    if cfg!(target_os = "linux") {
+        // The relay supplied guest RPC above, not a Firecracker attempt.
+        relay.retire_fixture_process();
+        assert_attemptless_stop_refused(&relay, "test", &["stop", "--name", "test"]);
+        return;
+    }
+
     let stop = relay
         .vmicro()
         .args(["stop", "--name", "test"])
@@ -761,6 +842,26 @@ fn exec_status_stop_and_deadline_contract() {
             .code(),
         Some(0)
     );
+}
+
+fn assert_attemptless_stop_refused(relay: &Relay, name: &str, args: &[&str]) {
+    let marker = relay.state.join(name).join("instance.json");
+    let before = std::fs::read(&marker).unwrap();
+    let binding: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    let socket = PathBuf::from(binding["socket_path"].as_str().unwrap());
+    let reservation = relay.reservation(name, binding["generation"].as_str().unwrap());
+    let reservation_before = std::fs::read(&reservation).unwrap();
+    let stopped = relay.vmicro().args(args).output().unwrap();
+    let diagnostic = String::from_utf8_lossy(&stopped.stderr);
+    assert_eq!(stopped.status.code(), Some(1), "{diagnostic}");
+    assert!(
+        diagnostic.contains("record has no attempt binding"),
+        "{diagnostic}"
+    );
+    assert_eq!(std::fs::read(marker).unwrap(), before);
+    assert!(socket.exists(), "refusal cannot remove the socket");
+    assert_eq!(std::fs::read(reservation).unwrap(), reservation_before);
+    assert!(!relay.state.join("receipts").exists());
 }
 
 /// A stop bound to a generation is only allowed to tear down exactly that
@@ -810,7 +911,16 @@ fn stop_with_a_foreign_generation_preserves_the_record() {
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["generation"], "aaaa1111bbbb");
 
-    // The owner's binding tears the instance down and removes the record.
+    if cfg!(target_os = "linux") {
+        relay.retire_fixture_process();
+        assert_attemptless_stop_refused(
+            &relay,
+            "test",
+            &["stop", "--name", "test", "--generation", "aaaa1111bbbb"],
+        );
+        return;
+    }
+    // The VZ helper's exact generation tears down its attempt-less record.
     let owned = relay
         .vmicro()
         .args(["stop", "--name", "test", "--generation", "aaaa1111bbbb"])
@@ -823,7 +933,7 @@ fn stop_with_a_foreign_generation_preserves_the_record() {
 
 #[test]
 fn stop_with_matching_generation_removes_socket_and_record() {
-    let relay = Relay::start();
+    let mut relay = Relay::start();
     relay.make_standalone("test");
     let record = relay.state.join("test/instance.json");
     let mut data: serde_json::Value =
@@ -835,6 +945,15 @@ fn stop_with_matching_generation_removes_socket_and_record() {
     let reservation = relay.reservation("test", generation);
     std::fs::write(&record, serde_json::to_vec(&data).unwrap()).unwrap();
     assert!(socket.exists());
+    if cfg!(target_os = "linux") {
+        relay.retire_fixture_process();
+        assert_attemptless_stop_refused(
+            &relay,
+            "test",
+            &["stop", "--name", "test", "--generation", generation],
+        );
+        return;
+    }
     let stopped = relay
         .vmicro()
         .args(["stop", "--name", "test", "--generation", generation])
@@ -1102,7 +1221,7 @@ fn absent_record_foreign_reservation_is_preserved() {
 #[test]
 fn purge_removes_only_allowlisted_instance_artifacts_after_confirmed_stop() {
     use std::os::unix::fs::PermissionsExt as _;
-    let relay = Relay::start();
+    let mut relay = Relay::start();
     let dir = relay.state.join("test");
     let record = dir.join("instance.json");
     let mut data: serde_json::Value =
@@ -1123,6 +1242,13 @@ fn purge_removes_only_allowlisted_instance_artifacts_after_confirmed_stop() {
     for path in ["disk.json", "instance.json", "instance.conf", "overlay.img"] {
         std::fs::set_permissions(dir.join(path), std::fs::Permissions::from_mode(0o600)).unwrap();
     }
+    let names = [
+        "test/instance.json",
+        "test/disk.json",
+        "test/instance.conf",
+        "test/overlay.img",
+    ];
+    let before = protected_bytes(&relay, &names);
     let result = relay
         .vmicro()
         .args([
@@ -1140,6 +1266,19 @@ fn purge_removes_only_allowlisted_instance_artifacts_after_confirmed_stop() {
         ])
         .output()
         .unwrap();
+    if cfg!(target_os = "linux") {
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{diagnostic}");
+        assert!(
+            diagnostic.contains("exact prior guest shutdown proof required"),
+            "{diagnostic}"
+        );
+        assert_eq!(protected_bytes(&relay, &names), before);
+        assert!(dir.join("relay.sock").exists());
+        assert!(relay.child.try_wait().unwrap().is_none());
+        assert!(!relay.state.join("receipts").exists());
+        return;
+    }
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -1390,7 +1529,12 @@ fn corrupt_receipt_and_disk_proofs_refuse_without_mutating_files() {
             .unwrap();
         assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if corrupt == "receipt" {
+        if cfg!(target_os = "linux") {
+            assert!(
+                stderr.contains("exact prior guest shutdown proof required"),
+                "{stderr}"
+            );
+        } else if corrupt == "receipt" {
             assert!(
                 stderr.contains("stop receipt unreadable or identity mismatch"),
                 "{stderr}"
@@ -1496,6 +1640,12 @@ fn purge_after_marker_deletion_uses_receipt_and_preserves_receipt() {
     let receipt = receipt_dir.join("test.json");
     std::fs::write(&receipt, serde_json::to_vec(&json!({"name":"test","generation":"aaaa1111bbbb","owner_run_id":"run-1","attempt_id":"0123456789abcdef0123456789abcdef","disk_id":disk_id,"stopped_unix":1,"flush":"skipped","schema":1})).unwrap()).unwrap();
     let receipt_bytes = std::fs::read(&receipt).unwrap();
+    let names = [
+        "test/disk.json",
+        "test/overlay.img",
+        "reservations/test.json",
+    ];
+    let before = protected_bytes(&relay, &names);
     let output = relay
         .vmicro()
         .args([
@@ -1513,6 +1663,17 @@ fn purge_after_marker_deletion_uses_receipt_and_preserves_receipt() {
         ])
         .output()
         .unwrap();
+    if cfg!(target_os = "linux") {
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{diagnostic}");
+        assert!(
+            diagnostic.contains("exact prior guest shutdown proof required"),
+            "{diagnostic}"
+        );
+        assert_eq!(protected_bytes(&relay, &names), before);
+        assert_eq!(std::fs::read(receipt).unwrap(), receipt_bytes);
+        return;
+    }
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -1649,7 +1810,7 @@ fn stop_checkpoint_refusal_preserves_metadata_then_a_normal_retry_finishes() {
 
 #[test]
 fn observed_vz_binding_survives_owned_stop_as_an_exact_receipt() {
-    let relay = Relay::start();
+    let mut relay = Relay::start();
     let generation = "aaaa1111bbbb";
     let attempt = "0123456789abcdef0123456789abcdef";
     let disk = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1702,7 +1863,14 @@ fn observed_vz_binding_survives_owned_stop_as_an_exact_receipt() {
         String::from_utf8_lossy(&status.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(report["state"], "running");
+    assert_eq!(
+        report["state"],
+        if cfg!(target_os = "linux") {
+            "agent_unreachable"
+        } else {
+            "running"
+        }
+    );
     assert_eq!(report["generation"], generation);
     assert_eq!(report["owner_run_id"], "run-1");
     assert_eq!(report["attempt_id"], attempt);
@@ -1728,6 +1896,20 @@ fn observed_vz_binding_survives_owned_stop_as_an_exact_receipt() {
             .unwrap()
     };
     let stopped = stop();
+    if cfg!(target_os = "linux") {
+        let diagnostic = String::from_utf8_lossy(&stopped.stderr);
+        assert_eq!(stopped.status.code(), Some(1), "{diagnostic}");
+        assert!(
+            diagnostic.contains("requires guest shutdown; no host signal sent"),
+            "{diagnostic}"
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
+        assert_eq!(std::fs::read(disk_file).unwrap(), disk_bytes);
+        assert!(relay.child.try_wait().unwrap().is_none());
+        assert!(!relay.state.join("receipts").exists());
+        assert!(!reservation.exists());
+        return;
+    }
     assert!(
         stopped.status.success(),
         "{}",
@@ -1814,6 +1996,14 @@ fn confirmed_finished_stop_omits_disk_id_for_legacy_instance() {
     relay.publish_terminal_checkpoint("test");
     relay.child.kill().unwrap();
     let _ = relay.child.wait();
+    if cfg!(target_os = "linux") {
+        assert_attemptless_stop_refused(
+            &relay,
+            "test",
+            &["stop", "--name", "test", "--generation", generation],
+        );
+        return;
+    }
     let result = relay
         .vmicro()
         .args(["stop", "--name", "test", "--generation", generation])
@@ -1842,6 +2032,31 @@ fn create_repeat_on_existing_slot_refuses_before_helper_mutation() {
     let helper = ownership_fake_helper(&relay.root);
     let state_dir = relay.state.join("create-repeat");
     let spec = json!({"intent":"create","name":"create-repeat","image":bundle,"overlay":state_dir.join("overlay.img"),"generation":"aaaa1111bbbb","attempt_id":"0123456789abcdef0123456789abcdef","owner_run_id":"run-1","cpu":2,"memory_mb":1024,"vsock_socket":state_dir.join("rpc.sock")});
+    if cfg!(target_os = "linux") {
+        // A VZ fixture is not a Linux runtime, regardless of whether its
+        // target name is free or occupied. Preserve the existing slot bytewise.
+        let existing = relay.state.join("test/instance.json");
+        let before = std::fs::read(&existing).unwrap();
+        let mut occupied = spec.clone();
+        occupied["name"] = json!("test");
+        occupied["overlay"] = json!(relay.state.join("test/overlay.img"));
+        occupied["vsock_socket"] = json!(relay.state.join("test/rpc.sock"));
+        for request in [spec, occupied] {
+            let refused = spawn_with_fake_helper(&relay, &helper, &request);
+            let diagnostic = String::from_utf8_lossy(&refused.stderr);
+            assert_eq!(refused.status.code(), Some(2), "{diagnostic}");
+            assert!(
+                diagnostic.contains("no platform runtime for this host yet"),
+                "{diagnostic}"
+            );
+        }
+        assert!(!state_dir.exists());
+        assert!(!relay.state.join("last-helper-spec.json").exists());
+        assert!(!relay.state.join("reservations").exists());
+        assert!(!relay.state.join("managed-starts").exists());
+        assert_eq!(std::fs::read(existing).unwrap(), before);
+        return;
+    }
     let first = spawn_with_fake_helper(&relay, &helper, &spec);
     assert_eq!(
         first.status.code(),
@@ -1874,7 +2089,7 @@ fn stop_resume_stop_retains_two_exact_receipts_and_the_same_disk() {
     std::fs::write(bundle.join("vmlinux"), b"kernel").unwrap();
     std::fs::write(bundle.join("rootfs.ext4"), b"rootfs").unwrap();
     let helper = ownership_fake_helper(&relay.root);
-    let (name, generation, owner, disk_id) = create_then_stop_owned_disk(&relay, &helper, &bundle);
+    let (name, generation, owner, disk_id) = stopped_owned_disk_fixture(&relay, &helper, &bundle);
     let first_attempt = "0123456789abcdef0123456789abcdef";
     let second_attempt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let first_receipt = relay
@@ -1883,6 +2098,89 @@ fn stop_resume_stop_retains_two_exact_receipts_and_the_same_disk() {
     let second_receipt = relay
         .state
         .join(format!("receipts/{name}/{second_attempt}.json"));
+    if cfg!(target_os = "linux") {
+        // Deliberately inject two closed historical attempts to exercise
+        // exact acknowledgements and stale-chain refusal, not provider stop.
+        let second =
+            write_linux_stop_history(&relay, name, generation, owner, disk_id, second_attempt);
+        assert_eq!(second, second_receipt);
+        let receipt_names = [
+            format!("receipts/{name}/{first_attempt}.json"),
+            format!("receipts/{name}/{second_attempt}.json"),
+            format!("receipts/{name}/resume.json"),
+            format!("{name}/disk.json"),
+        ];
+        let names = receipt_names.each_ref().map(String::as_str);
+        let before = protected_bytes(&relay, &names);
+        for attempt in [second_attempt, second_attempt, first_attempt] {
+            let exact = relay
+                .vmicro()
+                .args([
+                    "stop",
+                    "--name",
+                    name,
+                    "--generation",
+                    generation,
+                    "--attempt",
+                    attempt,
+                    "--owner",
+                    owner,
+                    "--flush-guest",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                exact.status.success(),
+                "{}",
+                String::from_utf8_lossy(&exact.stderr)
+            );
+        }
+        let stale = relay
+            .vmicro()
+            .args([
+                "purge",
+                "--name",
+                name,
+                "--generation",
+                generation,
+                "--attempt",
+                first_attempt,
+                "--owner",
+                owner,
+                "--disk-id",
+                disk_id,
+            ])
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&stale.stderr);
+        assert_eq!(stale.status.code(), Some(1), "{diagnostic}");
+        assert!(
+            diagnostic.contains("exact prior guest shutdown proof required"),
+            "{diagnostic}"
+        );
+        let resume = spawn_with_fake_helper(
+            &relay,
+            &helper,
+            &json!({
+                "intent":"resume", "name":name, "image":bundle, "disk_id":disk_id,
+                "generation":generation, "owner_run_id":owner,
+                "attempt_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "resume_from_attempt":first_attempt,
+                "overlay":relay.state.join(name).join("overlay.img"),
+                "cpu":2, "memory_mb":1024, "vsock_socket":relay.state.join(name).join("rpc.sock")
+            }),
+        );
+        let diagnostic = String::from_utf8_lossy(&resume.stderr);
+        assert_eq!(resume.status.code(), Some(2), "{diagnostic}");
+        assert!(
+            diagnostic.contains("exact prior guest shutdown proof required"),
+            "{diagnostic}"
+        );
+        assert_eq!(protected_bytes(&relay, &names), before);
+        assert!(!relay.state.join(name).join("instance.json").exists());
+        assert!(!relay.state.join("last-helper-spec.json").exists());
+        assert!(!relay.state.join("managed-starts").exists());
+        return;
+    }
     let first_terminal = relay
         .state
         .join(format!("terminals/{name}/{first_attempt}.json"));
@@ -2146,7 +2444,7 @@ fn resume_after_stop_without_receipt_refuses_and_preserves_disk() {
     std::fs::write(bundle.join("vmlinux"), b"kernel").unwrap();
     std::fs::write(bundle.join("rootfs.ext4"), b"rootfs").unwrap();
     let helper = ownership_fake_helper(&relay.root);
-    let (name, generation, owner, disk_id) = create_then_stop_owned_disk(&relay, &helper, &bundle);
+    let (name, generation, owner, disk_id) = stopped_owned_disk_fixture(&relay, &helper, &bundle);
     let receipt = relay.state.join(format!(
         "receipts/{name}/0123456789abcdef0123456789abcdef.json"
     ));
@@ -2177,7 +2475,7 @@ fn resume_after_stop_with_wrong_disk_id_still_refuses() {
     std::fs::write(bundle.join("vmlinux"), b"kernel").unwrap();
     std::fs::write(bundle.join("rootfs.ext4"), b"rootfs").unwrap();
     let helper = ownership_fake_helper(&relay.root);
-    let (name, generation, owner, _) = create_then_stop_owned_disk(&relay, &helper, &bundle);
+    let (name, generation, owner, _) = stopped_owned_disk_fixture(&relay, &helper, &bundle);
     let disk_path = relay.state.join(name).join("disk.json");
     let disk_before = std::fs::read(&disk_path).unwrap();
     let _ = std::fs::remove_file(relay.state.join("last-helper-spec.json"));
@@ -2213,7 +2511,7 @@ fn resume_requires_absence_exact_owner_and_a_new_attempt_before_dispatch() {
     std::fs::write(bundle.join("vmlinux"), b"kernel").unwrap();
     std::fs::write(bundle.join("rootfs.ext4"), b"rootfs").unwrap();
     let helper = ownership_fake_helper(&relay.root);
-    let (name, generation, owner, disk_id) = create_then_stop_owned_disk(&relay, &helper, &bundle);
+    let (name, generation, owner, disk_id) = stopped_owned_disk_fixture(&relay, &helper, &bundle);
     let slot = relay.state.join(name);
     let disk_before = std::fs::read(slot.join("disk.json")).unwrap();
     let spec = json!({
@@ -2223,7 +2521,9 @@ fn resume_requires_absence_exact_owner_and_a_new_attempt_before_dispatch() {
         "cpu":2, "memory_mb":1024, "vsock_socket":slot.join("rpc.sock")
     });
     let helper_log = relay.state.join("last-helper-spec.json");
-    std::fs::remove_file(&helper_log).unwrap();
+    if helper_log.exists() {
+        std::fs::remove_file(&helper_log).unwrap();
+    }
     for (field, value) in [
         ("owner_run_id", serde_json::Value::Null),
         ("owner_run_id", json!("foreign-owner")),
@@ -2296,8 +2596,48 @@ fn attempt_receipt_ack_is_keyed_and_flush_authoritative() {
         .output()
         .unwrap();
     assert_eq!(refused.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("flush_not_confirmed"));
-    std::fs::write(&path, serde_json::to_vec(&receipt("confirmed")).unwrap()).unwrap();
+    let expected = if cfg!(target_os = "linux") {
+        "receipt_invalid"
+    } else {
+        "flush_not_confirmed"
+    };
+    let diagnostic = String::from_utf8_lossy(&refused.stderr);
+    assert!(diagnostic.contains(expected), "{diagnostic}");
+    let confirmed = serde_json::to_vec(&receipt("confirmed")).unwrap();
+    std::fs::write(&path, &confirmed).unwrap();
+    let exact = if cfg!(target_os = "linux") {
+        // A legacy "confirmed" bit is insufficient on Linux even without
+        // a reservation. An exact typed receipt is required instead.
+        let untyped = relay
+            .vmicro()
+            .args([
+                "stop",
+                "--name",
+                "test",
+                "--attempt",
+                "0123456789abcdef0123456789abcdef",
+                "--owner",
+                "run-1",
+                "--flush-guest",
+            ])
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&untyped.stderr);
+        assert_eq!(untyped.status.code(), Some(1), "{diagnostic}");
+        assert!(diagnostic.contains("receipt_invalid"), "{diagnostic}");
+        assert_eq!(std::fs::read(&path).unwrap(), confirmed);
+        write_linux_stop_history(
+            &relay,
+            "test",
+            "aaaa1111bbbb",
+            "run-1",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef",
+        )
+    } else {
+        path.clone()
+    };
+    let exact_before = std::fs::read(&exact).unwrap();
     let replay = || {
         relay
             .vmicro()
@@ -2324,10 +2664,8 @@ fn attempt_receipt_ack_is_keyed_and_flush_authoritative() {
     // Separate fixture state: no outstanding reservation, same exact receipt.
     std::fs::remove_file(&reservation).unwrap();
     assert_eq!(replay().status.code(), Some(0));
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        serde_json::to_vec(&receipt("confirmed")).unwrap()
-    );
+    assert_eq!(std::fs::read(&path).unwrap(), confirmed);
+    assert_eq!(std::fs::read(&exact).unwrap(), exact_before);
     assert!(
         !relay.state.join("last-helper-spec.json").exists(),
         "absent-instance receipt acknowledgement must not dispatch a provider call"
@@ -2553,6 +2891,46 @@ while True:
         let _ = helper.wait();
         false
     });
+    if cfg!(target_os = "linux") {
+        // A VZ-only terminal checkpoint cannot authorize Linux cleanup.
+        // First let the test child exit without letting the CLI signal it.
+        assert_eq!(
+            unsafe { libc::kill(binding["pid"].as_u64().unwrap() as i32, libc::SIGTERM) },
+            0
+        );
+        assert!(
+            waiter.join().unwrap(),
+            "the fake helper should finish gracefully"
+        );
+        assert!(!record.exists());
+        let checkpoint = relay.state.join("terminals/self-cleanup.json");
+        let checkpoint_bytes = std::fs::read(&checkpoint).unwrap();
+        let refused = relay
+            .vmicro()
+            .args([
+                "stop",
+                "--name",
+                "self-cleanup",
+                "--generation",
+                "1234abcd",
+                "--attempt",
+                "0123456789abcdef0123456789abcdef",
+                "--owner",
+                "run-1",
+            ])
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{diagnostic}");
+        assert!(
+            diagnostic.contains("terminal_proof_missing"),
+            "{diagnostic}"
+        );
+        assert_eq!(std::fs::read(checkpoint).unwrap(), checkpoint_bytes);
+        assert_eq!(std::fs::read(socket).unwrap(), b"sentinel");
+        assert!(!relay.state.join("receipts").exists());
+        return;
+    }
     let result = relay
         .vmicro()
         .args(["stop", "--name", "self-cleanup", "--generation", "1234abcd"])
@@ -2700,7 +3078,12 @@ fn exec_dead_agent_fails_during_negotiation() {
         .args(["exec", "--name", "test", "--", "/bin/true"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(127));
+    assert_eq!(
+        output.status.code(),
+        Some(if cfg!(target_os = "linux") { 126 } else { 127 })
+    );
+    assert!(output.stdout.is_empty());
+    assert!(!relay.state.join("test/dead.sock").exists());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("negotiation failed"), "{stderr}");
     assert!(
@@ -2912,8 +3295,10 @@ fn exec_version_arguments_after_delimiter_reach_guest_unchanged() {
             "--name",
             "test",
             "--",
-            &bin("printf"),
-            "%s %s",
+            &bin("sh"),
+            "-c",
+            r#"printf '%s %s' "$1" "$2""#,
+            "printf-argv",
             "--version",
             "-V",
         ])
@@ -3409,7 +3794,11 @@ fn status_and_exec_refuse_regular_file_at_recorded_socket_path() {
         .args(["exec", "--name", "test", "--", "true"])
         .output()
         .unwrap();
-    assert_eq!(exec.status.code(), Some(127));
+    assert_eq!(
+        exec.status.code(),
+        Some(if cfg!(target_os = "linux") { 126 } else { 127 })
+    );
+    assert!(exec.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&exec.stderr)
             .to_lowercase()
