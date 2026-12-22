@@ -279,26 +279,85 @@ pub fn retired_manifest_entries(this_jail: String, unretired: Vec<String>) -> Ve
     entries
 }
 
-/// Refuse while a process is still chrooted into ANY jail the manifest
-/// names: the typed `firecracker_jail_still_in_use: <pid>` names the
-/// first blocking pid. A jail whose root cannot be canonicalized is
-/// already gone (nothing can be in use — the retry path); one whose
-/// canonical directory cannot be stat-ed fails the refusal closed
-/// through the same "cannot inspect /proc" channel — residency is
-/// decided by directory ids, never by how the root link renders.
+/// Every retained jail needs a complete, read-only preflight before purge.
 #[cfg(target_os = "linux")]
-pub fn refuse_jail_in_use(jails: &[PathBuf]) -> Result<(), String> {
-    for jail_dir in jails {
-        let jail_root = jail_dir.join("root");
-        // A jail whose root cannot be canonicalized is already gone
-        // (nothing can be in use — the retry path).
-        let Ok(jail_root_canonical) = std::fs::canonicalize(&jail_root) else {
+pub fn refuse_jail_in_use(state: &Path, jails: &[PathBuf]) -> Result<(), String> {
+    require_quiet_jails(state, jails, caller_euid(), classify_proc_roots)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn checked_jail_directory(path: &Path) -> Result<Option<DirectoryId>, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(DirectoryId {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })),
+        Ok(_) => Err(format!(
+            "purge path {} is not a real directory",
+            path.display()
+        )),
+        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+        Err(error) => Err(format!(
+            "cannot verify purge path {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn purge_jail_directories(state: &Path, jail: &Path) -> Result<Option<[DirectoryId; 4]>, String> {
+    let exec = jail
+        .parent()
+        .filter(|exec| exec.parent() == Some(state))
+        .ok_or("purge jail is outside the expected state layout")?;
+    let root_id = checked_jail_directory(state)?.ok_or("purge state root is absent")?;
+    let Some(exec_id) = checked_jail_directory(exec)? else {
+        return Ok(None);
+    };
+    let Some(jail_id) = checked_jail_directory(jail)? else {
+        return Ok(None);
+    };
+    let jail_root_id = checked_jail_directory(&jail.join("root"))?
+        .ok_or("purge jail directory exists but its root is absent")?;
+    Ok(Some([root_id, exec_id, jail_id, jail_root_id]))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn require_quiet_jails(
+    state: &Path,
+    jails: &[PathBuf],
+    euid: u32,
+    scan_proc: impl Fn(DirectoryId) -> std::io::Result<(Vec<u32>, Option<u32>)>,
+) -> Result<(), String> {
+    for jail in jails {
+        // Only a missing jail in the expected real layout is the
+        // idempotent retry case. A broken symlink, unreadable directory,
+        // or partially missing jail can never imply absence.
+        let Some(dirs) = purge_jail_directories(state, jail)? else {
             continue;
         };
-        let in_jail = pids_chrooted_into(&jail_root_canonical)
-            .map_err(|error| format!("cannot inspect /proc: {error}"))?;
-        if let Some(pid) = in_jail.first() {
+        let (residents, unreadable) =
+            scan_proc(dirs[3]).map_err(|e| format!("cannot inspect /proc for purge: {e}"))?;
+        if let Some(pid) = residents.first() {
             return Err(format!("firecracker_jail_still_in_use: {pid}"));
+        }
+        if let Some(pid) = unreadable {
+            return Err(format!("cannot inspect /proc/{pid}/root for purge"));
+        }
+        // As in managed Resume, an unprivileged empty /proc scan cannot
+        // prove absence: hidepid may omit other processes entirely.
+        if euid != 0 {
+            return Err(format!(
+                "cannot prove jail is empty: {INVISIBLE_PROCESSES_REASON}"
+            ));
+        }
+        // The owner-private lifecycle is locked by the caller. Detect
+        // changed directory identity across the scan; this is not
+        // atomic custody against other state-root writers.
+        if purge_jail_directories(state, jail)? != Some(dirs) {
+            return Err("purge jail directories changed during process verification".into());
         }
     }
     Ok(())
@@ -2093,7 +2152,8 @@ fn remove_instance_dir_if_empty(path: &Path) -> std::io::Result<()> {
 fn classify_proc_roots(jail: DirectoryId) -> std::io::Result<(Vec<u32>, Option<u32>)> {
     let mut residents = Vec::new();
     let mut first_unreadable = None;
-    for entry in std::fs::read_dir("/proc")?.flatten() {
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
@@ -2104,23 +2164,6 @@ fn classify_proc_roots(jail: DirectoryId) -> std::io::Result<(Vec<u32>, Option<u
         }
     }
     Ok((residents, first_unreadable))
-}
-
-/// The pids PROVEN chrooted into the jail: their root directory's id
-/// equals the jail root's. The jail root's id is read ONCE from the
-/// canonical path the caller resolved — ids and never path strings,
-/// because the jailer-launched VMM's root link readlinks as `/` on this
-/// lab's kernel (r3l4 boots 2/2b/2c) while its root directory IS the
-/// jail, so the string comparison never found a resident in a live
-/// jail. Used by the purge-time in-use refusal (defense in depth behind
-/// the stop receipts): a jail root that cannot be stat-ed and an
-/// unreadable /proc are errors here; pids whose root cannot be stat-ed
-/// are invisible here — never an empty jail on that account alone. The
-/// spawn guard's sweep ([`sweep_jail`]) fails closed on unreadable roots
-/// instead.
-#[cfg(target_os = "linux")]
-fn pids_chrooted_into(jail_root_canonical: &Path) -> std::io::Result<Vec<u32>> {
-    Ok(classify_proc_roots(directory_id(jail_root_canonical)?)?.0)
 }
 
 /// The sweep's first step, pure so the fail-closed rule is testable on
@@ -4046,6 +4089,47 @@ mod tests {
 
     /// Real directories, real ids: the same directory proves the jail, a
     /// second directory on the same device proves elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn purge_jail_preflight_refuses_partial_paths_and_incomplete_visibility() {
+        let state = PathBuf::from(format!(
+            "/tmp/vmicro-purge-jail-proof-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&state).unwrap();
+        let jail = state.join("firecracker/0123456789abcdef");
+        type Scan = fn(DirectoryId) -> std::io::Result<(Vec<u32>, Option<u32>)>;
+        let check =
+            |euid, scan: Scan| require_quiet_jails(&state, std::slice::from_ref(&jail), euid, scan);
+        assert!(check(0, |_| panic!("an absent jail has nothing to scan")).is_ok());
+
+        std::fs::create_dir_all(&jail).unwrap();
+        assert!(check(0, |_| panic!("missing jail root must refuse before scan")).is_err());
+        std::os::unix::fs::symlink(&state, jail.join("root")).unwrap();
+        assert!(check(0, |_| panic!("a symlink must refuse before scan")).is_err());
+        std::fs::remove_file(jail.join("root")).unwrap();
+        std::fs::create_dir(jail.join("root")).unwrap();
+
+        assert_eq!(
+            check(0, |_| Ok((vec![42], None))).unwrap_err(),
+            "firecracker_jail_still_in_use: 42"
+        );
+        assert!(
+            check(0, |_| Ok((vec![], Some(42))))
+                .unwrap_err()
+                .contains("/proc/42/root")
+        );
+        assert!(check(1000, |_| Ok((vec![], None))).is_err());
+        assert!(
+            check(0, |_| Err(std::io::Error::from_raw_os_error(libc::EACCES)))
+                .unwrap_err()
+                .contains("cannot inspect /proc")
+        );
+        assert!(check(0, |_| Ok((vec![], None))).is_ok());
+        assert!(jail.is_dir(), "preflight never removes anything");
+        std::fs::remove_dir_all(&state).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn directory_ids_classify_real_directories() {

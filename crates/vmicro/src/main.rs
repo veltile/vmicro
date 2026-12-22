@@ -36,11 +36,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod cli;
 
 // Keep native providers out of unrelated production builds. Pure Firecracker
-// fixtures still run on Unix; purge on non-Linux Unix only parses the on-disk
-// footprint and does not compile the provider or its probes.
+// fixtures still run on Unix without compiling the provider into builds for
+// other hosts.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod firecracker;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 mod firecracker_artifacts;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod firecracker_retirement;
@@ -976,6 +976,10 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
             }
             #[cfg(target_os = "linux")]
             let retirement = match firecracker_retirement::Proof::prepare(&purge_target, &paths) {
+                Ok(None) if owner.is_some() => {
+                    eprintln!("purge refused: missing exact Firecracker retirement evidence");
+                    return 1;
+                }
                 Ok(value) => value,
                 Err(e) => {
                     eprintln!("purge refused: {e}");
@@ -990,11 +994,9 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
             // first keeps the order retry-safe — a failed directory purge
             // leaves a state where a second purge succeeds.
             #[cfg(unix)]
-            if let Err(error) = remove_provider_artifacts(
-                &paths.state_dir,
-                &name,
-                stop_receipt_attempt_id(&name, attempt.as_deref(), &paths).as_deref(),
-            ) {
+            if let Err(error) =
+                remove_provider_artifacts(&paths, &name, &generation, attempt.as_deref())
+            {
                 eprintln!("purge refused or failed: {error}");
                 return 1;
             }
@@ -1022,53 +1024,99 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
     }
 }
 
-/// Remove the Firecracker provider footprint of one instance, BEFORE the
-/// generic instance-directory purge: bind the manifest to the stop
-/// receipt first (when the receipt carries an attempt id, its LAST jail
-/// entry must name that attempt's jail — otherwise refuse with
-/// `provider manifest does not match the stop receipt` and remove
-/// nothing, so a corrupted-but-parseable provider.json cannot aim the
-/// purge at another instance's jail), then refuse with
-/// `firecracker_jail_still_in_use: <pid>` while a process is still
-/// chrooted into ANY jail the manifest names, then remove every jail
-/// directory (an already-removed jail is fine — the retry path), then
-/// the workspace file (a regular file, never a symlink; it may already
-/// be gone). An instance without a provider.json (every other provider)
-/// is a no-op. This order is retry-safe: a failure of the directory
-/// purge leaves a state where a second purge succeeds, and provider.json
-/// itself goes with the directory purge.
+/// Remove only the Firecracker footprint bound to this exact stop
+/// receipt. A retained manifest with older attempts is not sufficient
+/// evidence to delete those jails. An already-absent authorized jail or
+/// workspace can be retried; uncertain custody is never treated as absence.
 #[cfg(unix)]
 fn remove_provider_artifacts(
-    state: &std::path::Path,
+    paths: &ResolvedPaths,
     name: &str,
+    generation: &str,
     receipt_attempt_id: Option<&str>,
 ) -> Result<(), String> {
-    let manifest = state.join(name).join("provider.json");
-    let bytes = match std::fs::read(&manifest) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("cannot read {}: {error}", manifest.display())),
-    };
-    let artifacts = firecracker_artifacts::ProviderArtifacts::parse(&bytes, state, name)?;
-    if let Some(attempt_id) = receipt_attempt_id {
-        // The parser guarantees a non-empty list and the safe
-        // `<exec>/<16 lowercase hex>` shape, so the last entry always
-        // splits; a split failure would only make the check fail closed.
-        let last_exec = artifacts
-            .jails
-            .last()
-            .and_then(|entry| entry.split_once('/'))
-            .map(|(exec, _)| exec)
-            .unwrap_or("");
-        if !manifest_matches_attempt(&artifacts.jails, last_exec, attempt_id) {
-            return Err("provider manifest does not match the stop receipt".into());
+    #[cfg(target_os = "linux")]
+    {
+        let executable = firecracker::exec_file_name(&firecracker_configured_bin(paths))?;
+        remove_provider_artifacts_with_check(
+            &paths.state_dir,
+            name,
+            FirecrackerPurgeScope {
+                generation,
+                attempt: receipt_attempt_id,
+                executable: &executable,
+            },
+            firecracker::refuse_jail_in_use,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (generation, receipt_attempt_id);
+        match std::fs::symlink_metadata(paths.state_dir.join(name).join("provider.json")) {
+            Ok(_) => Err("Firecracker provider purge requires a native Linux host".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("cannot inspect provider metadata: {error}")),
         }
     }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+#[derive(Clone, Copy)]
+struct FirecrackerPurgeScope<'a> {
+    generation: &'a str,
+    attempt: Option<&'a str>,
+    executable: &'a str,
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn remove_provider_artifacts_with_check(
+    state: &std::path::Path,
+    name: &str,
+    scope: FirecrackerPurgeScope<'_>,
+    require_jails_quiet: impl FnOnce(&std::path::Path, &[PathBuf]) -> Result<(), String>,
+) -> Result<(), String> {
+    let manifest = state.join(name).join("provider.json");
+    let Some(bytes) = evidence_bytes(&manifest)? else {
+        return Ok(());
+    };
+    let artifacts = firecracker_artifacts::ProviderArtifacts::parse(&bytes, state, name)?;
+    let attempt = scope
+        .attempt
+        .filter(|value| is_valid_attempt_id(value))
+        .ok_or("provider purge requires an exact stop receipt attempt")?;
+    if artifacts.jails.len() != 1 {
+        return Err("provider purge cannot prove ownership of additional jail entries".into());
+    }
+    if !manifest_matches_attempt(&artifacts.jails, scope.executable, attempt) {
+        return Err(
+            "provider manifest does not match the stop receipt and configured executable".into(),
+        );
+    }
+    let generation = scope.generation;
+    if !is_valid_generation(generation)
+        || artifacts.workspace != format!("workspace-{name}-{generation}.ext4")
+    {
+        return Err("provider workspace does not match the stop receipt generation".into());
+    }
+    let workspace = state.join(&artifacts.workspace);
+    let workspace_exists = match std::fs::symlink_metadata(&workspace) {
+        Ok(metadata) if metadata.is_file() => true,
+        Ok(_) => {
+            return Err(format!(
+                "workspace {} is not a regular file",
+                workspace.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect workspace {}: {error}",
+                workspace.display()
+            ));
+        }
+    };
     let jails = artifacts.jail_dirs(state);
-    #[cfg(target_os = "linux")]
-    firecracker::refuse_jail_in_use(&jails)?;
-    // Each jail directory is recursive: staged links, both sockets, and
-    // the kvm node. An already-removed jail is not an error (retry).
+    require_jails_quiet(state, &jails)?;
     for jail in &jails {
         if let Err(error) = std::fs::remove_dir_all(jail)
             && error.kind() != std::io::ErrorKind::NotFound
@@ -1076,18 +1124,11 @@ fn remove_provider_artifacts(
             return Err(format!("cannot remove jail {}: {error}", jail.display()));
         }
     }
-    let workspace = state.join(&artifacts.workspace);
-    let Ok(workspace_meta) = std::fs::symlink_metadata(&workspace) else {
-        return Ok(()); // already gone: the retry path
-    };
-    if workspace_meta.file_type().is_symlink() || !workspace_meta.is_file() {
-        return Err(format!(
-            "workspace {} is not a regular file; refusing to remove it",
-            workspace.display()
-        ));
+    if workspace_exists {
+        std::fs::remove_file(&workspace)
+            .map_err(|error| format!("cannot remove workspace {}: {error}", workspace.display()))?;
     }
-    std::fs::remove_file(&workspace)
-        .map_err(|error| format!("cannot remove workspace {}: {error}", workspace.display()))
+    Ok(())
 }
 
 /// Remove only artifacts the native provider and its project registry create. Inspect
@@ -3591,29 +3632,6 @@ fn stop_receipt_matches(
         && owner.is_none_or(|value_| value["owner_run_id"].as_str() == Some(value_))
 }
 
-/// The attempt id the stop receipt carries, read the same way
-/// [`stop_receipt_matches`] reads receipts: with an exact attempt the
-/// receipt matched by [`read_exact_receipt`] always carries exactly that
-/// id (it refuses otherwise), so that value IS the receipt's attempt id;
-/// without one, only the legacy flat receipt's `attempt_id` field counts.
-/// `None` — no receipt, or a receipt without an attempt id — leaves the
-/// provider manifest unbound at purge (the receipt gate itself has
-/// already refused anything unpurgeable).
-#[cfg(unix)]
-fn stop_receipt_attempt_id(
-    name: &str,
-    attempt: Option<&str>,
-    paths: &ResolvedPaths,
-) -> Option<String> {
-    if let Some(attempt) = attempt {
-        return Some(attempt.to_owned());
-    }
-    let path = evidence_path(&paths.state_dir, "receipts", name, None).ok()?;
-    let bytes = evidence_bytes(&path).ok()??;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value["attempt_id"].as_str().map(str::to_owned)
-}
-
 struct OwnershipExpected<'a> {
     generation: Option<&'a str>,
     attempt_id: Option<&'a str>,
@@ -5853,18 +5871,12 @@ fn jail_short_id(attempt_id: &str) -> String {
     sha256_hex(attempt_id.as_bytes())[..16].to_string()
 }
 
-/// Whether the provider manifest's LAST jail entry names the jail the
-/// stop receipt's attempt id derives: `<exec file name>/<jail_short_id(attempt id)>`,
-/// with the id hashed exactly as recorded (bytes, no case folding). Pure
-/// and table-tested; purge refuses to remove anything when this does not
-/// hold, so a corrupted-but-parseable provider.json cannot aim the purge
-/// (the SIGKILL sweep and the recursive removals) at another instance's
-/// jail — that would require a 64-bit digest collision with the victim's
-/// attempt id.
-#[cfg(unix)]
+/// The single provider jail must derive from the exact attempt in the
+/// stop receipt. A digest match for one entry does not authorize others.
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn manifest_matches_attempt(entries: &[String], exec_file_name: &str, attempt_id: &str) -> bool {
     let expected = format!("{exec_file_name}/{}", jail_short_id(attempt_id));
-    entries.last().is_some_and(|last| *last == expected)
+    matches!(entries, [entry] if *entry == expected)
 }
 
 #[cfg(test)]
@@ -6885,7 +6897,7 @@ mod tests {
         );
     }
 
-    /// J6: the purge-time manifest binding — the LAST jail entry must be
+    /// J6: the purge-time manifest binding — the single jail entry must be
     /// `<exec file name>/<jail_short_id(stop receipt attempt id)>`; a
     /// different attempt, an empty list, and a case-changed attempt id
     /// (the bytes are hashed exactly as recorded, never folded) all
@@ -6895,17 +6907,16 @@ mod tests {
     /// under test.
     #[test]
     #[cfg(unix)]
-    fn manifest_matches_attempt_binds_the_last_entry_to_the_receipt() {
+    fn manifest_matches_attempt_binds_only_one_jail_to_the_receipt() {
         let pinned_attempt = "b17eb00b5eedc0ffee00000000000001";
         let pinned_jail = "firecracker/f9fc6e81338a0497";
-        // Match: the last entry names the receipt attempt's jail, alone
-        // or after the older entries of a two-jail resume window.
+        // A receipt binds one jail, not additional earlier entries.
         assert!(manifest_matches_attempt(
             &[pinned_jail.to_string()],
             "firecracker",
             pinned_attempt
         ));
-        assert!(manifest_matches_attempt(
+        assert!(!manifest_matches_attempt(
             &[
                 "firecracker/0123456789abcdef".to_string(),
                 pinned_jail.to_string()
@@ -7154,18 +7165,24 @@ mod tests {
         let root = std::path::PathBuf::from(format!("/tmp/vmicro-purge-fc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let state = root.join("state");
+        let generation = "ab12cd34ef56";
+        let scope = super::FirecrackerPurgeScope {
+            generation,
+            attempt: Some("b17eb00b5eedc0ffee00000000000001"),
+            executable: "firecracker",
+        };
         let instance_dir = state.join("demo");
         std::fs::create_dir_all(&instance_dir).unwrap();
         std::fs::write(instance_dir.join("instance.json"), br#"{"pid":1}"#).unwrap();
         std::fs::write(instance_dir.join("disk.json"), br#"{"disk_id":"d"}"#).unwrap();
         std::fs::write(
             instance_dir.join("provider.json"),
-            br#"{"provider":"firecracker","jails":["firecracker/0123456789abcdef"],"workspace":"workspace-demo-ab12cd34ef56.ext4"}"#,
+            br#"{"provider":"firecracker","jails":["firecracker/f9fc6e81338a0497"],"workspace":"workspace-demo-ab12cd34ef56.ext4"}"#,
         )
         .unwrap();
         let workspace = state.join("workspace-demo-ab12cd34ef56.ext4");
         std::fs::write(&workspace, b"disk").unwrap();
-        let jail = state.join("firecracker").join("0123456789abcdef");
+        let jail = state.join("firecracker").join("f9fc6e81338a0497");
         std::fs::create_dir_all(jail.join("root/run")).unwrap();
         std::fs::write(jail.join("root/vmlinux"), b"k").unwrap();
         // A unix socket stands in for the sockets the jail held.
@@ -7177,9 +7194,19 @@ mod tests {
         assert!(listener.is_ok());
 
         // First pass: the provider artifacts go first; the generic purge
-        // refuses on the planted foreign file. (No receipt attempt id:
-        // the J6 manifest binding does not apply.)
-        super::remove_provider_artifacts(&state, "demo", None).unwrap();
+        // refuses on the planted foreign file. The fixture supplies the
+        // authorized attempt without depending on the runner's /proc.
+        assert!(
+            super::remove_provider_artifacts_with_check(&state, "demo", scope, |_, _| {
+                Err("purge jails are not provably quiet".into())
+            })
+            .is_err()
+        );
+        assert!(
+            jail.is_dir() && workspace.is_file(),
+            "unknown jails keep all artifacts"
+        );
+        super::remove_provider_artifacts_with_check(&state, "demo", scope, |_, _| Ok(())).unwrap();
         assert!(!jail.exists(), "the jail directory is removed first");
         assert!(!workspace.exists(), "then the workspace file");
         assert!(
@@ -7193,7 +7220,7 @@ mod tests {
         );
 
         // Second pass: the same sequence succeeds and removes nothing twice.
-        super::remove_provider_artifacts(&state, "demo", None).unwrap();
+        super::remove_provider_artifacts_with_check(&state, "demo", scope, |_, _| Ok(())).unwrap();
         assert!(!jail.exists());
         assert!(!workspace.exists());
         assert!(
@@ -7204,102 +7231,99 @@ mod tests {
         super::purge_instance_directory(&instance_dir).unwrap();
         assert!(!instance_dir.exists());
 
-        // G5: a manifest naming TWO jails (a resume between its pre-jailer
-        // write and its verified rewrite) makes the purge look at every
-        // listed jail: all of them are removed and the workspace goes.
-        // (The refusal while a listed jail still holds a live VMM is the
-        // Linux /proc refusal — first live execution is the lab's.)
-        let two_dir = state.join("twodemo");
-        std::fs::create_dir_all(&two_dir).unwrap();
-        std::fs::write(two_dir.join("disk.json"), br#"{"disk_id":"t"}"#).unwrap();
-        std::fs::write(
-            two_dir.join("provider.json"),
-            br#"{"provider":"firecracker","jails":["firecracker/aaaaaaaaaaaaaaaa","firecracker/bbbbbbbbbbbbbbbb"],"workspace":"workspace-twodemo-ab12cd34ef56.ext4"}"#,
-        )
-        .unwrap();
-        let first_jail = state.join("firecracker").join("aaaaaaaaaaaaaaaa");
-        let second_jail = state.join("firecracker").join("bbbbbbbbbbbbbbbb");
-        std::fs::create_dir_all(first_jail.join("root/run")).unwrap();
-        std::fs::create_dir_all(second_jail.join("root/run")).unwrap();
-        let two_workspace = state.join("workspace-twodemo-ab12cd34ef56.ext4");
-        std::fs::write(&two_workspace, b"disk").unwrap();
-        super::remove_provider_artifacts(&state, "twodemo", None).unwrap();
-        assert!(!first_jail.exists(), "every listed jail goes");
-        assert!(!second_jail.exists(), "every listed jail goes");
-        assert!(!two_workspace.exists());
-
         // A VZ-style instance (no provider.json) purges as before.
         let vz_dir = state.join("vzdemo");
         std::fs::create_dir_all(&vz_dir).unwrap();
         std::fs::write(vz_dir.join("instance.json"), br#"{"pid":2}"#).unwrap();
         std::fs::write(vz_dir.join("disk.json"), br#"{"disk_id":"v"}"#).unwrap();
-        super::remove_provider_artifacts(&state, "vzdemo", None).unwrap();
+        super::remove_provider_artifacts_with_check(&state, "vzdemo", scope, |_, _| Ok(()))
+            .unwrap();
         super::purge_instance_directory(&vz_dir).unwrap();
         assert!(!vz_dir.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// J6: at purge, when the stop receipt carries an attempt id, the
-    /// manifest's LAST jail entry must name that attempt's jail —
-    /// otherwise the purge refuses with a typed error and removes
-    /// NOTHING (the jail, the workspace and the manifest all stay), and
-    /// a manifest that does match removes exactly its own jail.
+    /// Corruption or uncertainty must be refused before the jail check,
+    /// while a positive bound fixture can delete only its own artifacts.
     #[cfg(unix)]
     #[test]
     fn purge_refuses_a_manifest_that_does_not_match_the_stop_receipt() {
         let root =
             std::path::PathBuf::from(format!("/tmp/vmicro-purge-bind-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
         let state = root.join("state");
-        let instance_dir = state.join("demo");
-        std::fs::create_dir_all(&instance_dir).unwrap();
-        std::fs::write(instance_dir.join("disk.json"), br#"{"disk_id":"d"}"#).unwrap();
-        // The manifest names a jail the receipt attempt does NOT derive.
-        std::fs::write(
-            instance_dir.join("provider.json"),
-            br#"{"provider":"firecracker","jails":["firecracker/0123456789abcdef"],"workspace":"workspace-demo-ab12cd34ef56.ext4"}"#,
-        )
-        .unwrap();
+        let instance = state.join("demo");
+        let attempt = "b17eb00b5eedc0ffee00000000000001";
+        let scope = super::FirecrackerPurgeScope {
+            generation: "ab12cd34ef56",
+            attempt: Some(attempt),
+            executable: "firecracker",
+        };
+        let manifest = instance.join("provider.json");
         let workspace = state.join("workspace-demo-ab12cd34ef56.ext4");
+        let own_jail = state.join("firecracker/f9fc6e81338a0497");
+        let foreign_jail = state.join("firecracker/0123456789abcdef");
+        for dir in [&instance, &own_jail, &foreign_jail] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
         std::fs::write(&workspace, b"disk").unwrap();
-        let foreign_jail = state.join("firecracker").join("0123456789abcdef");
-        std::fs::create_dir_all(foreign_jail.join("root/run")).unwrap();
-        // The receipt attempt b17eb00b5eedc0ffee00000000000001 derives
-        // firecracker/f9fc6e81338a0497 (digest pinned with shasum -a 256).
-        let error = super::remove_provider_artifacts(
-            &state,
-            "demo",
-            Some("b17eb00b5eedc0ffee00000000000001"),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error, "provider manifest does not match the stop receipt",
-            "the mismatch refuses"
-        );
-        assert!(foreign_jail.exists(), "nothing was removed");
-        assert!(workspace.exists(), "nothing was removed");
-        assert!(
-            instance_dir.join("provider.json").exists(),
-            "nothing was removed"
-        );
-        // The receipt carrying no attempt id leaves the manifest unbound.
-        super::remove_provider_artifacts(&state, "demo", None).unwrap();
-        assert!(!foreign_jail.exists());
-        assert!(!workspace.exists());
-        // A manifest that DOES match the receipt attempt purges normally.
-        std::fs::create_dir_all(&instance_dir).unwrap();
-        std::fs::write(
-            instance_dir.join("provider.json"),
-            br#"{"provider":"firecracker","jails":["firecracker/f9fc6e81338a0497"],"workspace":"workspace-demo-ab12cd34ef56.ext4"}"#,
-        )
-        .unwrap();
-        std::fs::write(&workspace, b"disk").unwrap();
-        let own_jail = state.join("firecracker").join("f9fc6e81338a0497");
-        std::fs::create_dir_all(own_jail.join("root/run")).unwrap();
-        super::remove_provider_artifacts(&state, "demo", Some("b17eb00b5eedc0ffee00000000000001"))
+        let write_manifest = |entries, disk: &str| {
+            std::fs::write(
+                &manifest,
+                format!(r#"{{"provider":"firecracker","jails":{entries},"workspace":"{disk}"}}"#),
+            )
             .unwrap();
-        assert!(!own_jail.exists(), "the matching jail is removed");
-        assert!(!workspace.exists());
-        let _ = std::fs::remove_dir_all(root);
+        };
+        let refuse = |receipt_attempt, message: &str| {
+            let error = super::remove_provider_artifacts_with_check(
+                &state,
+                "demo",
+                super::FirecrackerPurgeScope {
+                    attempt: receipt_attempt,
+                    ..scope
+                },
+                |_, _| panic!("unowned artifact must be refused before the jail check"),
+            )
+            .unwrap_err();
+            assert!(error.contains(message), "{error}");
+            assert!(own_jail.is_dir() && foreign_jail.is_dir() && manifest.is_file());
+        };
+        let right_disk = "workspace-demo-ab12cd34ef56.ext4";
+        write_manifest(r#"["firecracker/0123456789abcdef"]"#, right_disk);
+        refuse(Some(attempt), "manifest does not match the stop receipt");
+        write_manifest(r#"["other-firecracker/f9fc6e81338a0497"]"#, right_disk);
+        refuse(Some(attempt), "configured executable");
+        write_manifest(
+            r#"["firecracker/0123456789abcdef","firecracker/f9fc6e81338a0497"]"#,
+            right_disk,
+        );
+        refuse(Some(attempt), "ownership of additional jail entries");
+        write_manifest(
+            r#"["firecracker/f9fc6e81338a0497"]"#,
+            "workspace-demo-cafe0011.ext4",
+        );
+        refuse(
+            Some(attempt),
+            "workspace does not match the stop receipt generation",
+        );
+        write_manifest(r#"["firecracker/f9fc6e81338a0497"]"#, right_disk);
+        refuse(None, "requires an exact stop receipt attempt");
+        assert!(workspace.is_file(), "refusal did not touch the disk");
+        let original_workspace = state.join("original-workspace");
+        std::fs::rename(&workspace, &original_workspace).unwrap();
+        std::os::unix::fs::symlink(&original_workspace, &workspace).unwrap();
+        refuse(Some(attempt), "is not a regular file");
+        assert_eq!(std::fs::read(&original_workspace).unwrap(), b"disk");
+        std::fs::remove_file(&workspace).unwrap();
+        std::fs::rename(&original_workspace, &workspace).unwrap();
+
+        super::remove_provider_artifacts_with_check(&state, "demo", scope, |root, jails| {
+            assert_eq!(root, state);
+            assert_eq!(jails, std::slice::from_ref(&own_jail));
+            Ok(())
+        })
+        .unwrap();
+        assert!(!own_jail.exists() && !workspace.exists());
+        assert!(foreign_jail.is_dir(), "a different jail is never adopted");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
