@@ -110,6 +110,7 @@ impl Proof {
             && self.receipt.disk_id.as_deref() == target.disk_id
     }
 
+    #[cfg(test)]
     pub fn prepare(
         target: &super::purge_guard::PurgeTarget<'_>,
         paths: &ResolvedPaths,

@@ -42,6 +42,12 @@ mod cli;
 mod firecracker;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod firecracker_artifacts;
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+mod firecracker_footprint_storage;
+#[cfg(target_os = "linux")]
+mod firecracker_history;
+#[cfg(target_os = "linux")]
+mod firecracker_purge_v2;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod firecracker_retirement;
 mod guest_boot;
@@ -50,6 +56,8 @@ mod helper_capabilities;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hyperv;
 mod lifecycle;
+#[cfg(target_os = "linux")]
+mod linux_process;
 #[cfg(unix)]
 mod purge_guard;
 #[cfg(unix)]
@@ -723,20 +731,22 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                 return 1;
             }
             #[cfg(target_os = "linux")]
-            if owner.is_some()
-                && !scoped_guest_stop_matches(
-                    &name,
-                    (
-                        Some(&generation),
-                        attempt.as_deref(),
-                        owner.as_deref(),
-                        disk_id.as_deref(),
-                    ),
-                    &paths,
-                )
-            {
-                eprintln!("purge refused: exact prior guest shutdown proof required");
-                return 1;
+            if let Some(owner) = owner.as_deref() {
+                let target = purge_guard::PurgeTarget {
+                    name: &name,
+                    generation: &generation,
+                    owner: Some(owner),
+                    attempt: attempt.as_deref(),
+                    disk_id: disk_id.as_deref(),
+                    flushed: flush_guest,
+                };
+                return match firecracker_history::purge_owned(&paths, &target) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("purge refused or incomplete: {error}");
+                        1
+                    }
+                };
             }
             #[cfg(target_os = "macos")]
             let modern_binding = match (&owner, &attempt, &disk_id) {
@@ -984,34 +994,6 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                 eprintln!("purge refused under lifecycle lock: {error}");
                 return 1;
             }
-            #[cfg(target_os = "linux")]
-            if owner.is_some()
-                && !scoped_guest_stop_matches(
-                    &name,
-                    (
-                        Some(&generation),
-                        attempt.as_deref(),
-                        owner.as_deref(),
-                        disk_id.as_deref(),
-                    ),
-                    &paths,
-                )
-            {
-                eprintln!("purge refused: exact prior guest shutdown proof required");
-                return 1;
-            }
-            #[cfg(target_os = "linux")]
-            let retirement = match firecracker_retirement::Proof::prepare(&purge_target, &paths) {
-                Ok(None) if owner.is_some() => {
-                    eprintln!("purge refused: missing exact Firecracker retirement evidence");
-                    return 1;
-                }
-                Ok(value) => value,
-                Err(e) => {
-                    eprintln!("purge refused: {e}");
-                    return 1;
-                }
-            };
             // The instance's provider footprint (if any) goes before the
             // generic directory purge: the receipt checks above proved the
             // instance stopped, the manifest is bound to the receipt's
@@ -1028,13 +1010,6 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
             }
             if let Err(error) = purge_instance_directory(&dir) {
                 eprintln!("purge refused or failed: {error}");
-                return 1;
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(proof) = retirement
-                && let Err(e) = proof.publish(&paths)
-            {
-                eprintln!("purged but retirement evidence incomplete: {e}");
                 return 1;
             }
             release_reservation(&name, Some(&generation), &paths);
@@ -2037,6 +2012,10 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             return 2;
         }
     };
+    if spec.intent == "create" && spec.resume_from_attempt.is_some() {
+        eprintln!("spawn: create cannot name a prior attempt");
+        return 2;
+    }
     let (kernel, rootfs, spec) = match resolve_spawn_spec(spec) {
         Ok(v) => v,
         Err(e) => {
@@ -2064,13 +2043,21 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         eprintln!("spawn: exact prior guest shutdown proof required");
         return 2;
     }
-    let prior_footprint = match verified_firecracker_resume_footprint(&spec, paths) {
-        Ok(footprint) => footprint,
-        Err(error) => {
-            eprintln!("spawn: {error}");
-            return 2;
+    let prior_footprint = if spec.owner_run_id.is_none() {
+        match verified_firecracker_resume_footprint(&spec, paths) {
+            Ok(footprint) => footprint,
+            Err(error) => {
+                eprintln!("spawn: {error}");
+                return 2;
+            }
         }
+    } else {
+        None
     };
+    if let Err(error) = linux_process::require_pidfd_support() {
+        eprintln!("spawn: Firecracker requires observable process-wide pidfd exit: {error}");
+        return 2;
+    }
     let (kernel, rootfs) = match pin_spawn_bundle(kernel, rootfs, &spec, paths) {
         Ok(bundle) => bundle,
         Err(error) => {
@@ -2112,6 +2099,12 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             return 2;
         }
     };
+    if let Err(error) =
+        firecracker_purge_v2::require_no_pending(&paths.state_dir, &_lifecycle, &spec.name)
+    {
+        eprintln!("spawn: Firecracker Purge transaction is unresolved: {error}");
+        return 2;
+    }
     // Managed and standalone commands share the same lifecycle lock and
     // provider namespace. Neither may dispatch over an unresolved managed start.
     if !managed_start_fence_absent(&spec.name, paths) {
@@ -2138,7 +2131,8 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
     }
     if spec.intent == "resume"
         && (!firecracker_owns_resume_disk(&spec, paths)
-            || !matches!(verified_firecracker_resume_footprint(&spec, paths), Ok(observed) if observed == prior_footprint))
+            || (spec.owner_run_id.is_none()
+                && !matches!(verified_firecracker_resume_footprint(&spec, paths), Ok(observed) if observed == prior_footprint)))
     {
         eprintln!("spawn: prior jail proof changed under lifecycle lock");
         return 2;
@@ -2173,6 +2167,25 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         }
     };
     let managed = spec.owner_run_id.is_some();
+    let mut history = spec.owner_run_id.as_ref().map(|owner| {
+        firecracker_history::OwnedStart::new(
+            paths,
+            firecracker_artifacts::footprint::MachineBinding {
+                name: spec.name.clone(),
+                owner_run_id: owner.clone(),
+                generation: generation.clone(),
+                disk_id: disk_id.clone(),
+            },
+            &attempt_id,
+            spec.resume_from_attempt.as_deref(),
+        )
+    });
+    if let Some(owned) = &history
+        && let Err(error) = owned.admit_resume()
+    {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
     let fence = if managed {
         match begin_firecracker_spawn(&spec, &generation, &attempt_id, &disk_id, paths) {
             Ok(fence) => Some(fence),
@@ -2183,6 +2196,12 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         }
     } else {
         None
+    };
+    let mut account = |stage: firecracker::OwnedSpawnStage<'_>| {
+        history
+            .as_mut()
+            .ok_or("missing Firecracker footprint writer")?
+            .observe(stage)
     };
     let result = firecracker::spawn(
         &firecracker::SpawnSpec {
@@ -2209,6 +2228,7 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         paths.config.fc_uid.unwrap_or(1000),
         paths.config.fc_gid.unwrap_or(1000),
         &hash_file,
+        managed.then_some(&mut account as &mut firecracker::OwnedSpawnAccounting<'_>),
     );
     match result {
         Ok(spawned) => {
@@ -2505,7 +2525,7 @@ fn format_capabilities(provider_ready: bool, helpers: serde_json::Value) -> serd
 }
 
 /// The pure capability table over provider launch facts (the
-/// `helper_capability_fields` style): `process_identity` needs the proc
+/// `helper_capability_fields` style): `process_identity` needs process-wide pidfd and proc
 /// files the spawn path reads, `disk_id` needs the launch tools AND kvm,
 /// and the provider always carries the intent evidence.
 #[cfg(any(target_os = "linux", test))]
@@ -2526,8 +2546,8 @@ fn firecracker_helper_capability_fields(
 #[cfg(target_os = "linux")]
 fn firecracker_provider_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
     use std::os::unix::fs::FileTypeExt;
-    let identity_readable = std::fs::read_to_string("/proc/self/stat").is_ok()
-        && std::fs::read_dir("/proc/self/fd").is_ok();
+    let identity_readable = std::fs::read_dir("/proc/self/fd").is_ok()
+        && linux_process::require_pidfd_support().is_ok();
     let launch_tools_resolved = firecracker::resolve_launch_tools(
         &firecracker_configured_bin(paths),
         &firecracker_configured_jailer(paths),
@@ -4591,6 +4611,8 @@ fn stop_unix(
             && current.transport == instance.transport
             && current.vsock_cid == instance.vsock_cid
     };
+    #[cfg(target_os = "linux")]
+    let process_group;
     let firecracker_mode = {
         let _lock = match lock_instance_lifecycle(&paths.state_dir, name) {
             Ok(lock) => lock,
@@ -4619,6 +4641,21 @@ fn stop_unix(
                     );
                     return 1;
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    process_group = match linux_process::RecordedProcess::bind(
+                        current.pid,
+                        current.proc_start,
+                    ) {
+                        Ok(group) => group,
+                        Err(error) => {
+                            eprintln!(
+                                "stop refused: cannot bind Firecracker process identity: {error}"
+                            );
+                            return 1;
+                        }
+                    };
+                }
                 if !live {
                     return finish_confirmed_dead(
                         name,
@@ -4628,6 +4665,8 @@ fn stop_unix(
                         StopFinalization {
                             options,
                             firecracker_stop_mode: None,
+                            #[cfg(target_os = "linux")]
+                            process_group: &process_group,
                             held: &_lock,
                         },
                     );
@@ -4705,9 +4744,13 @@ fn stop_unix(
         }
     };
     let dead = if managed_graceful {
+        #[cfg(target_os = "linux")]
+        let confirms_exit = || process_group.exited().unwrap_or(false);
+        #[cfg(not(target_os = "linux"))]
+        let confirms_exit = || process_confirmed_dead(pid);
         if !wait_for_managed_provider_death(
             std::time::Instant::now() + MANAGED_PROVIDER_STOP_WAIT,
-            || process_confirmed_dead(pid),
+            confirms_exit,
             std::time::Instant::now,
             std::thread::sleep,
         ) {
@@ -4760,6 +4803,8 @@ fn stop_unix(
                     StopFinalization {
                         options,
                         firecracker_stop_mode: firecracker_mode,
+                        #[cfg(target_os = "linux")]
+                        process_group: &process_group,
                         held: &_lock,
                     },
                 ),
@@ -4780,6 +4825,8 @@ fn stop_unix(
                 StopFinalization {
                     options,
                     firecracker_stop_mode: firecracker_mode,
+                    #[cfg(target_os = "linux")]
+                    process_group: &process_group,
                     held: &_lock,
                 },
             )
@@ -5239,7 +5286,11 @@ fn firecracker_stop_admission(
     if instance.socket_path != layout.vsock_socket {
         return Err("recorded Firecracker vsock path is outside the exact attempt layout".into());
     }
-    checked_firecracker_disk(name, instance, paths)
+    checked_firecracker_disk(name, instance, paths)?;
+    if instance.owner_run_id.is_some() {
+        firecracker_history::verify_stop(name, instance, paths)?;
+    }
+    Ok(())
 }
 
 /// The Firecracker provider stop decision goes through the provider
@@ -5275,25 +5326,12 @@ fn plan_provider_stop(instance: &Instance, generation: Option<&str>) -> Result<(
 fn firecracker_terminal_evidence(
     instance: &Instance,
     paths: &ResolvedPaths,
+    process: &linux_process::RecordedProcess,
 ) -> Result<(), &'static str> {
-    let process_start = instance
-        .proc_start
-        .filter(|&start| start != 0)
-        .ok_or("record has no process start token; identity cannot be re-derived")?;
-    let pid = i32::try_from(instance.pid)
-        .ok()
-        .filter(|&pid| pid > 1)
-        .ok_or("recorded Firecracker process id is invalid")?;
-    // SAFETY: pid identifies one positive PID and signal 0 has no effect.
-    let pid_gone = if unsafe { libc::kill(pid, 0) } != 0 {
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    } else {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            firecracker::process_state_from_stat(&stat) == Some('Z')
-                && firecracker::start_ticks_from_stat(&stat) == Some(process_start)
-        })
-    };
-    if !pid_gone {
+    if !process.identifies(instance.pid, instance.proc_start) {
+        return Err("Firecracker process handle is not bound to this stop record");
+    }
+    if !process.exited().map_err(|_| "vmm_process_exit_unknown")? {
         return Err("vmm_process_still_alive");
     }
 
@@ -5340,6 +5378,8 @@ fn require_vz_stop_proofs(
 struct StopFinalization<'a> {
     options: StopOptions,
     firecracker_stop_mode: Option<FirecrackerStopMode>,
+    #[cfg(target_os = "linux")]
+    process_group: &'a linux_process::RecordedProcess,
     held: &'a std::fs::File,
 }
 
@@ -5355,6 +5395,8 @@ fn finish_confirmed_dead(
             retain_reservation,
         },
         firecracker_stop_mode,
+        #[cfg(target_os = "linux")]
+        process_group,
         held,
     }: StopFinalization<'_>,
 ) -> u8 {
@@ -5363,9 +5405,9 @@ fn finish_confirmed_dead(
     // provably gone AND the per-attempt API socket provably silent; a VZ
     // record requires the helper checkpoint corroborating the same spawn.
     #[cfg(target_os = "linux")]
-    if let Err(reason) = firecracker_stop_admission(name, instance, paths)
-        .and_then(|()| firecracker_terminal_evidence(instance, paths).map_err(str::to_owned))
-    {
+    if let Err(reason) = firecracker_stop_admission(name, instance, paths).and_then(|()| {
+        firecracker_terminal_evidence(instance, paths, process_group).map_err(str::to_owned)
+    }) {
         eprintln!(
             "instance {name}: terminal evidence unavailable ({reason}); outcome unknown, \
              preserving record and reservation"
@@ -5392,17 +5434,30 @@ fn finish_confirmed_dead(
             return 1;
         }
     }
-    // A failed payload or namespace sync must not advance runner cleanup.
-    if let Err(error) = write_stop_receipt(
-        name,
-        instance,
-        flush,
-        paths,
-        StopReceiptContext {
-            held: Some(held),
-            firecracker_stop_mode,
-        },
-    ) {
+    #[cfg(target_os = "linux")]
+    let history_already_terminal = match firecracker_history::verify_stop(name, instance, paths) {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            eprintln!("instance {name}: Firecracker history refused Stop: {error}");
+            return 1;
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let history_already_terminal = false;
+    // Once a footprint references a receipt digest, that receipt is
+    // immutable. Retrying marker cleanup must not rewrite it.
+    if !history_already_terminal
+        && let Err(error) = write_stop_receipt(
+            name,
+            instance,
+            flush,
+            paths,
+            StopReceiptContext {
+                held: Some(held),
+                firecracker_stop_mode,
+            },
+        )
+    {
         eprintln!("instance {name}: stop checkpoint not committed: {error}; no runner cleanup");
         return 1;
     }
@@ -5450,6 +5505,11 @@ fn finish_confirmed_dead(
     ) != StopAction::FinishMarkerCleanup
     {
         eprintln!("stop receipt binding or flush is invalid; preserving marker and reservation");
+        return 1;
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = firecracker_history::commit_stop(name, instance, paths) {
+        eprintln!("instance {name}: terminal footprint not committed: {error}; preserving marker");
         return 1;
     }
     if let Err(error) = std::fs::remove_file(&instance.socket_path)

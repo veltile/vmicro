@@ -316,34 +316,61 @@ record write, the identity re-verification): the recorded VMM is
 terminated, the jail swept, the verdict applied, and no instance record is
 kept.
 
-**The provider manifest.** `<state_dir>/<name>/provider.json` is
-`{"provider":"firecracker","jails":["<exec file name>/<16 lowercase hex>",
-…],"workspace":"workspace-<name>-<generation: ≤64 lowercase hex>.ext4"}` —
-every jail that may hold a live VMM at any moment, never empty, no
-duplicates, every entry validated to resolve under `<state_dir>`, plus the
-exact workspace file name. It is written after the workspace exists and
-before the jailer starts. Create records its own jail. Both standalone and managed
-Resume require one previous jail and workspace bound to the exact scoped stop
-receipt (name, owner, disk, generation and attempt). Managed Resume additionally
-requires confirmed guest shutdown. Resume checks that the old jail is quiet,
-then retains it and appends the new jail in one publication before launching.
-No earlier jail or process is removed or signalled by Resume. Missing, malformed,
-changed or extra history is a refusal, not permission to reset the manifest.
+**Checked Linux Stop.** Before requesting shutdown, the engine binds a
+process-level pidfd to the recorded PID, verifying its kernel birth tick
+on both sides of the open. A PID already absent is accepted only on kernel
+`ESRCH` with a matching absence observation. The terminal receipt requires
+the whole process to have exited (or been absent) and the same attempt's API
+socket to be silent. The thread-group leader alone becoming a zombie is not
+proof that other vCPU or I/O threads have exited. A completed, unreaped group
+can still have a `/proc/<pid>` entry. Unsupported pidfds, denial, identity
+changes and an uncertain socket retain state rather than authorize cleanup.
 
-**Purge.** The beta supports a single jail bound to the stopped attempt and
-the configured executable. An ownerless caller must provide the exact disk,
-generation and attempt of a genuinely ownerless scoped receipt. Its jail id is the first 16 lowercase hex digits
-of SHA-256 over the recorded attempt; the workspace must match the generation.
-Under the lifecycle lock, removal requires a regular workspace (or confirmed
-absence) and an exact, quiet jail. A missing attempt directory in its expected
-location permits a retry; partially missing directories, symlinks, unreadable
-process roots, insufficient process visibility or a resident process refuse
-deletion. The root process scan assumes the full host process namespace.
-Firecracker cleanup is only performed on Linux.
+**Managed Firecracker history.** New owned instances write
+`<state_dir>/<name>/provider.json` schema
+`veltile.dev/firecracker-provider-footprint/v2`. It binds the exact machine,
+owner, generation, disk and protected state directory to every retained
+attempt. Each attempt records the full ID, executable basename, and never-reused
+derived jail path. An unbound older manifest is not converted or adopted by a
+managed command. vmcrate may prepare a private registry-only slot in advance;
+its owner, generation and attempt must match the new machine exactly.
 
-**Current limit:** after a successful first Resume both jails remain recorded.
-A further Resume or Purge is held without per-attempt historical ownership
-proof; no silent pruning or manual by-name deletion is part of this contract.
+The lifecycle lock spans the provider dispatch. A durable Reserved record is
+written before the jail and workspace are staged. Image preflight may populate
+a shared immutable bundle cache earlier; that is not a provider launch.
+Prepared records verified
+filesystem identities; LaunchUncertain is durable before starting the jailer;
+Running records the proved VMM PID, birth tick and PID namespace. Unsupported or
+denied process-level pidfds refuse before starting a Firecracker provider. The
+jailer may transfer ownership of the same chroot inode to its configured
+VMM UID. After guest shutdown and whole-process exit, Stop durably records
+the exact terminal receipt digest before removing the active marker. A failed
+or uncertain write leaves evidence for reconciliation, not permission to retry
+or delete.
+
+Managed Resume requires all historical attempts to still be terminal and to
+match their exact receipts, namespace, jail roots and shared workspace. It
+requires the last receipt to match its explicit predecessor, appends a fresh
+attempt, and removes no older resource. Earlier immutable receipts remain
+separate from the new attempt.
+
+**Managed Purge.** Under the same lifecycle lock, a complete read-only check
+validates every retained jail and exact terminal receipt, the workspace, and
+the instance directory and optional vmcrate registry. It refuses readable
+residents and incomplete process visibility, any substituted identity, and
+any undocumented missing artifact. It publishes a durable plan before
+relocating the exact owned objects to a private staging directory. Only objects
+recorded by that plan may be disposed of, using their recorded identities;
+recovery uses the exact journal and revalidates all terminal receipts. New
+spawns stay blocked until the retirement acknowledgement is durable. This is
+a Linux provider operation and does not claim that a hosted test ran KVM.
+
+Standalone removal does not infer ownership from managed receipts. Its
+separate single-jail preflight requires an exact ownerless scoped receipt, disk,
+generation and attempt; it does not use the managed v2 transaction.
+
+The standalone path retains earlier jails but has no independently bound
+multi-attempt cleanup. Neither path uses by-name deletion or silent pruning.
 These checks rely on a private state root with one lifecycle owner, not on
 protection against concurrent writes by another privileged process.
 

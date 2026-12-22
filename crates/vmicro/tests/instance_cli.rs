@@ -2328,6 +2328,8 @@ fn firecracker_resume_preserves_historical_jails_and_refuses_unbound_footprints(
         "vsock_socket":relay.state.join(name).join("rpc.sock")
     });
     let root = relay.state.join(name);
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let manifest = root.join("provider.json");
     let receipt = relay.state.join(format!("receipts/{name}/{attempt}.json"));
     let managed_receipt = std::fs::read(&receipt).unwrap();
@@ -2373,12 +2375,23 @@ fn firecracker_resume_preserves_historical_jails_and_refuses_unbound_footprints(
         ] {
             if let Some(bytes) = &bytes {
                 std::fs::write(&manifest, bytes).unwrap();
+                std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
             } else if manifest.exists() {
                 std::fs::remove_file(&manifest).unwrap();
             }
             let output = spawn_with_fake_helper(&relay, &helper, &spec);
             let error = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(2), "{error}");
+            let expected = if managed {
+                if bytes.is_some() {
+                    "invalid or unsupported Firecracker footprint"
+                } else {
+                    "missing durable Firecracker footprint"
+                }
+            } else {
+                expected
+            };
             assert!(error.contains(expected), "{error}");
             assert_eq!(std::fs::read(&manifest).ok(), bytes);
             assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated");

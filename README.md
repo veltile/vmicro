@@ -7,7 +7,7 @@ agent work. The providers are at different stages:
 
 - **macOS** — Virtualization.framework (VZ) via a small Swift helper; live-verified.
 - **Windows** — Hyper-V provider implemented and host-probed; live checks need a real Hyper-V host.
-- **Linux** — Firecracker provider implemented and host-probed; live checks need a real KVM host. The jailer chroots every VMM into a per-attempt jail under the state directory. A fail-closed failure guard stops what a failed spawn may have left running and removes its artifacts when a `/proc` sweep proves the jail empty, so the same command can be retried; otherwise the jail is kept and the error names the pid — and a non-root caller never gets a removal once the jailer was started. `purge` removes the jail and workspace only behind the stop-receipt checks.
+- **Linux** — Firecracker, with a separate jail for each attempt. A managed launch whose result cannot be proved leaves its fence and artifacts intact; it is not automatically retried or cleaned up. Managed Purge requires every retained attempt's checked stop receipt and filesystem proof. See the [provider contract](docs/contract.md) for supported hosts and recovery rules. Live checks require KVM.
 
 The guest control path is the **vmcrate serial control protocol**: a
 length-prefixed protocol over the VM's serial console (PING/EXEC in v1).

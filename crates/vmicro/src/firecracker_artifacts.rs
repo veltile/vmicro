@@ -194,3 +194,7 @@ impl ProviderArtifacts {
         })
     }
 }
+
+#[cfg(any(target_os = "linux", test))]
+#[path = "firecracker_footprint.rs"]
+pub(crate) mod footprint;

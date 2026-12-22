@@ -394,6 +394,30 @@ fn purge_jail_directories(state: &Path, jail: &Path) -> Result<Option<[Directory
     Ok(Some([root_id, exec_id, jail_id, jail_root_id]))
 }
 
+/// Confirm that no observable process is rooted at any of the held jail
+/// roots. A partial process table is not evidence of emptiness.
+#[cfg(target_os = "linux")]
+pub(crate) fn require_held_jails_quiet<'a>(
+    roots: impl IntoIterator<Item = &'a std::fs::File>,
+    scan: impl FnOnce(&std::collections::HashSet<(u64, u64)>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    if caller_euid() != 0 {
+        return Err(std::io::Error::other(INVISIBLE_PROCESSES_REASON));
+    }
+    let mut targets = std::collections::HashSet::new();
+    for root in roots {
+        let metadata = root.metadata()?;
+        if !metadata.is_dir() || !targets.insert((metadata.dev(), metadata.ino())) {
+            return Err(std::io::Error::other(
+                "invalid or repeated held Firecracker jail root",
+            ));
+        }
+    }
+    scan(&targets)
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn require_quiet_jails(
     state: &Path,
@@ -434,6 +458,7 @@ fn require_quiet_jails(
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceIdentity {
     pub disk_id: String,
     pub digest: String,
@@ -458,10 +483,14 @@ pub fn create_workspace_disk(
     file.set_len(size)
         .map_err(|e| format!("cannot size workspace disk: {e}"))?;
     format(path)?;
+    file.sync_all()
+        .map_err(|e| format!("cannot persist formatted workspace disk: {e}"))?;
     let bytes = serde_json::to_vec(identity).map_err(|e| e.to_string())?;
+    use std::os::unix::fs::OpenOptionsExt;
     let mut out = std::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
+        .mode(0o600)
         .open(metadata)
         .map_err(|e| format!("cannot publish workspace identity: {e}"))?;
     use std::io::Write;
@@ -835,6 +864,20 @@ mod proc_identity {
         let Some(directory_ids) = directory_chain_ids(base, path) else {
             return ApiProbe::Unknown("api socket parent directory cannot be verified");
         };
+        let evidence = probe_socket_leaf(path, connect);
+        if evidence != ApiProbe::Silent {
+            return evidence;
+        }
+        if directory_chain_ids(base, path).as_ref() != Some(&directory_ids) {
+            return ApiProbe::Unknown("api socket parent directory changed during probe");
+        }
+        ApiProbe::Silent
+    }
+
+    fn probe_socket_leaf(
+        path: &Path,
+        connect: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> ApiProbe {
         let socket_id = match socket_file_id(path) {
             Ok(id) => id,
             Err(reason) => return ApiProbe::Unknown(reason),
@@ -864,10 +907,61 @@ mod proc_identity {
             Ok(_) => return ApiProbe::Unknown("api socket changed during probe"),
             Err(reason) => return ApiProbe::Unknown(reason),
         }
-        if directory_chain_ids(base, path).as_ref() != Some(&directory_ids) {
-            return ApiProbe::Unknown("api socket parent directory changed during probe");
-        }
         ApiProbe::Silent
+    }
+
+    /// Probe a live or staged attempt through its held jail-root descriptor.
+    /// The procfs alias points only to the opened run directory, avoiding
+    /// both stale live names and UNIX path limits after the journal renames
+    /// the jail. A partial durable disposal may already have removed run/.
+    #[cfg(target_os = "linux")]
+    pub fn probe_held_api_socket(root: &std::fs::File, run_may_be_gone: bool) -> ApiProbe {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::MetadataExt;
+
+        fn open_run(root: &std::fs::File) -> std::io::Result<std::fs::File> {
+            // SAFETY: root is retained; run is exactly one literal component.
+            let fd = unsafe {
+                libc::openat(
+                    root.as_raw_fd(),
+                    c"run".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: fd is a fresh directory descriptor.
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        }
+
+        fn id(metadata: std::fs::Metadata) -> (u64, u64) {
+            (metadata.dev(), metadata.ino())
+        }
+
+        let run = match open_run(root) {
+            Ok(run) => run,
+            Err(error) if run_may_be_gone && error.raw_os_error() == Some(libc::ENOENT) => {
+                return ApiProbe::Silent;
+            }
+            Err(_) => {
+                return ApiProbe::Unknown("held Firecracker jail run directory cannot be verified");
+            }
+        };
+        let Ok(identity) = run.metadata().map(id) else {
+            return ApiProbe::Unknown("held Firecracker run directory has no identity");
+        };
+        let alias = std::path::PathBuf::from(format!("/proc/self/fd/{}", run.as_raw_fd()));
+        if std::fs::metadata(&alias).map(id).ok() != Some(identity) {
+            return ApiProbe::Unknown("Firecracker run descriptor alias cannot be verified");
+        }
+        let evidence = probe_socket_leaf(&alias.join("api.sock"), connect_api_socket);
+        if evidence == ApiProbe::Silent
+            && open_run(root).and_then(|run| run.metadata()).map(id).ok() != Some(identity)
+        {
+            return ApiProbe::Unknown("held Firecracker run directory changed");
+        }
+        evidence
     }
 
     /// The peer credentials of an established connection to the API
@@ -1003,7 +1097,7 @@ mod proc_identity {
 #[cfg(any(target_os = "linux", test))]
 pub use proc_identity::{probe_api_socket, probe_api_socket_in_state};
 #[cfg(target_os = "linux")]
-pub use proc_identity::{resolve_vmm_identity, terminate_vmm};
+pub use proc_identity::{probe_held_api_socket, resolve_vmm_identity, terminate_vmm};
 
 #[allow(clippy::too_many_arguments)]
 pub fn config_json(
@@ -2638,6 +2732,29 @@ fn wait_for_jailer_preflight(child: &mut Child, log_path: &Path) -> Result<(), S
     }
 }
 
+/// Provider progress remains coupled to the host's durable lifecycle
+/// writer. A failed write after reservation is an uncertain managed start.
+#[cfg(target_os = "linux")]
+pub(crate) enum OwnedSpawnStage<'a> {
+    Reserve {
+        executable: &'a str,
+    },
+    Prepared {
+        layout: &'a FirecrackerLayout,
+        workspace: &'a Path,
+    },
+    LaunchUncertain,
+    Running {
+        layout: &'a FirecrackerLayout,
+        workspace: &'a Path,
+        vmm: VmmIdentity,
+    },
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) type OwnedSpawnAccounting<'a> =
+    dyn for<'stage> FnMut(OwnedSpawnStage<'stage>) -> Result<(), String> + 'a;
+
 /// One jailed spawn attempt. Every refusal runs BEFORE any effect; the
 /// effects then happen in a fixed order (state directory, exclusive jail
 /// skeleton, workspace, staging, jailer, API probes) and a failure guard
@@ -2671,6 +2788,7 @@ pub fn spawn(
     uid: u32,
     gid: u32,
     file_digest: &dyn Fn(&Path) -> Result<String, String>,
+    mut account: Option<&mut OwnedSpawnAccounting<'_>>,
 ) -> Result<SpawnedVmm, String> {
     use std::process::Command;
     // This profile has no NIC, and the jailer is not joined to a custom
@@ -2702,7 +2820,7 @@ pub fn spawn(
         }
     }
     let exec = exec_file_name(&fc).map_err(str::to_string)?;
-    if spec.intent == "resume" {
+    if spec.intent == "resume" && spec.shutdown_attempt.is_none() {
         let previous = spec
             .prior_footprint
             .as_ref()
@@ -2746,6 +2864,10 @@ pub fn spawn(
     }
     let jailer_version = parse_version_output(&String::from_utf8_lossy(&jailer_version.stdout))
         .ok_or("firecracker-preflight: cannot parse jailer version")?;
+    let managed = spec.shutdown_attempt.is_some();
+    if managed != account.is_some() {
+        return Err("managed Firecracker spawn is missing its durable footprint writer".into());
+    }
     // ---- effects, in this order ----
     // (1) the state directory, then the workspace refusal or open.
     std::fs::create_dir_all(state)
@@ -2770,6 +2892,10 @@ pub fn spawn(
     } else {
         open_workspace_disk(&workspace, &metadata, &identity)?;
     }
+    if let Some(record) = account.as_mut() {
+        record(OwnedSpawnStage::Reserve { executable: &exec })
+            .map_err(|error| format!("{MANAGED_SPAWN_HOLD}: reserve footprint: {error}"))?;
+    }
     // (2) from here the failure guard runs on ANY failure: it stops what
     // the jailer may have left in this jail and removes what this spawn
     // created, so the same command can be retried. Everything the guard
@@ -2782,9 +2908,10 @@ pub fn spawn(
     if spec.intent == "create" {
         created.workspace = Some(workspace.clone());
         created.metadata = Some(metadata.clone());
-        created.provider_manifest = Some(manifest.clone());
+        if !managed {
+            created.provider_manifest = Some(manifest.clone());
+        }
     }
-    let managed = spec.shutdown_attempt.is_some();
     let mut jailer_started = false;
     let outcome = (|| -> Result<SpawnedVmm, String> {
         // The attempt directory is created EXCLUSIVELY (`create_dir`) —
@@ -2818,15 +2945,16 @@ pub fn spawn(
                 },
             )?;
         }
-        // (5) Record both attempts before starting a resumed provider.
-        if spec.intent == "create" {
-            write_provider_manifest(
-                &manifest,
-                &[format!("{exec}/{}", layout.short_id)],
-                &workspace_file_name,
-            )?;
-        } else {
-            append_resume_manifest(spec, state, &exec, &workspace_file_name)?;
+        if !managed {
+            if spec.intent == "create" {
+                write_provider_manifest(
+                    &manifest,
+                    &[format!("{exec}/{}", layout.short_id)],
+                    &workspace_file_name,
+                )?;
+            } else {
+                append_resume_manifest(spec, state, &exec, &workspace_file_name)?;
+            }
         }
         // (6) staging: directories the VMM uid can traverse (done above),
         // the pinned kernel and rootfs as hard links (or a verified copy),
@@ -2846,6 +2974,13 @@ pub fn spawn(
         stage_workspace_disk(&workspace, &layout.jail_root.join(JAIL_WORKSPACE_PATH))?;
         apply_workspace_ownership(&workspace, ownership, uid, gid)?;
         verify_stage_access(&layout, uid, gid)?;
+        if let Some(record) = account.as_mut() {
+            record(OwnedSpawnStage::Prepared {
+                layout: &layout,
+                workspace: &workspace,
+            })?;
+            record(OwnedSpawnStage::LaunchUncertain)?;
+        }
         // (7) the jailer, with its own stdio and a bounded preflight
         // window: a jailer that fails before daemonizing is a typed error
         // at once, carrying the head of its log, instead of a 15-second
@@ -2925,6 +3060,13 @@ pub fn spawn(
                 terminate_vmm(identity.pid);
             }
         })?;
+        if let Some(record) = account.as_mut() {
+            record(OwnedSpawnStage::Running {
+                layout: &layout,
+                workspace: &workspace,
+                vmm: identity,
+            })?;
+        }
         Ok(SpawnedVmm {
             pid: identity.pid,
             proc_start: identity.proc_start,
@@ -2938,7 +3080,7 @@ pub fn spawn(
         Ok(spawned) => Ok(spawned),
         Err(error) => Err(finish_spawn_error(
             error,
-            jailer_started,
+            jailer_started || account.is_some(),
             managed,
             |error| {
                 failed_spawn_guard(
@@ -4790,6 +4932,34 @@ mod tests {
         std::fs::write(&plain, b"not a socket").unwrap();
         assert!(matches!(probe_api_socket(&plain), ApiProbe::Unknown(_)));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn held_firecracker_root_refuses_live_or_non_socket_api_and_unknown_missing_run() {
+        let root = PathBuf::from(format!("/tmp/vmicro-held-api-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let held = std::fs::File::open(&root).unwrap();
+        assert!(matches!(
+            probe_held_api_socket(&held, false),
+            ApiProbe::Unknown(_)
+        ));
+        assert_eq!(probe_held_api_socket(&held, true), ApiProbe::Silent);
+        std::fs::create_dir(root.join("run")).unwrap();
+        let path = root.join("run/api.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let stage = root.with_extension("staged");
+        std::fs::rename(&root, &stage).unwrap();
+        assert_eq!(probe_held_api_socket(&held, false), ApiProbe::Answering);
+        drop(listener);
+        assert_eq!(probe_held_api_socket(&held, false), ApiProbe::Silent);
+        std::fs::remove_file(stage.join("run/api.sock")).unwrap();
+        std::fs::write(stage.join("run/api.sock"), b"not a socket").unwrap();
+        assert!(matches!(
+            probe_held_api_socket(&held, false),
+            ApiProbe::Unknown(_)
+        ));
+        std::fs::remove_dir_all(stage).unwrap();
     }
 
     #[test]
