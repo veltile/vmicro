@@ -17,12 +17,12 @@ run_check() {
   fi
 }
 
-run_check 'cargo fmt --check' cargo fmt --all -- --check
-run_check 'host clippy' cargo clippy --all-targets --locked -- -D warnings
-run_check 'aarch64 musl clippy' cargo clippy --target aarch64-unknown-linux-musl --all-targets --locked -- -D warnings
+run_check 'cargo fmt --check' ./scripts/check.sh --fmt
+run_check 'host clippy' ./scripts/check.sh --lint
+run_check 'aarch64 musl clippy' ./scripts/check.sh --lint --target aarch64-unknown-linux-musl
 run_check 'x86_64 GNU check' cargo check --target x86_64-unknown-linux-gnu --tests --locked
-run_check 'cargo test' cargo test --locked
-run_check 'rustdoc' env 'RUSTDOCFLAGS=-D warnings' cargo doc --no-deps --locked
+run_check 'cargo test + inventory' ./scripts/check.sh --test
+run_check 'rustdoc' ./scripts/check.sh --docs
 run_check 'cargo deny' cargo deny check
 run_check 'cargo audit' cargo audit
 run_check 'typos' typos

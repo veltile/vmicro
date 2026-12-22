@@ -1,4 +1,4 @@
 target/
 .build/
-.build/
-.zcode/
+__pycache__/
+/test-log.txt

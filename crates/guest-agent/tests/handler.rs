@@ -122,13 +122,33 @@ fn ping_replies_match_the_relay_semantics() {
         agent.handle(&[OP_PING, 2]).unwrap(),
         vec![OP_PING, OP_FEATURES]
     );
-    assert_eq!(OP_FEATURES, 0x0D, "feature mask must mirror relay v2.0");
+    #[cfg(target_os = "linux")]
+    assert_eq!(OP_FEATURES, 0x3d);
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(OP_FEATURES, 0x0d);
     // A PING body (even a non-2 feature byte) is refused.
     let rejection = agent.handle(&[OP_PING, 3]).unwrap_err();
     assert_eq!(rejection.message(), "PING carries a body");
     assert!(!rejection.fatal());
     let rejection = agent.handle(&[OP_PING, 2, 9]).unwrap_err();
     assert_eq!(rejection.message(), "PING carries a body");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn flush_root_returns_acknowledgement_after_syncfs() {
+    let agent = Agent::new(unique_dir("flush-root"));
+    assert_eq!(
+        agent.handle(&[micro_rpc::OP_FLUSH_ROOT]).unwrap(),
+        vec![micro_rpc::OP_FLUSH_ROOT]
+    );
+    assert_eq!(
+        agent
+            .handle(&[micro_rpc::OP_FLUSH_ROOT, 0])
+            .unwrap_err()
+            .message(),
+        "FLUSH_ROOT carries a body"
+    );
 }
 
 #[test]

@@ -1,0 +1,2 @@
+# Keep the existing CI threshold during the migration.
+too-many-arguments-threshold = 7

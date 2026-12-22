@@ -136,7 +136,10 @@ fn deadline_ms(from_now: Duration) -> u64 {
 fn native_agent_answers_ping_v1_and_v2_identically_to_the_relay() {
     let mut agent = VmAgent::start();
     assert_eq!(agent.exchange(&[OP_PING]), vec![OP_PING]);
-    assert_eq!(agent.exchange(&[OP_PING, 2]), vec![OP_PING, 0x0D]);
+    assert_eq!(
+        agent.exchange(&[OP_PING, 2]),
+        vec![OP_PING, guest_agent::OP_FEATURES]
+    );
     // PING with a body is refused, and the loop keeps serving.
     let error = agent.exchange(&[OP_PING, 3]);
     assert_eq!(error[0], OP_ERROR);
@@ -386,4 +389,70 @@ fn native_agent_parses_usage_and_flags_fail_closed() {
         .unwrap();
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--listen"));
+}
+
+#[test]
+fn native_agent_vsock_listen_usage_conflicts_fail_closed() {
+    // --vsock-listen shares the --vsock option grammar and the transport
+    // conflict rules: an invalid port is a usage error, --stdio plus the
+    // transport flag is a usage error, and off linux the mode itself is
+    // refused up front. Every case here exits 2 BEFORE the mode can bind
+    // or serve — that is also what makes the suite safe on a linux host,
+    // where a well-formed --vsock-listen run would listen forever.
+    for bad in [
+        vec!["--vsock-listen", "abc"],
+        vec!["--vsock-listen", "0"],
+        vec!["--vsock-listen", "--stdio"],
+        vec!["--stdio", "--vsock-listen", "2048"],
+    ] {
+        let status = Command::new(env!("CARGO_BIN_EXE_vmagent"))
+            .args(&bad)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2), "{bad:?}");
+    }
+    // The bare flag parses to the default port, so on linux it would bind
+    // and serve; off linux it is the unsupported-host refusal. Gate it to
+    // the hosts where it exits instead of serving.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let status = Command::new(env!("CARGO_BIN_EXE_vmagent"))
+            .arg("--vsock-listen")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(2));
+    }
+}
+
+#[test]
+fn native_console_has_no_shutdown_capability_or_dispatch() {
+    use micro_rpc::{OP_FEATURE_SHUTDOWN, ShutdownPhase, ShutdownRequest};
+    let mut agent = VmAgent::start();
+    let ping = agent.exchange(&[OP_PING, 2]);
+    assert_eq!(ping[1] & OP_FEATURE_SHUTDOWN, 0);
+    let reply = agent.exchange(
+        &ShutdownRequest::new([1; 16], [2; 16])
+            .unwrap()
+            .encode(ShutdownPhase::Prepare),
+    );
+    assert_eq!(reply[0], OP_ERROR);
+    assert_eq!(agent.exit_code(), 1);
+}
+
+#[test]
+fn opting_in_through_stdio_cannot_enable_a_shutdown_controller() {
+    let child = Command::new(env!("CARGO_BIN_EXE_vmagent"))
+        .args(["--stdio", "--shutdown-attempt", &"01".repeat(16)])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(2));
+    assert!(child.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&child.stderr).contains("shutdown requires Linux PID 1"));
 }

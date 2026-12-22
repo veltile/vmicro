@@ -9,6 +9,38 @@ pub const AF_HYPERV: u16 = 43;
 pub const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum time spent retrying a Hyper-V socket connection.
 pub const CONNECT_BUDGET: Duration = Duration::from_secs(30);
+/// Maximum guest transport frame accepted by this planning layer.
+pub const MAX_FRAME_BYTES: usize = 6 * 1024 * 1024;
+
+/// Explicit bounds for one transport operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoBudget {
+    /// Maximum accepted frame size, capped by [`MAX_FRAME_BYTES`].
+    pub max_frame_bytes: usize,
+    /// Timeout supplied to the eventual platform transport.
+    pub timeout_ms: u64,
+}
+impl IoBudget {
+    /// Reject zero or oversized operation limits.
+    pub fn validate(self) -> Result<Self, &'static str> {
+        if self.max_frame_bytes == 0
+            || self.max_frame_bytes > MAX_FRAME_BYTES
+            || self.timeout_ms == 0
+        {
+            return Err("hypervsock_io_budget_invalid");
+        }
+        Ok(self)
+    }
+}
+
+/// Validate a complete frame against explicit bounds without performing I/O.
+pub fn decode_frame(frame: &[u8], budget: IoBudget) -> Result<&[u8], &'static str> {
+    budget.validate()?;
+    if frame.len() > budget.max_frame_bytes {
+        return Err("hypervsock_frame_too_large");
+    }
+    Ok(frame)
+}
 
 /// Parse a UUID-shaped or compact hexadecimal identifier into 16 bytes.
 pub fn parse_hex_id(value: &str) -> Result<[u8; 16], String> {
@@ -112,5 +144,25 @@ mod tests {
         assert_eq!(a.family, 43);
         assert_eq!(a.vmid, [1; 16]);
         assert_eq!(a.service, [2; 16]);
+    }
+    #[test]
+    fn bounded_frame_fixture_rejects_oversize_and_invalid_budget() {
+        let budget = IoBudget {
+            max_frame_bytes: 4,
+            timeout_ms: 10,
+        };
+        assert_eq!(decode_frame(b"data", budget), Ok(&b"data"[..]));
+        assert_eq!(
+            decode_frame(b"large", budget),
+            Err("hypervsock_frame_too_large")
+        );
+        assert_eq!(
+            IoBudget {
+                max_frame_bytes: MAX_FRAME_BYTES + 1,
+                timeout_ms: 1
+            }
+            .validate(),
+            Err("hypervsock_io_budget_invalid")
+        );
     }
 }

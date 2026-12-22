@@ -2,8 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'rc/**']
   pull_request:
+    branches: [main, 'rc/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -15,83 +20,91 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: 1.100.1
-          components: rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
+      # The toolchain is not pinned in this file: rustup installs the
+      # rust-toolchain.toml pin (1.100.1, profile minimal, with its
+      # rustfmt/clippy components) on the first cargo invocation.
+      - run: ./scripts/check.sh --fmt
 
-  lint:
+  clippy:
     name: lint (clippy)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: 1.100.1
-          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: ./scripts/check.sh --lint
+      - name: Staged Rust lint audit (report only until debt is cleared)
+        continue-on-error: true
+        run: ./scripts/check.sh --lint-audit
 
-  test:
-    name: tests (${{ matrix.os }})
+  typos:
+    name: spelling (typos)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Version pinned to the typos-cli verified locally for this lane.
+      - run: cargo install --locked typos-cli --version 1.53.0
+      - run: typos
+
+  test-macos:
+    name: tests + inventory (macos-15, aarch64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Full workspace test run
+        env:
+          CHECK_TEST_LOG: test-log.txt
+        run: ./scripts/check.sh --test
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-log-macos-15
+          path: test-log.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  test-linux:
+    name: tests + inventory (ubuntu-latest, x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - name: Full workspace test run (Windows-only suite appears as a 0-test block)
+        env:
+          CHECK_TEST_LOG: test-log.txt
+        run: ./scripts/check.sh --test
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-log-ubuntu-latest
+          path: test-log.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  cross-linux:
+    name: cross-check (${{ matrix.target }})
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        target: [aarch64-unknown-linux-musl, x86_64-unknown-linux-gnu]
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
-
-  lints:
-    name: spelling and prose
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: typos
-      - run: typos
-      - uses: errata-ai/vale-action@v2
-        with:
-          files: README.md docs/
-          version: 3.31.0
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: 1.100.1
-      - name: Install Harper CLI
+      - name: Install pinned toolchain, then the cross target
         run: |
-          # Pin this URL to a verified automattic/harper release tag when available.
-          curl -fsSL https://github.com/automattic/harper/releases/latest/download/harper-cli-x86_64-unknown-linux-gnu.tar.gz -o /tmp/harper-cli.tar.gz
-          tar -xzf /tmp/harper-cli.tar.gz -C /tmp
-          chmod +x /tmp/harper-cli
-          sudo install /tmp/harper-cli /usr/local/bin/harper
-      - run: harper lint --quiet --only ThatThan README.md docs/contract.md docs/kernel.md docs/protocol.md docs/vz-helper.md
+          cargo --version
+          rustup target add ${{ matrix.target }}
+      - run: cargo check --locked --all-targets --target ${{ matrix.target }}
 
-  audit:
-    name: dependency audit
-    runs-on: ubuntu-latest
+  test-windows-host:
+    name: Windows x64 host CLI admission (not Hyper-V)
+    runs-on: windows-2022
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: 1.100.1
-      - run: cargo install cargo-audit --version 0.23.0 --locked
-      - run: cargo audit
-
-  rustdoc:
-    name: rustdoc links
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: 1.100.1
-      - uses: Swatinem/rust-cache@v2
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+      - name: Run host CLI fixtures (exclude Unix guest-agent)
+        run: cargo test --locked -p vmicro --test windows_cli_frontend

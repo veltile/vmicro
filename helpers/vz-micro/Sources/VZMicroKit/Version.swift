@@ -7,7 +7,7 @@ import Foundation
 /// `vz-micro <semver> sha256-<hex>` where the digest is SHA-256 of the
 /// running executable, mirroring `vmicro --version` so consumers can pin
 /// both binaries the same way.
-let vzMicroSemVer = "0.1.0"
+let vzMicroSemVer = "0.1.1"
 
 public enum Version {
     public static func line(executablePath: String? = nil) -> String {

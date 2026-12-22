@@ -1,0 +1,46 @@
+# vmicro test inventory — gate data for scripts/check-test-inventory.py.
+#
+# Format: <target-name> <min-passed> [host-tag]; untagged = required on every
+# host the gate runs on; a tagged target is required only on the matching host.
+#
+# macos-aarch64 counts are REAL: full `cargo test --workspace --locked
+# --all-targets --no-fail-fast` on darwin-arm64 (cargo 1.100.1; measured
+# 2026-12-20 after the Firecracker provider chain, the guest-agent
+# PID-1 chain and the R3-F5 round; re-measured after the R3-F6, R3-F7, R3-F8,
+# R3-F9 and R3-F10 rounds), 20 targets, 436 passed, exit 0. No
+# crate has doc-tests (cargo printed no `Doc-tests` block).
+#
+# Minimums are per-host floors: an untagged entry must hold on EVERY host
+# the gate runs on, a tagged entry only on the matching host (for a target
+# listed twice the strictest applicable minimum wins). linux-x86_64 counts
+# are DERIVED from the `#![cfg(...)]`/`#[cfg(...)]` gates in each file (NOT
+# run — no Linux host in this task); the per-line notes say which counts
+# are derived. For files whose only gate is `#![cfg(unix)]` (or none), the
+# linux-x86_64 set compiles identically, so the untagged minimum equals the
+# macos-aarch64 count. Where target_os gates make the linux-x86_64 set
+# larger than the macos-aarch64 set, the Linux floor is a separate
+# linux-x86_64-tagged entry (lib:guest_agent); the untagged minimum stays
+# the all-host floor.
+lib:guest_agent 22                         # real 22 on macos-aarch64 — the all-host floor (vsock 11 of 14 + pid1 6 + hypervsock 3 + stats 1 + forward 1)
+lib:guest_agent 24 linux-x86_64            # derived linux-x86_64 floor: 24 (22 minus the 1 #[cfg(not(target_os = "linux"))] test in src/vsock.rs, plus its 3 #[cfg(target_os = "linux")] tests; all other unit-test fns are ungated under #[cfg(test)] mods)
+bin:vmagent 0 none                         # binary harness has no #[cfg(test)] code: 0 unit tests by design; tagged `none` so it is registered but never required
+test:handler 16                            # real 16 on macos-aarch64; derived: 17 on linux-x86_64 (one #[cfg(target_os = "linux")] test)
+test:interop 1                             # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates; drives the native vmagent build)
+test:stdio_native 11                       # real 11 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] file gate; all 11 #[test] fns ungated — one inner #[cfg(not(target_os = "linux"))] block gate removes no test)
+lib:micro_rpc 12                           # real 12 on macos-aarch64; derived: same on linux-x86_64 (no target_os-gated unit tests)
+test:flush_root 4                          # real 4 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:project_features 4                    # real 4 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:relay_v2 1                            # real 1 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:sec3_deadline_budget 7                # real 7 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
+test:sec3_decode_properties 2              # real 2 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
+test:serial_rpc 9                          # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:stats_protocol 4                      # real 4 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
+bin:vmicro 146                             # derived linux-x86_64 floor = minimum: 175 real on macos-aarch64 minus the 29 macos-only tests — 2 unit tests gated #[cfg(all(test, unix, not(target_os = "linux")))] in src/main.rs, 3 gated #[cfg(target_os = "macos")] in src/purge_guard/tests.rs, 3 gated #[cfg(target_os = "macos")] in src/receipt_storage.rs (the R3-F7 journal-retirement fixtures plus the R3-F9 unlocked-descriptor refusal), and 21 more in the macos-gated modules purge_journal/transaction (14) and vz_peer_identity (7); no linux-only or windows-only unit tests (the 2 hyperv_powershell tests and the Firecracker chain's unit tests are ungated, the three R3-F6 directory-identity tests included — one of them #[cfg(unix)] — the R3-F8 vsock text-protocol tests and the five R3-F10 vsock dial-retry tests included)
+test:firecracker_fixtures 69               # real 94 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only; runs the firecracker.rs module unit tests it includes)
+test:image_manifest 9                      # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
+test:instance_cli 55                       # derived Linux count: 59 macOS tests minus four macOS-only tests; includes single helper probe and failure/timeout regression fixtures
+test:instance_cli 59 macos-aarch64         # full measured macOS fixture count
+test:spawn 9                            # retain the existing portable test floor
+test:spawn 10 linux-x86_64               # includes a Linux CLI fake-provider regression
+test:stop_cli_arguments 1                  # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
+test:windows_cli_frontend 3 windows-x86_64 # whole file is #![cfg(windows)]: 0 tests on macos/linux; Windows host CLI only
