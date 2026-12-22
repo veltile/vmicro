@@ -2,7 +2,9 @@
 //! CLI contract checks against a local reference relay process.
 
 use serde_json::json;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -19,6 +21,62 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// intermittent ~1-in-5 failure. The counter makes roots unique within the
 /// process no matter how close the start timestamps land.
 static RELAY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// One deadline covers all accepts and frame I/O for a mock peer. A
+/// frontend that refuses before dialing must fail the test, not strand the
+/// job joining a listener which will never see a connection.
+struct FixturePeer {
+    stream: UnixStream,
+    deadline: std::time::Instant,
+}
+
+impl FixturePeer {
+    fn accept(listener: &UnixListener, deadline: std::time::Instant) -> Self {
+        listener.set_nonblocking(true).unwrap();
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return Self { stream, deadline };
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("test peer did not accept before its deadline: {error}"),
+            }
+        }
+    }
+
+    fn remaining(&self) -> std::io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "test peer deadline elapsed")
+            })
+    }
+}
+
+impl Read for FixturePeer {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for FixturePeer {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 struct Relay {
     child: std::process::Child,
@@ -182,6 +240,7 @@ while True:
             relay.state.join("test/instance.json"),
             serde_json::to_vec(&json!({
                 "pid": relay.child.id(), "socket_path": &socket, "image": "test-image", "created_unix": 1,
+                "transport":"unix",
                 "proc_start": fixture_process_start_token(relay.child.id())
                 ,"generation":"aaaa1111bbbb", "attempt_id":"0123456789abcdef0123456789abcdef", "owner_run_id":"run-1"
             }))
@@ -2652,13 +2711,11 @@ fn exec_dead_agent_fails_during_negotiation() {
 
 #[test]
 fn exec_v1_peer_falls_back_to_v1_exec() {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
-
     let relay = Relay::start();
     let socket = relay.state.join("test/v1.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         for reply in [vec![b'P'], {
             let mut response = vec![b'E'];
             response.extend_from_slice(&0_u32.to_be_bytes());
@@ -2666,7 +2723,7 @@ fn exec_v1_peer_falls_back_to_v1_exec() {
             response.extend_from_slice(&0_u32.to_be_bytes());
             response
         }] {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = FixturePeer::accept(&listener, deadline);
             let mut prefix = [0; 4];
             stream.read_exact(&mut prefix).unwrap();
             let mut request = vec![0; u32::from_be_bytes(prefix) as usize];
@@ -2699,14 +2756,15 @@ fn exec_v1_peer_falls_back_to_v1_exec() {
 
 #[test]
 fn status_reports_a_v1_agent_without_v2_capabilities() {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
-
     let relay = Relay::start();
+    // Status for an owned Linux run requires the verified Firecracker
+    // endpoint; here the subject is a standalone Unix RPC peer.
+    relay.make_standalone("test");
     let socket = relay.state.join("test/status-v1.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = FixturePeer::accept(&listener, deadline);
         let mut prefix = [0; 4];
         stream.read_exact(&mut prefix).unwrap();
         let mut request = vec![0; u32::from_be_bytes(prefix) as usize];
@@ -2734,14 +2792,15 @@ fn status_reports_a_v1_agent_without_v2_capabilities() {
 
 #[test]
 fn status_reports_advertised_flush_root_capability() {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
-
     let relay = Relay::start();
+    // Status for an owned Linux run requires the verified Firecracker
+    // endpoint; here the subject is a standalone Unix RPC peer.
+    relay.make_standalone("test");
     let socket = relay.state.join("test/status-flush.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = FixturePeer::accept(&listener, deadline);
         let mut prefix = [0; 4];
         stream.read_exact(&mut prefix).unwrap();
         let mut request = vec![0; u32::from_be_bytes(prefix) as usize];
@@ -2769,16 +2828,13 @@ fn status_reports_advertised_flush_root_capability() {
 
 #[test]
 fn exec2_stalled_exchange_uses_remaining_timeout_budget() {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
-    use std::time::Instant;
-
     let relay = Relay::start();
     let socket = relay.state.join("test/stalled.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         for reply in [vec![b'P', 0x09], Vec::new()] {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = FixturePeer::accept(&listener, deadline);
             let mut prefix = [0; 4];
             stream.read_exact(&mut prefix).unwrap();
             let mut request = vec![0; u32::from_be_bytes(prefix) as usize];
@@ -2798,7 +2854,7 @@ fn exec2_stalled_exchange_uses_remaining_timeout_budget() {
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
     data["socket_path"] = json!(socket);
     std::fs::write(&record, serde_json::to_vec(&data).unwrap()).unwrap();
-    let started = Instant::now();
+    let started = std::time::Instant::now();
     let output = relay
         .vmicro()
         .args([
@@ -3033,40 +3089,20 @@ fn modern_bound_guest_operations_reuse_the_existing_lifecycle_lock() {
 
 #[test]
 fn stats_projects_a_negotiated_sample() {
-    use std::io::{Read as _, Write as _};
     let relay = Relay::start();
     let record = relay.state.join("test/instance.json");
     let mut data: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
     let socket = relay.root.join("stats.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
     data["socket_path"] = json!(socket);
     std::fs::write(&record, serde_json::to_vec(&data).unwrap()).unwrap();
-    listener.set_nonblocking(true).unwrap();
     let worker = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut connection = loop {
-            match listener.accept() {
-                Ok((connection, _)) => break connection,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => panic!("stats accept: {error}"),
-            }
-        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut connection = FixturePeer::accept(&listener, deadline);
         // No second connection can carry STATS after this one is accepted.
         drop(listener);
-        connection.set_nonblocking(false).unwrap();
-        connection
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        connection
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        fn reply(connection: &mut std::os::unix::net::UnixStream, request: &[u8], response: &[u8]) {
+        fn reply(connection: &mut FixturePeer, request: &[u8], response: &[u8]) {
             let mut frame = vec![0; 4 + request.len()];
             connection.read_exact(&mut frame).unwrap();
             assert_eq!(&frame[..4], &(request.len() as u32).to_be_bytes());
@@ -3218,9 +3254,8 @@ fn read_only_stats_and_status_do_not_create_state_or_append_logs() {
 #[test]
 fn exec_times_out_with_a_stalled_pipe_still_open() {
     use std::io::Write as _;
-    use std::time::Instant;
     let relay = Relay::start();
-    let started = Instant::now();
+    let started = std::time::Instant::now();
     let mut child = relay
         .vmicro()
         .args([
@@ -3351,6 +3386,7 @@ fn status_and_exec_refuse_regular_file_at_recorded_socket_path() {
     std::fs::write(&file, b"sentinel").unwrap();
     let record = json!({
         "pid": relay.child.id(), "socket_path": file, "image": "test-image", "created_unix": 1,
+        "transport": "unix",
         "generation": "aaaa1111bbbb"
     });
     std::fs::write(
