@@ -1,6 +1,6 @@
 //! Firecracker's on-disk jail layout and artifact manifest.
 //!
-//! Both Unix purge paths can read these records. The Linux-only provider
+//! Unix tests also read these records. The Linux-only provider
 //! owns process inspection, launch and socket operations.
 
 use std::path::{Path, PathBuf};
@@ -79,12 +79,8 @@ pub fn firecracker_layout(
 }
 
 /// The provider footprint of one Firecracker instance, self-describing in
-/// `<state>/<name>/provider.json`: EVERY jail directory that may hold a
-/// live VMM for the instance (normally one; a resume between its
-/// pre-jailer write and its verified rewrite lists the previous jails
-/// ahead of the new one), plus the workspace (disk file) — exactly what
-/// a `purge` — and a verified `resume` retiring its previous attempts —
-/// must remove beyond the generic instance files.
+/// Provider inventory, not proof of ownership. Resume retains the stopped
+/// attempt and its successor in order; no historical jail is retired by Resume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderArtifacts {
     /// Every jail entry `<exec file name>/<jail id>` that may hold a

@@ -710,6 +710,19 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                 return 2;
             }
             #[cfg(target_os = "linux")]
+            if owner.is_none()
+                && let Err(error) = require_standalone_firecracker_purge_receipt(
+                    &name,
+                    &generation,
+                    attempt.as_deref(),
+                    disk_id.as_deref(),
+                    &paths,
+                )
+            {
+                eprintln!("purge refused: {error}");
+                return 1;
+            }
+            #[cfg(target_os = "linux")]
             if owner.is_some()
                 && !scoped_guest_stop_matches(
                     &name,
@@ -959,6 +972,19 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                 }
             }
             #[cfg(target_os = "linux")]
+            if owner.is_none()
+                && let Err(error) = require_standalone_firecracker_purge_receipt(
+                    &name,
+                    &generation,
+                    attempt.as_deref(),
+                    disk_id.as_deref(),
+                    &paths,
+                )
+            {
+                eprintln!("purge refused under lifecycle lock: {error}");
+                return 1;
+            }
+            #[cfg(target_os = "linux")]
             if owner.is_some()
                 && !scoped_guest_stop_matches(
                     &name,
@@ -1022,6 +1048,42 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
             ImageCommand::Resolve { digest } => image_resolve(&digest, &paths),
         },
     }
+}
+
+/// A caller without an owner must present a genuinely ownerless stopped
+/// attempt and its exact disk. Optional CLI flags are not wildcards here.
+#[cfg(target_os = "linux")]
+fn require_standalone_firecracker_purge_receipt(
+    name: &str,
+    generation: &str,
+    attempt: Option<&str>,
+    disk: Option<&str>,
+    paths: &ResolvedPaths,
+) -> Result<(), String> {
+    match std::fs::symlink_metadata(paths.state_dir.join(name).join("provider.json")) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err("provider manifest is not a regular file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("cannot inspect provider manifest: {e}")),
+    }
+    let attempt = attempt
+        .filter(|id| is_valid_attempt_id(id))
+        .ok_or("Firecracker purge requires an exact attempt")?;
+    let disk = disk
+        .filter(|id| is_valid_attempt_id(id))
+        .ok_or("Firecracker purge requires an exact disk id")?;
+    let scope = receipt_scope(name, paths)?.ok_or("missing current scoped stop receipt")?;
+    let receipt = read_resume_receipt_ref(name, &scope, paths)?
+        .ok_or("missing current scoped stop receipt")?;
+    if receipt.owner_run_id.is_some()
+        || receipt.generation.as_deref() != Some(generation)
+        || receipt.attempt_id.as_deref() != Some(attempt)
+        || receipt.disk_id.as_deref() != Some(disk)
+        || !matches!(receipt.flush.as_str(), "confirmed" | "skipped")
+    {
+        return Err("recorded stop owner, generation, attempt or disk differs from caller".into());
+    }
+    Ok(())
 }
 
 /// Remove only the Firecracker footprint bound to this exact stop
@@ -1889,6 +1951,79 @@ fn decode_firecracker_spawn_spec(input: &[u8]) -> Result<SpawnInput, String> {
 }
 
 #[cfg(target_os = "linux")]
+fn firecracker_owns_resume_disk(spec: &SpawnInput, paths: &ResolvedPaths) -> bool {
+    verify_resume_ownership(
+        &spec.name,
+        &OwnershipExpected {
+            generation: spec.generation.as_deref(),
+            attempt_id: None,
+            owner_run_id: spec.owner_run_id.as_deref(),
+            disk_id: spec.disk_id.as_deref(),
+        },
+        spec.attempt_id.as_deref(),
+        paths,
+    )
+}
+
+/// A discarded manifest is not evidence of an empty history. Only the
+/// current scoped receipt can authorize the one previous jail that we retain.
+#[cfg(target_os = "linux")]
+fn verified_firecracker_resume_footprint(
+    spec: &SpawnInput,
+    paths: &ResolvedPaths,
+) -> Result<Option<firecracker_artifacts::ProviderArtifacts>, String> {
+    if spec.intent != "resume" {
+        return Ok(None);
+    }
+    let generation = spec
+        .generation
+        .as_deref()
+        .filter(|g| is_valid_generation(g))
+        .ok_or("resume requires an exact generation")?;
+    let disk = spec
+        .disk_id
+        .as_deref()
+        .filter(|disk| is_valid_attempt_id(disk))
+        .ok_or("resume requires an exact disk id")?;
+    let next = spec
+        .attempt_id
+        .as_deref()
+        .filter(|id| is_valid_attempt_id(id))
+        .ok_or("resume requires a new attempt id")?;
+    let scope = receipt_scope(&spec.name, paths)?.ok_or("missing scoped prior receipt")?;
+    let receipt = read_resume_receipt_ref(&spec.name, &scope, paths)?
+        .ok_or("missing scoped prior receipt")?;
+    let prior = receipt
+        .attempt_id
+        .as_deref()
+        .filter(|id| is_valid_attempt_id(id))
+        .ok_or("missing receipt attempt id")?;
+    if prior.eq_ignore_ascii_case(next)
+        || spec
+            .resume_from_attempt
+            .as_deref()
+            .is_some_and(|expected| expected != prior)
+        || receipt.generation.as_deref() != Some(generation)
+        || receipt.owner_run_id != spec.owner_run_id
+        || receipt.disk_id.as_deref() != Some(disk)
+        || !matches!(receipt.flush.as_str(), "confirmed" | "skipped")
+    {
+        return Err("prior stop receipt does not match this resume".into());
+    }
+    let exec = firecracker::exec_file_name(&firecracker_configured_bin(paths))?;
+    let footprint = firecracker::read_resume_manifest(&paths.state_dir, &spec.name)?;
+    if !manifest_matches_attempt(&footprint.jails, &exec, prior)
+        || footprint.workspace != format!("workspace-{}-{generation}.ext4", spec.name)
+        || jail_short_id(next) == jail_short_id(prior)
+    {
+        return Err(
+            "resume requires exactly one prior jail and workspace bound to its receipt".into(),
+        );
+    }
+    Ok(Some(footprint))
+}
+
+#[cfg(target_os = "linux")]
 fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
     let mut input = Vec::new();
     if let Err(e) = std::io::stdin().read_to_end(&mut input) {
@@ -1909,20 +2044,7 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             return 2;
         }
     };
-    if spec.intent == "resume"
-        && (spec.disk_id.is_none()
-            || !verify_resume_ownership(
-                &spec.name,
-                &OwnershipExpected {
-                    generation: spec.generation.as_deref(),
-                    attempt_id: None,
-                    owner_run_id: spec.owner_run_id.as_deref(),
-                    disk_id: spec.disk_id.as_deref(),
-                },
-                spec.attempt_id.as_deref(),
-                paths,
-            ))
-    {
+    if spec.intent == "resume" && !firecracker_owns_resume_disk(&spec, paths) {
         eprintln!("spawn: resume ownership proof missing or mismatched");
         return 2;
     }
@@ -1942,6 +2064,13 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         eprintln!("spawn: exact prior guest shutdown proof required");
         return 2;
     }
+    let prior_footprint = match verified_firecracker_resume_footprint(&spec, paths) {
+        Ok(footprint) => footprint,
+        Err(error) => {
+            eprintln!("spawn: {error}");
+            return 2;
+        }
+    };
     let (kernel, rootfs) = match pin_spawn_bundle(kernel, rootfs, &spec, paths) {
         Ok(bundle) => bundle,
         Err(error) => {
@@ -2007,6 +2136,13 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         eprintln!("spawn: prior guest shutdown proof changed under lifecycle lock");
         return 2;
     }
+    if spec.intent == "resume"
+        && (!firecracker_owns_resume_disk(&spec, paths)
+            || !matches!(verified_firecracker_resume_footprint(&spec, paths), Ok(observed) if observed == prior_footprint))
+    {
+        eprintln!("spawn: prior jail proof changed under lifecycle lock");
+        return 2;
+    }
     if spec.intent == "create"
         && let Some(owner) = spec.owner_run_id.as_deref()
         && let Err(error) = firecracker_retirement::admit_create(
@@ -2062,6 +2198,7 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             digest,
             jail_id: jail_short_id(&attempt_id),
             shutdown_attempt: spec.owner_run_id.as_ref().map(|_| attempt_id.clone()),
+            prior_footprint,
             port: spec.vsock_port_id.unwrap_or(1024),
             cid,
         },

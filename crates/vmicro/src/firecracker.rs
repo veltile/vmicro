@@ -248,35 +248,105 @@ pub fn write_provider_manifest(
     std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
-/// The jail entries a RESUME writes before its jailer starts: the
-/// previous manifest's entries (a manifest that no longer parses names
-/// no removable jail and is dropped) ahead of this attempt's jail —
-/// through the two-jail window, every jail that may hold a live VMM
-/// stays named. Pure and table-tested; the Linux spawn applies it
-/// verbatim.
-pub fn resume_manifest_entries(
-    previous: Option<&ProviderArtifacts>,
-    exec: &str,
-    jail_id: &str,
-) -> Vec<String> {
-    let this_jail = format!("{exec}/{jail_id}");
-    let mut entries = previous
-        .map(|artifacts| artifacts.jails.clone())
-        .unwrap_or_default();
-    entries.retain(|jail| *jail != this_jail);
-    entries.push(this_jail);
-    entries
+/// Read stopped provider state without accepting a symlink, special file, or
+/// oversized file as an empty history. The lifecycle owner controls the state root.
+#[cfg(unix)]
+pub(crate) fn read_resume_manifest(state: &Path, name: &str) -> Result<ProviderArtifacts, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    for directory in [state.to_path_buf(), state.join(name)] {
+        if !std::fs::symlink_metadata(&directory)
+            .is_ok_and(|metadata| metadata.file_type().is_dir())
+        {
+            return Err("resume provider state directory is absent or not a directory".into());
+        }
+    }
+    let path = state.join(name).join("provider.json");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| format!("cannot open resume provider manifest: {error}"))?;
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err("resume provider manifest is not a regular file".into());
+    }
+    const MAX_BYTES: usize = 16 * 1024;
+    let mut bytes = Vec::new();
+    file.take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read resume provider manifest: {error}"))?;
+    if bytes.len() > MAX_BYTES {
+        return Err("resume provider manifest exceeds its size limit".into());
+    }
+    ProviderArtifacts::parse(&bytes, state, name)
 }
 
-/// The jail entries a verified resume's manifest finally lists: this
-/// attempt's jail, then every previous jail whose retirement did not
-/// complete (still live, or its removal failed) — a leftover stays
-/// named, so a later purge still sees it. Pure and table-tested; the
-/// Linux retire applies it verbatim.
-pub fn retired_manifest_entries(this_jail: String, unretired: Vec<String>) -> Vec<String> {
-    let mut entries = vec![this_jail];
-    entries.extend(unretired);
-    entries
+/// Keep the authenticated previous attempt first; a resume never signals or
+/// removes a historical jail. A reused short id is not a new attempt.
+fn resume_manifest_entries(
+    previous: &ProviderArtifacts,
+    exec: &str,
+    jail_id: &str,
+) -> Result<Vec<String>, String> {
+    let this_jail = format!("{exec}/{jail_id}");
+    if previous.jails.len() != 1 || previous.jails.contains(&this_jail) {
+        return Err("resume requires one independently bound, distinct prior jail".into());
+    }
+    let mut entries = previous.jails.clone();
+    entries.push(this_jail);
+    Ok(entries)
+}
+
+/// Publish the retained history with one rename; never truncate the only
+/// provider manifest in place. Its parent is a private, lifecycle-locked directory.
+#[cfg(target_os = "linux")]
+fn append_resume_manifest(
+    spec: &SpawnSpec,
+    state: &Path,
+    exec: &str,
+    workspace: &str,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let previous = spec
+        .prior_footprint
+        .as_ref()
+        .ok_or("missing prior jail proof")?;
+    if &read_resume_manifest(state, &spec.name)? != previous {
+        return Err("prior jail manifest changed before publication".into());
+    }
+    let entries = resume_manifest_entries(previous, exec, &spec.jail_id)?;
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "provider": "firecracker", "jails": entries, "workspace": workspace
+    }))
+    .map_err(|e| e.to_string())?;
+    let dir = state.join(&spec.name);
+    let staging = dir.join(format!(".provider-{}.tmp", spec.jail_id));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staging)
+        .map_err(|e| format!("cannot stage provider manifest: {e}"))?;
+    let publish = || -> Result<(), String> {
+        file.write_all(&bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        if &read_resume_manifest(state, &spec.name)? != previous {
+            return Err("prior jail manifest changed while staging".into());
+        }
+        std::fs::rename(&staging, dir.join("provider.json")).map_err(|e| e.to_string())?;
+        std::fs::File::open(dir)
+            .and_then(|file| file.sync_all())
+            .map_err(|e| e.to_string())
+    };
+    let result = publish();
+    if result.is_err() {
+        let _ = std::fs::remove_file(staging);
+    }
+    result
 }
 
 /// Every retained jail needs a complete, read-only preflight before purge.
@@ -1085,6 +1155,8 @@ pub struct SpawnSpec {
     pub jail_id: String,
     /// Exact owned boot attempt, used by guest shutdown admission.
     pub shutdown_attempt: Option<String>,
+    /// Exact stopped footprint admitted under the supervisor lifecycle lock.
+    pub prior_footprint: Option<ProviderArtifacts>,
     pub port: u16,
     /// The vsock CID allocated for this attempt (D6): allocated by the
     /// supervisor under the lifecycle lock, persisted in the record, and
@@ -2234,7 +2306,7 @@ pub fn sweep_final_verdict(euid: u32, pass: SweepVerdict) -> SweepVerdict {
 /// /proc, makes the whole sweep Undetermined; and a NON-ROOT caller
 /// never gets an `Empty` pass ([`sweep_final_verdict`] — under hidepid
 /// other users' processes are invisible). Consequence: a non-root
-/// caller never has a failed spawn's (or a retiring jail's) artifacts
+/// caller never has a failed spawn's artifacts
 /// removed once a jailer may have started; root is unaffected.
 #[cfg(target_os = "linux")]
 fn sweep_jail(jail_root: &Path) -> SweepVerdict {
@@ -2289,74 +2361,6 @@ fn sweep_jail(jail_root: &Path) -> SweepVerdict {
     }
 }
 
-/// A verified resume retires the PREVIOUS attempts' jails named in the
-/// manifest written before the jailer started: the same parse/validate
-/// and sweep rules as a purge apply, and each jail different from this
-/// attempt's is removed only when the sweep proves it empty. One whose
-/// retirement does not complete — still live, or its removal failed —
-/// STAYS NAMED in the final manifest, so a later purge still sees it.
-/// The manifest is rewritten with the final form only after every
-/// retirement attempt; every failure is reported on stderr, never fatal.
-#[cfg(target_os = "linux")]
-fn retire_previous_jails(
-    manifest_path: &Path,
-    state: &Path,
-    name: &str,
-    exec: &str,
-    jail_id: &str,
-    workspace: &str,
-) {
-    let this_jail = format!("{exec}/{jail_id}");
-    let previous = std::fs::read(manifest_path)
-        .ok()
-        .and_then(|bytes| ProviderArtifacts::parse(&bytes, state, name).ok());
-    let Some(previous) = previous else {
-        // No parseable previous footprint: nothing to retire.
-        if let Err(error) = write_provider_manifest(manifest_path, &[this_jail], workspace) {
-            eprintln!("spawn: cannot update the provider manifest: {error}");
-        }
-        return;
-    };
-    let mut unretired = Vec::new();
-    for jail in &previous.jails {
-        if *jail == this_jail {
-            continue; // the same jail: nothing to retire
-        }
-        let jail_dir = state.join(jail);
-        match sweep_jail(&jail_dir.join("root")) {
-            SweepVerdict::Empty => {
-                if let Err(error) = std::fs::remove_dir_all(&jail_dir) {
-                    eprintln!(
-                        "spawn: the previous jail {} could not be removed: {error}",
-                        jail_dir.display()
-                    );
-                    unretired.push(jail.clone());
-                }
-            }
-            SweepVerdict::Occupied { pid } => {
-                eprintln!(
-                    "spawn: the previous jail {} was kept: {}",
-                    jail_dir.display(),
-                    kept_jail_reason_text(pid, KeepReason::Unreadable)
-                );
-                unretired.push(jail.clone());
-            }
-            SweepVerdict::Undetermined { pid, reason } => {
-                eprintln!(
-                    "spawn: the previous jail {} was kept: {}",
-                    jail_dir.display(),
-                    kept_jail_reason_text(pid, reason)
-                );
-                unretired.push(jail.clone());
-            }
-        }
-    }
-    let final_jails = retired_manifest_entries(this_jail, unretired);
-    if let Err(error) = write_provider_manifest(manifest_path, &final_jails, workspace) {
-        eprintln!("spawn: cannot update the provider manifest: {error}");
-    }
-}
-
 pub(crate) const MANAGED_SPAWN_HOLD: &str = "managed-spawn-uncertain";
 
 fn finish_spawn_error(
@@ -2374,13 +2378,8 @@ fn finish_spawn_error(
 }
 
 #[cfg(target_os = "linux")]
-fn require_previous_jails_quiet(state: &Path, name: &str, manifest: &Path) -> Result<(), String> {
-    let previous = ProviderArtifacts::parse(
-        &std::fs::read(manifest).map_err(|e| e.to_string())?,
-        state,
-        name,
-    )?;
-    for jail in previous.jails {
+fn require_previous_jails_quiet(state: &Path, previous: &ProviderArtifacts) -> Result<(), String> {
+    for jail in &previous.jails {
         let directory = state.join(jail);
         let id = directory_id(&directory.join("root")).map_err(|e| e.to_string())?;
         let (residents, unknown) = classify_proc_roots(id).map_err(|e| e.to_string())?;
@@ -2703,6 +2702,17 @@ pub fn spawn(
         }
     }
     let exec = exec_file_name(&fc).map_err(str::to_string)?;
+    if spec.intent == "resume" {
+        let previous = spec
+            .prior_footprint
+            .as_ref()
+            .ok_or("missing prior jail proof")?;
+        if &read_resume_manifest(state, &spec.name)? != previous {
+            return Err("prior jail manifest changed before provider dispatch".into());
+        }
+        resume_manifest_entries(previous, &exec, &spec.jail_id)?;
+        require_previous_jails_quiet(state, previous)?;
+    }
     let layout = firecracker_layout(state, &exec, &spec.jail_id)?;
     // A jail directory is never reused, and a non-positive guest vsock
     // port has no listener; both refuse before any effect.
@@ -2775,9 +2785,6 @@ pub fn spawn(
         created.provider_manifest = Some(manifest.clone());
     }
     let managed = spec.shutdown_attempt.is_some();
-    if managed && spec.intent == "resume" {
-        require_previous_jails_quiet(state, &spec.name, &manifest)?;
-    }
     let mut jailer_started = false;
     let outcome = (|| -> Result<SpawnedVmm, String> {
         // The attempt directory is created EXCLUSIVELY (`create_dir`) —
@@ -2811,14 +2818,7 @@ pub fn spawn(
                 },
             )?;
         }
-        // (5) the provider manifest: the instance's provider footprint is
-        // self-describing and names EVERY jail that may hold a live VMM.
-        // Written after the workspace exists and BEFORE the jailer
-        // starts. A `create` lists this attempt's jail; a `resume` lists
-        // the previous entries ahead of it ([`resume_manifest_entries`]),
-        // so a crash between the two writes leaves both jails named. The
-        // previous entries are retired only once the new VMM is verified
-        // (`retire_previous_jails` below).
+        // (5) Record both attempts before starting a resumed provider.
         if spec.intent == "create" {
             write_provider_manifest(
                 &manifest,
@@ -2826,14 +2826,7 @@ pub fn spawn(
                 &workspace_file_name,
             )?;
         } else {
-            let previous = std::fs::read(&manifest)
-                .ok()
-                .and_then(|bytes| ProviderArtifacts::parse(&bytes, state, &spec.name).ok());
-            write_provider_manifest(
-                &manifest,
-                &resume_manifest_entries(previous.as_ref(), &exec, &layout.short_id),
-                &workspace_file_name,
-            )?;
+            append_resume_manifest(spec, state, &exec, &workspace_file_name)?;
         }
         // (6) staging: directories the VMM uid can traverse (done above),
         // the pinned kernel and rootfs as hard links (or a verified copy),
@@ -2932,20 +2925,6 @@ pub fn spawn(
                 terminate_vmm(identity.pid);
             }
         })?;
-        // The new VMM is configured and running: the PREVIOUS attempts'
-        // jails named in the pre-jailer manifest can retire now, and the
-        // manifest takes its final form (this attempt's jail, plus any
-        // previous jail whose retirement did not complete).
-        if spec.intent == "resume" && !managed {
-            retire_previous_jails(
-                &manifest,
-                state,
-                &spec.name,
-                &exec,
-                &layout.short_id,
-                &workspace_file_name,
-            );
-        }
         Ok(SpawnedVmm {
             pid: identity.pid,
             proc_start: identity.proc_start,
@@ -5062,85 +5041,25 @@ mod tests {
         assert!(ProviderArtifacts::parse(extra.as_bytes(), state, "demo").is_err());
     }
 
-    /// G5: a resume's manifest names every jail that may hold a live VMM
-    /// at any moment — BEFORE the verification rewrite it lists the
-    /// previous entries ahead of this attempt's jail (a stale manifest
-    /// that no longer parses is dropped; the new jail is never listed
-    /// twice); AFTER the verification it lists this attempt's jail plus
-    /// only the previous jails whose retirement did not complete.
     #[test]
-    fn resume_manifest_entries_before_and_after_verification() {
-        let parse = |jails: &[&str]| ProviderArtifacts {
-            jails: jails.iter().map(|jail| jail.to_string()).collect(),
-            workspace: "workspace-demo-g1.ext4".into(),
-        };
-        // Before verification: the previous entries stay ahead of the new
-        // jail — a crash between the two writes leaves both jails named.
-        assert_eq!(
-            resume_manifest_entries(
-                Some(&parse(&["firecracker/aaaaaaaaaaaaaaaa"])),
-                "firecracker",
-                "bbbbbbbbbbbbbbbb",
-            ),
-            vec![
-                "firecracker/aaaaaaaaaaaaaaaa".to_string(),
-                "firecracker/bbbbbbbbbbbbbbbb".to_string(),
-            ]
-        );
-        // No previous manifest: the pre-jailer form is the new jail alone.
-        assert_eq!(
-            resume_manifest_entries(None, "firecracker", "bbbbbbbbbbbbbbbb"),
-            vec!["firecracker/bbbbbbbbbbbbbbbb".to_string()]
-        );
-        // An entry equal to the new jail is never duplicated.
-        assert_eq!(
-            resume_manifest_entries(
-                Some(&parse(&[
-                    "firecracker/aaaaaaaaaaaaaaaa",
-                    "firecracker/bbbbbbbbbbbbbbbb",
-                ])),
-                "firecracker",
-                "bbbbbbbbbbbbbbbb",
-            ),
-            vec![
-                "firecracker/aaaaaaaaaaaaaaaa".to_string(),
-                "firecracker/bbbbbbbbbbbbbbbb".to_string(),
-            ]
-        );
-
-        // After verification: only the new jail, plus every previous jail
-        // whose retirement did not complete — a leftover stays named, so
-        // a later purge still sees it.
-        assert_eq!(
-            retired_manifest_entries("firecracker/bbbbbbbbbbbbbbbb".to_string(), vec![]),
-            vec!["firecracker/bbbbbbbbbbbbbbbb".to_string()]
-        );
-        assert_eq!(
-            retired_manifest_entries(
-                "firecracker/bbbbbbbbbbbbbbbb".to_string(),
-                vec!["firecracker/aaaaaaaaaaaaaaaa".to_string()],
-            ),
-            vec![
-                "firecracker/bbbbbbbbbbbbbbbb".to_string(),
-                "firecracker/aaaaaaaaaaaaaaaa".to_string(),
-            ]
-        );
-        // And the written form parses back with those directories.
-        let state = Path::new("/state");
-        let final_manifest = ProviderArtifacts {
-            jails: retired_manifest_entries(
-                "firecracker/bbbbbbbbbbbbbbbb".to_string(),
-                vec!["firecracker/aaaaaaaaaaaaaaaa".to_string()],
-            ),
-            workspace: "workspace-demo-g1.ext4".into(),
+    fn resume_retains_one_previous_jail_and_never_silently_rewrites_history() {
+        let old = "firecracker/aaaaaaaaaaaaaaaa".to_owned();
+        let new = "firecracker/bbbbbbbbbbbbbbbb".to_owned();
+        let previous = ProviderArtifacts {
+            jails: vec![old.clone()],
+            workspace: "workspace-demo-acde.ext4".into(),
         };
         assert_eq!(
-            final_manifest.jail_dirs(state),
-            vec![
-                PathBuf::from("/state/firecracker/bbbbbbbbbbbbbbbb"),
-                PathBuf::from("/state/firecracker/aaaaaaaaaaaaaaaa"),
-            ]
+            resume_manifest_entries(&previous, "firecracker", "bbbbbbbbbbbbbbbb").unwrap(),
+            [old.clone(), new.clone()]
         );
+        assert!(resume_manifest_entries(&previous, "firecracker", "aaaaaaaaaaaaaaaa").is_err());
+        let multiple = ProviderArtifacts {
+            jails: vec![old.clone(), new],
+            ..previous.clone()
+        };
+        assert!(resume_manifest_entries(&multiple, "firecracker", "cccccccccccccccc").is_err());
+        assert_eq!(previous.jails, [old]);
     }
 
     // Firecracker v1.19.0 (src/vmm/src/devices/virtio/vsock/unix/muxer.rs):

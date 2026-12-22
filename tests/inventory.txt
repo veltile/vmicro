@@ -39,6 +39,7 @@ bin:vmicro 146                             # derived linux-x86_64 floor = minimu
 test:firecracker_fixtures 69               # real 94 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only; runs the firecracker.rs module unit tests it includes)
 test:image_manifest 9                      # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:instance_cli 56                       # Linux includes a live no-signal Stop regression and excludes four macOS-only fixtures
+test:instance_cli 58 linux-x86_64          # prior-footprint and caller-binding regressions
 test:instance_cli 59 macos-aarch64         # full measured macOS fixture count
 test:spawn 9                            # retain the existing portable test floor
 test:spawn 10 linux-x86_64               # includes a Linux CLI fake-provider regression

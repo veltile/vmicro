@@ -322,28 +322,30 @@ kept.
 every jail that may hold a live VMM at any moment, never empty, no
 duplicates, every entry validated to resolve under `<state_dir>`, plus the
 exact workspace file name. It is written after the workspace exists and
-before the jailer starts: `create` lists this attempt's jail; `resume`
-lists the previous entries ahead of the new one, and after the new VMM is
-verified each previous jail is swept, removed only when proven empty, and
-the manifest is rewritten with the new jail plus any jail whose retirement
-did not complete (so a leftover stays named and purgeable).
+before the jailer starts. Create records its own jail. Both standalone and managed
+Resume require one previous jail and workspace bound to the exact scoped stop
+receipt (name, owner, disk, generation and attempt). Managed Resume additionally
+requires confirmed guest shutdown. Resume checks that the old jail is quiet,
+then retains it and appends the new jail in one publication before launching.
+No earlier jail or process is removed or signalled by Resume. Missing, malformed,
+changed or extra history is a refusal, not permission to reset the manifest.
 
-**Purge.** Purge is gated by the stop receipts (name, generation, owner,
-attempt; flush `confirmed` or `skipped`) before anything is removed. The
-provider footprint then goes before the generic directory purge. When the
-stop receipt carries an attempt id, the manifest's LAST jail entry must
-equal `<exec file name>/<jail_short_id(attempt id)>` — the first 16
-lowercase hex digits of SHA-256 over the receipt's attempt id bytes —
-otherwise purge refuses with `provider manifest does not match the stop
-receipt` and removes nothing (a corrupted-but-parseable manifest cannot aim
-the purge at another instance's jail). A process still chrooted into ANY
-listed jail refuses with `firecracker_jail_still_in_use: <pid>`; this
-per-pid check is **defense-in-depth behind the stop receipts** (a hidepid
-host can hide a resident from it). Then every listed jail directory is
-removed, then the workspace file (a regular file, never a symlink), then
-the generic instance-directory purge (which admits `provider.json`). The
-order is retry-safe. Instances of other providers (no `provider.json`)
-purge exactly as before.
+**Purge.** The beta supports a single jail bound to the stopped attempt and
+the configured executable. An ownerless caller must provide the exact disk,
+generation and attempt of a genuinely ownerless scoped receipt. Its jail id is the first 16 lowercase hex digits
+of SHA-256 over the recorded attempt; the workspace must match the generation.
+Under the lifecycle lock, removal requires a regular workspace (or confirmed
+absence) and an exact, quiet jail. A missing attempt directory in its expected
+location permits a retry; partially missing directories, symlinks, unreadable
+process roots, insufficient process visibility or a resident process refuse
+deletion. The root process scan assumes the full host process namespace.
+Firecracker cleanup is only performed on Linux.
+
+**Current limit:** after a successful first Resume both jails remain recorded.
+A further Resume or Purge is held without per-attempt historical ownership
+proof; no silent pruning or manual by-name deletion is part of this contract.
+These checks rely on a private state root with one lifecycle owner, not on
+protection against concurrent writes by another privileged process.
 
 **Linux project recreation.** For a fully bound project purge, the runtime
 checks the provider workspace against the receipt generation before cleanup.

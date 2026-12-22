@@ -2307,6 +2307,154 @@ fn create_repeat_on_existing_slot_refuses_before_helper_mutation() {
     );
 }
 
+/// The only process in this fixture is a local reference relay. A foreign
+/// historical directory remains ordinary data; no actual provider can run.
+#[cfg(target_os = "linux")]
+#[test]
+fn firecracker_resume_preserves_historical_jails_and_refuses_unbound_footprints() {
+    let mut relay = Relay::start();
+    let bundle = relay.root.join("bundle");
+    std::fs::create_dir(&bundle).unwrap();
+    std::fs::write(bundle.join("vmlinux"), b"kernel").unwrap();
+    std::fs::write(bundle.join("rootfs.ext4"), b"rootfs").unwrap();
+    let helper = ownership_fake_helper(&relay.root);
+    let (name, generation, owner, disk) = stopped_owned_disk_fixture(&relay, &helper, &bundle);
+    let attempt = "0123456789abcdef0123456789abcdef";
+    let mut spec = json!({
+        "intent":"resume", "name":name, "image":bundle, "disk_id":disk,
+        "generation":generation, "owner_run_id":owner, "resume_from_attempt":attempt,
+        "attempt_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cpu":2, "memory_mb":1024,
+        "overlay":relay.state.join(name).join("overlay.img"),
+        "vsock_socket":relay.state.join(name).join("rpc.sock")
+    });
+    let root = relay.state.join(name);
+    let manifest = root.join("provider.json");
+    let receipt = relay.state.join(format!("receipts/{name}/{attempt}.json"));
+    let managed_receipt = std::fs::read(&receipt).unwrap();
+    let original_disk = std::fs::read(root.join("disk.json")).unwrap();
+    let jail = "no-firecracker-fixture/3eb1bd439947eb76";
+    let other = "no-firecracker-fixture/ffffffffffffffff";
+    let sentinel = relay.state.join(other).join("root/marker");
+    std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+    std::fs::write(&sentinel, b"unrelated").unwrap();
+    let workspace = format!("workspace-{name}-{generation}.ext4");
+    let record = |jails: &[&str], ws: &str| {
+        serde_json::to_vec(&json!({
+            "provider":"firecracker", "jails":jails, "workspace":ws
+        }))
+        .unwrap()
+    };
+    for managed in [true, false] {
+        if !managed {
+            let mut standalone: serde_json::Value =
+                serde_json::from_slice(&managed_receipt).unwrap();
+            let fields = standalone.as_object_mut().unwrap();
+            fields.remove("owner_run_id");
+            fields.remove("firecracker_stop_mode");
+            std::fs::write(&receipt, serde_json::to_vec(&standalone).unwrap()).unwrap();
+            spec.as_object_mut().unwrap().remove("owner_run_id");
+        }
+        for (bytes, expected) in [
+            (None, "cannot open resume provider manifest"),
+            (Some(b"{".to_vec()), "invalid provider.json"),
+            (Some(record(&[other], &workspace)), "exactly one prior jail"),
+            (
+                Some(record(&[other, jail], &workspace)),
+                "exactly one prior jail",
+            ),
+            (
+                Some(record(&[jail], &format!("workspace-{name}-beef.ext4"))),
+                "exactly one prior jail",
+            ),
+            (
+                Some(record(&["other-executable/3eb1bd439947eb76"], &workspace)),
+                "exactly one prior jail",
+            ),
+        ] {
+            if let Some(bytes) = &bytes {
+                std::fs::write(&manifest, bytes).unwrap();
+            } else if manifest.exists() {
+                std::fs::remove_file(&manifest).unwrap();
+            }
+            let output = spawn_with_fake_helper(&relay, &helper, &spec);
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{error}");
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(std::fs::read(&manifest).ok(), bytes);
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated");
+            assert_eq!(
+                std::fs::read(root.join("disk.json")).unwrap(),
+                original_disk
+            );
+            assert!(
+                relay.child.try_wait().unwrap().is_none(),
+                "fixture process must survive"
+            );
+            assert!(!root.join("instance.json").exists());
+            assert!(!relay.state.join("managed-starts").exists());
+        }
+    }
+    // A valid ownerless footprint passes admission; the deliberately nonexistent
+    // executable is the next refusal, not a launch or a substitute provider.
+    std::fs::write(&manifest, record(&[jail], &workspace)).unwrap();
+    let output = spawn_with_fake_helper(&relay, &helper, &spec);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(error.contains("firecracker binary is missing"), "{error}");
+    assert_eq!(
+        std::fs::read(&manifest).unwrap(),
+        record(&[jail], &workspace)
+    );
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn firecracker_purge_cannot_borrow_the_recorded_owner_or_omit_the_disk() {
+    let relay = Relay::start();
+    let helper = ownership_fake_helper(&relay.root);
+    let (name, generation, owner, disk) = stopped_owned_disk_fixture(&relay, &helper, &relay.root);
+    let attempt = "0123456789abcdef0123456789abcdef";
+    let instance = relay.state.join(name);
+    let footprint = instance.join("provider.json");
+    let workspace = format!("workspace-{name}-{generation}.ext4");
+    std::fs::write(&footprint, serde_json::to_vec(&json!({
+        "provider":"firecracker", "jails":["firecracker/3eb1bd439947eb76"], "workspace": workspace
+    })).unwrap()).unwrap();
+    std::fs::write(relay.state.join(&workspace), b"retain").unwrap();
+    let paths = [
+        format!("receipts/{name}/{attempt}.json"),
+        format!("receipts/{name}/resume.json"),
+        format!("{name}/disk.json"),
+        format!("{name}/provider.json"),
+        workspace,
+    ];
+    let names = paths.each_ref().map(String::as_str);
+    let before = protected_bytes(&relay, &names);
+    for args in [
+        vec!["--disk-id", disk],
+        vec!["--owner", "foreign", "--disk-id", disk],
+        vec!["--owner", owner],
+    ] {
+        let outcome = relay
+            .vmicro()
+            .args([
+                "purge",
+                "--name",
+                name,
+                "--generation",
+                generation,
+                "--attempt",
+                attempt,
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!outcome.status.success(), "unexpected purge success");
+        assert_eq!(protected_bytes(&relay, &names), before);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn stop_resume_stop_retains_two_exact_receipts_and_the_same_disk() {

@@ -471,6 +471,7 @@ fn api_put_and_patch_preserve_json_entity_headers() {
         digest: "digest".into(),
         jail_id: "0123456789abcdef".into(),
         shutdown_attempt: None,
+        prior_footprint: None,
         port: 1024,
         cid: 7,
     };
@@ -790,6 +791,7 @@ fn api_peer_observes_all_configuration_calls_before_instance_start() {
         digest: "sha256:pin".into(),
         jail_id: "0123456789abcdef".into(),
         shutdown_attempt: None,
+        prior_footprint: None,
         port: 1024,
         cid: 7,
     };
