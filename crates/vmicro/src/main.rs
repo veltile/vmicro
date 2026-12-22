@@ -45,6 +45,7 @@ mod firecracker_artifacts;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod firecracker_retirement;
 mod guest_boot;
+mod helper_capabilities;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hyperv;
@@ -603,16 +604,7 @@ fn run(command: Command) -> u8 {
 fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
     match command {
         Command::Capabilities => {
-            let helpers = capabilities_helpers(&paths);
-            println!(
-                "{}",
-                serde_json::json!({
-                    "schema_version": 1, "delegated_spawn": supports_delegated_spawn(&paths),
-                    "project_flush": supports_project_flush(&paths),
-                    "project_guest_shutdown": cfg!(target_os = "linux"),
-                    "helpers": helpers
-                })
-            );
+            println!("{}", capabilities_document(&paths));
             0
         }
         Command::Exec {
@@ -2313,115 +2305,25 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
     }
 }
 
-fn supports_delegated_spawn(paths: &ResolvedPaths) -> bool {
+fn capabilities_document(paths: &ResolvedPaths) -> serde_json::Value {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some() {
+        return format_capabilities(true, firecracker_provider_capabilities(paths));
+    }
+    let helpers = helper_capabilities::observe(paths);
     #[cfg(target_os = "macos")]
-    {
-        let Ok((helper, _)) = runtime_path(paths) else {
-            return false;
-        };
-        let Ok(result) = std::process::Command::new(helper)
-            .arg("capabilities")
-            .output()
-        else {
-            return false;
-        };
-        let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap_or_default();
-        result.status.success()
-            && payload
-                .get("schema_version")
-                .and_then(serde_json::Value::as_u64)
-                == Some(1)
-            && payload
-                .get("owner_generation")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = paths;
-        false
-    }
+    let provider_ready = helpers.ownership_handshake();
+    #[cfg(not(target_os = "macos"))]
+    let provider_ready = false;
+    format_capabilities(provider_ready, helpers.advertised_fields())
 }
 
-fn helper_capability_fields(payload: &serde_json::Value) -> serde_json::Value {
-    let handshake_ok = payload
-        .get("schema_version")
-        .and_then(serde_json::Value::as_u64)
-        == Some(1)
-        && payload
-            .get("owner_generation")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true);
-    let advertised =
-        |name| handshake_ok && payload.get(name).and_then(serde_json::Value::as_bool) == Some(true);
+fn format_capabilities(provider_ready: bool, helpers: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
-        "process_identity": advertised("process_identity"),
-        "disk_id": advertised("disk_id"),
-        "intent": advertised("intent")
+        "schema_version": 1, "delegated_spawn": provider_ready,
+        "project_flush": provider_ready, "project_guest_shutdown": cfg!(target_os = "linux"),
+        "helpers": helpers
     })
-}
-
-/// Probe the configured platform helper once for its v1 ownership handshake
-/// and forward only positively advertised helper capabilities. Failure,
-/// malformed JSON, and legacy helper output all fail closed to false fields.
-fn probe_helper_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
-    use std::process::Stdio;
-    let unavailable = || {
-        serde_json::json!({
-            "process_identity": false, "disk_id": false, "intent": false
-        })
-    };
-    let Ok((helper, _)) = runtime_path(paths) else {
-        return unavailable();
-    };
-    let Ok(mut child) = std::process::Command::new(helper)
-        .arg("capabilities")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return unavailable();
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let Ok(output) = child.wait_with_output() else {
-                    return unavailable();
-                };
-                let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                else {
-                    return unavailable();
-                };
-                return helper_capability_fields(&payload);
-            }
-            Ok(Some(_)) => return unavailable(),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return unavailable();
-            }
-        }
-    }
-}
-
-/// The `helpers` answer for `vmicro capabilities`: on Linux the selected
-/// Firecracker provider answers from its own launch facts, never from a
-/// VZ helper probe; every other host keeps the platform-helper probe and
-/// fails closed.
-fn capabilities_helpers(paths: &ResolvedPaths) -> serde_json::Value {
-    #[cfg(target_os = "linux")]
-    if supports_delegated_spawn(paths) {
-        return firecracker_provider_capabilities(paths);
-    }
-    probe_helper_capabilities(paths)
 }
 
 /// The pure capability table over provider launch facts (the
@@ -2487,59 +2389,6 @@ fn firecracker_configured_jailer(paths: &ResolvedPaths) -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| paths.config.fc_jailer.clone())
         .unwrap_or_else(|| PathBuf::from("jailer"))
-}
-
-#[cfg(target_os = "macos")]
-fn supports_project_flush(paths: &ResolvedPaths) -> bool {
-    use std::process::Stdio;
-    let Ok((helper, _)) = runtime_path(paths) else {
-        return false;
-    };
-    let Ok(mut child) = std::process::Command::new(helper)
-        .arg("capabilities")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return false;
-                }
-                let Ok(output) = child.wait_with_output() else {
-                    return false;
-                };
-                let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                else {
-                    return false;
-                };
-                return payload["schema_version"].as_u64() == Some(1)
-                    && payload["owner_generation"].as_bool() == Some(true);
-            }
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
-            _ => {
-                let _ = child.kill();
-                return false;
-            }
-        }
-    }
-}
-/// Linux advertises guest root flush when the Firecracker provider is
-/// configured: the flush dials the sealed transport and the Linux agent
-/// negotiates the FLUSH_ROOT feature bit (D5).
-#[cfg(target_os = "linux")]
-fn supports_project_flush(paths: &ResolvedPaths) -> bool {
-    std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some()
-}
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn supports_project_flush(_paths: &ResolvedPaths) -> bool {
-    false
 }
 
 fn runtime_path(paths: &ResolvedPaths) -> Result<(PathBuf, &'static str), String> {
@@ -6060,9 +5909,9 @@ mod tests {
     use super::lock_instance_lifecycle;
     use super::{
         Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput,
-        firecracker_helper_capability_fields, forwarded_cmdline, helper_capability_fields,
-        hyperv_powershell, jail_short_id, resolve_spawn_spec, sha256_hex, stopped_state_for_record,
-        validate_forwards, version_line, write_stop_receipt,
+        firecracker_helper_capability_fields, forwarded_cmdline, hyperv_powershell, jail_short_id,
+        resolve_spawn_spec, sha256_hex, stopped_state_for_record, validate_forwards, version_line,
+        write_stop_receipt,
     };
     #[cfg(unix)]
     use super::{manifest_matches_attempt, mint_attempt_id};
@@ -6676,29 +6525,33 @@ mod tests {
 
     #[test]
     fn helper_capabilities_forward_only_true_fields_after_ownership_handshake() {
-        let payload = serde_json::json!({
+        let observe = |payload: serde_json::Value| {
+            crate::helper_capabilities::Observation::decode(&serde_json::to_vec(&payload).unwrap())
+                .unwrap()
+        };
+        let payload = observe(serde_json::json!({
             "schema_version": 1, "owner_generation": true,
             "process_identity": true, "disk_id": false, "intent": true
-        });
+        }));
         assert_eq!(
-            helper_capability_fields(&payload),
+            payload.advertised_fields(),
             serde_json::json!({
                 "process_identity": true, "disk_id": false, "intent": true
             })
         );
-        let legacy = serde_json::json!({ "schema_version": 1, "owner_generation": true });
+        let legacy = observe(serde_json::json!({ "schema_version": 1, "owner_generation": true }));
         assert_eq!(
-            helper_capability_fields(&legacy),
+            legacy.advertised_fields(),
             serde_json::json!({
                 "process_identity": false, "disk_id": false, "intent": false
             })
         );
-        let wrong_handshake = serde_json::json!({
+        let wrong_handshake = observe(serde_json::json!({
             "schema_version": 2, "owner_generation": false,
             "process_identity": true, "disk_id": true, "intent": true
-        });
+        }));
         assert_eq!(
-            helper_capability_fields(&wrong_handshake),
+            wrong_handshake.advertised_fields(),
             serde_json::json!({
                 "process_identity": false, "disk_id": false, "intent": false
             })

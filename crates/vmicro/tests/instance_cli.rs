@@ -2306,46 +2306,126 @@ fn reserved_service_names_are_rejected_as_instances() {
     }
 }
 
+fn run_capabilities_helper(body: &str) -> std::process::Output {
+    let relay = Relay::start();
+    let helper = relay.root.join("capabilities-helper.sh");
+    let invocation_log = relay.root.join("helper-invocations");
+    let state = relay.root.join("capabilities-must-not-create-state");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\n[ \"$#\" -eq 1 ] && [ \"$1\" = capabilities ] || exit 9\nprintf 'probe\\n' >> \"$CAPABILITY_INVOCATIONS\"\n{body}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = relay
+        .vmicro()
+        .env_remove("VMICRO_FC_BIN")
+        .env("VMICRO_CONFIG", relay.root.join("absent-config"))
+        .env("VMICRO_STATE_DIR", &state)
+        .env("VMICRO_VZ_HELPER", &helper)
+        .env("CAPABILITY_INVOCATIONS", &invocation_log)
+        .arg("capabilities")
+        .output()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(invocation_log).unwrap(),
+        "probe\n",
+        "exactly one helper invocation per capability document"
+    );
+    assert!(!state.exists(), "capabilities must remain read-only");
+    output
+}
+
+fn capabilities_document(output: &std::process::Output) -> serde_json::Value {
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).lines().count(), 1);
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(payload["schema_version"], 1);
+    payload
+}
+
 #[test]
 fn capabilities_forwards_helper_identity_disk_and_intent_fields() {
-    use std::os::unix::fs::PermissionsExt;
-    let relay = Relay::start();
-    let helper = relay.root.join("fake-helper.sh");
-    let run_capabilities = |payload: &str| {
-        std::fs::write(
-            &helper,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' '{}'\n",
-                payload.replace('\'', "'\\''")
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        relay
-            .vmicro()
-            .env("VMICRO_VZ_HELPER", &helper)
-            .arg("capabilities")
-            .output()
-            .unwrap()
-    };
-    let current = run_capabilities(
-        r#"{"schema_version":1,"owner_generation":true,"process_identity":true,"disk_id":true,"intent":true}"#,
+    let current = run_capabilities_helper(
+        r#"printf '%s\n' '{"schema_version":1,"owner_generation":true,"process_identity":true,"disk_id":true,"intent":true}'"#,
     );
-    assert!(current.status.success());
-    let current: serde_json::Value = serde_json::from_slice(&current.stdout).unwrap();
-    assert_eq!(current["helpers"]["process_identity"], true);
-    assert_eq!(current["helpers"]["disk_id"], true);
-    assert_eq!(current["helpers"]["intent"], true);
-    assert_eq!(current["schema_version"], 1);
-    assert!(current.get("delegated_spawn").is_some());
-    assert!(current.get("project_flush").is_some());
+    assert!(current.stderr.is_empty());
+    let current = capabilities_document(&current);
+    assert_eq!(
+        current["helpers"],
+        json!({"process_identity":true,"disk_id":true,"intent":true})
+    );
+    let supports_vz = cfg!(target_os = "macos");
+    assert_eq!(current["delegated_spawn"], supports_vz);
+    assert_eq!(current["project_flush"], supports_vz);
 
-    let legacy = run_capabilities(r#"{"schema_version":1,"owner_generation":true}"#);
-    assert!(legacy.status.success());
-    let legacy: serde_json::Value = serde_json::from_slice(&legacy.stdout).unwrap();
-    assert_eq!(legacy["helpers"]["process_identity"], false);
-    assert_eq!(legacy["helpers"]["disk_id"], false);
-    assert_eq!(legacy["helpers"]["intent"], false);
+    let legacy =
+        run_capabilities_helper(r#"printf '%s\n' '{"schema_version":1,"owner_generation":true}'"#);
+    assert!(legacy.stderr.is_empty());
+    let legacy = capabilities_document(&legacy);
+    assert_eq!(
+        legacy["helpers"],
+        json!({"process_identity":false,"disk_id":false,"intent":false})
+    );
+    assert_eq!(legacy["delegated_spawn"], supports_vz);
+    assert_eq!(legacy["project_flush"], supports_vz);
+
+    let unsupported = run_capabilities_helper(
+        r#"printf '%s\n' '{"schema_version":1,"owner_generation":false,"process_identity":true,"disk_id":true,"intent":true}'"#,
+    );
+    assert!(unsupported.stderr.is_empty());
+    assert_unavailable_capabilities(&unsupported);
+}
+
+fn assert_unavailable_capabilities(output: &std::process::Output) {
+    let payload = capabilities_document(output);
+    assert_eq!(
+        payload["helpers"],
+        json!({"process_identity":false,"disk_id":false,"intent":false})
+    );
+    assert_eq!(payload["delegated_spawn"], false);
+    assert_eq!(payload["project_flush"], false);
+}
+
+#[test]
+fn capability_observation_failures_are_reported_without_claiming_support() {
+    for (body, reason) in [
+        (
+            "printf '%s' '{not json'",
+            "invalid helper capabilities JSON object",
+        ),
+        (
+            r#"printf '%s' '{"schema_version":1,"owner_generation":true,"process_identity":"true"}'"#,
+            "invalid helper capabilities JSON object",
+        ),
+        (
+            "echo private-helper-message >&2; exit 9",
+            "helper exited unsuccessfully",
+        ),
+        (
+            "printf '%20000s' x",
+            "helper stdout exceeded the 16 KiB limit",
+        ),
+    ] {
+        let result = run_capabilities_helper(body);
+        assert_unavailable_capabilities(&result);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("helper observation failed"), "{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!stderr.contains("private-helper-message"), "{stderr}");
+    }
+}
+
+#[test]
+fn capability_observation_deadline_bounds_a_slow_helper() {
+    let started = std::time::Instant::now();
+    let result = run_capabilities_helper("exec /bin/sleep 15");
+    assert_unavailable_capabilities(&result);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("timed out (2-second deadline)"), "{stderr}");
+    assert!(started.elapsed() < Duration::from_secs(8));
 }
 
 #[test]
