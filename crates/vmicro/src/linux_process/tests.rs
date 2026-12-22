@@ -142,5 +142,5 @@ fn empty_thread_root_is_not_generally_proof_of_absence() {
     assert!(task_without_user_root("8 (leader exited) Z 1 8 8 0 0 0"));
     assert!(!task_without_user_root("8 (live user task) S 1 8 8 0 0 0"));
     assert!(!task_without_user_root("8 (unknown) S"));
-    assert!(!task_without_user_root("unparseable thread state"));
+    assert!(!task_without_user_root("malformed thread state"));
 }
