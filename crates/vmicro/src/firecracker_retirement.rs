@@ -6,13 +6,23 @@ use super::{
 };
 use std::{fs, path::PathBuf};
 
+pub(super) struct NewRun<'a> {
+    pub name: &'a str,
+    pub owner: &'a str,
+    pub generation: &'a str,
+    pub attempt: &'a str,
+    pub disk: &'a str,
+}
+
 /// The caller holds the lifecycle lock across admission and spawn.
 pub(super) fn admit_create(
-    name: &str,
-    owner: &str,
-    generation: &str,
-    attempt: &str,
-    disk: &str,
+    NewRun {
+        name,
+        owner,
+        generation,
+        attempt,
+        disk,
+    }: NewRun<'_>,
     paths: &ResolvedPaths,
 ) -> Result<(), String> {
     if receipt_scope(name, paths)?.is_none() {
@@ -115,8 +125,11 @@ impl Proof {
         let Some(raw) = evidence_bytes(&manifest)? else {
             return Ok(None);
         };
-        let artifacts =
-            super::firecracker::ProviderArtifacts::parse(&raw, &paths.state_dir, target.name)?;
+        let artifacts = super::firecracker_artifacts::ProviderArtifacts::parse(
+            &raw,
+            &paths.state_dir,
+            target.name,
+        )?;
         let proof = Self::current(target.name, paths)?;
         if !proof.matches(target) || artifacts.workspace != proof.workspace() {
             return Err("provider workspace or stop binding mismatch".into());
@@ -282,11 +295,71 @@ mod tests {
         }
         assert!(Proof::verified("demo", &paths).unwrap().matches(&target));
         let next = "cccccccccccccccccccccccccccccccc";
-        assert!(admit_create("demo", "owner", "abcd", next, next, &paths).is_ok());
-        assert!(admit_create("demo", "other", "abcd", next, next, &paths).is_err());
-        assert!(admit_create("demo", "owner", "acbd", next, next, &paths).is_err());
-        assert!(admit_create("demo", "owner", "abcd", attempt, next, &paths).is_err());
-        assert!(admit_create("demo", "owner", "abcd", next, disk, &paths).is_err());
+        assert!(
+            admit_create(
+                NewRun {
+                    name: "demo",
+                    owner: "owner",
+                    generation: "abcd",
+                    attempt: next,
+                    disk: next
+                },
+                &paths
+            )
+            .is_ok()
+        );
+        assert!(
+            admit_create(
+                NewRun {
+                    name: "demo",
+                    owner: "other",
+                    generation: "abcd",
+                    attempt: next,
+                    disk: next
+                },
+                &paths
+            )
+            .is_err()
+        );
+        assert!(
+            admit_create(
+                NewRun {
+                    name: "demo",
+                    owner: "owner",
+                    generation: "acbd",
+                    attempt: next,
+                    disk: next
+                },
+                &paths
+            )
+            .is_err()
+        );
+        assert!(
+            admit_create(
+                NewRun {
+                    name: "demo",
+                    owner: "owner",
+                    generation: "abcd",
+                    attempt,
+                    disk: next
+                },
+                &paths
+            )
+            .is_err()
+        );
+        assert!(
+            admit_create(
+                NewRun {
+                    name: "demo",
+                    owner: "owner",
+                    generation: "abcd",
+                    attempt: next,
+                    disk
+                },
+                &paths
+            )
+            .is_err()
+        );
         fs::write(&workspace, b"unexpected").unwrap();
         assert!(Proof::verified("demo", &paths).is_err());
         fs::remove_file(&workspace).unwrap();
@@ -331,10 +404,12 @@ mod tests {
                 &instance,
                 true,
                 &paths,
-                Some(&lock),
-                Some(
-                    crate::lifecycle::FirecrackerStopMode::GuestShutdownAcceptedAndTerminalObserved,
-                ),
+                crate::StopReceiptContext {
+                    held: Some(&lock),
+                    firecracker_stop_mode: Some(
+                        crate::lifecycle::FirecrackerStopMode::GuestShutdownAcceptedAndTerminalObserved,
+                    ),
+                },
             )
             .unwrap();
             // No VM is present; the same CLI path can replay exact typed proof.

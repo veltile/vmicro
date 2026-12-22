@@ -19,22 +19,9 @@ impl VmId {
         // Exactly two shapes: N = 32 ASCII hex with no separators, or
         // D = 36 with dashes strictly at the 8-4-4-4-12 positions. Both
         // letter cases are accepted; every other grouping is refused.
-        let hex = |c: char| c.is_ascii_hexdigit();
         let well_formed = match value.len() {
-            32 => value.chars().all(hex),
-            36 => {
-                value.as_bytes()[8] == b'-'
-                    && value.as_bytes()[13] == b'-'
-                    && value.as_bytes()[18] == b'-'
-                    && value.as_bytes()[23] == b'-'
-                    && value.char_indices().all(|(i, c)| {
-                        if matches!(i, 8 | 13 | 18 | 23) {
-                            c == '-'
-                        } else {
-                            hex(c)
-                        }
-                    })
-            }
+            32 => value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            36 => value.bytes().enumerate().all(dashed_guid_byte),
             _ => false,
         };
         if !well_formed {
@@ -50,6 +37,14 @@ impl VmId {
     }
     pub fn format(self) -> String {
         format_guid(&self.0)
+    }
+}
+
+fn dashed_guid_byte((index, byte): (usize, u8)) -> bool {
+    if matches!(index, 8 | 13 | 18 | 23) {
+        byte == b'-'
+    } else {
+        byte.is_ascii_hexdigit()
     }
 }
 

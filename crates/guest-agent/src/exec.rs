@@ -176,6 +176,21 @@ impl Pipes {
         })
     }
 
+    fn record_chunk(&self, key: u8, chunk: &[u8]) {
+        let mut buffer = match key {
+            0 => self.stdout.lock().expect("stdout buffer lock"),
+            _ => self.stderr.lock().expect("stderr buffer lock"),
+        };
+        let space = OUTPUT_CAP_BYTES.saturating_sub(buffer.len());
+        let kept = chunk.len().min(space);
+        buffer.extend_from_slice(&chunk[..kept]);
+        if kept < chunk.len() {
+            // Keep draining to avoid blocking the child, but never return
+            // silently truncated output.
+            self.overflow.store(true, Ordering::Release);
+        }
+    }
+
     fn take_output(&self) -> (Vec<u8>, Vec<u8>, bool) {
         let mut stdout_guard = self.stdout.lock().expect("stdout buffer lock");
         let mut stderr_guard = self.stderr.lock().expect("stderr buffer lock");
@@ -193,24 +208,7 @@ fn spawn_reader(pipe: impl Read + Send + 'static, key: u8, pipes: Arc<Pipes>) {
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => {
-                    let mut buffer = match key {
-                        0 => pipes.stdout.lock().expect("stdout buffer lock"),
-                        _ => pipes.stderr.lock().expect("stderr buffer lock"),
-                    };
-                    let space = OUTPUT_CAP_BYTES.saturating_sub(buffer.len());
-                    if space == 0 {
-                        // Drained but discarded: the child must never block
-                        // on a full pipe, yet output is never returned
-                        // silently truncated.
-                        pipes.overflow.store(true, Ordering::Release);
-                    } else if n <= space {
-                        buffer.extend_from_slice(&chunk[..n]);
-                    } else {
-                        buffer.extend_from_slice(&chunk[..space]);
-                        pipes.overflow.store(true, Ordering::Release);
-                    }
-                }
+                Ok(n) => pipes.record_chunk(key, &chunk[..n]),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 // A read error after the group is killed behaves like EOF;
                 // the exit status or the deadline verdict carries the result.

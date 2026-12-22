@@ -381,6 +381,18 @@ fn hypervsock_mode(agent: &Agent, vmid: [u8; 16], service: [u8; 16]) -> ExitCode
     }
 }
 
+fn start_forwards(forwards: &[forward::Forward]) {
+    for item in forwards.iter().cloned() {
+        let _ = std::thread::Builder::new()
+            .name(format!("forward-{}", item.port))
+            .spawn(move || {
+                if let Err(e) = forward::serve(item) {
+                    eprintln!("vmagent: forward listener failed: {e}");
+                }
+            });
+    }
+}
+
 /// `--vsock` mode: dial the host control port and serve the framed protocol
 /// over the connection. The console stdio is NOT served while this mode is
 /// active — the console stays diagnostics-out via stderr (the VZ helper
@@ -415,15 +427,7 @@ fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> Exit
         };
         if !forwards_started {
             forwards_started = true;
-            for item in forwards.clone() {
-                let _ = std::thread::Builder::new()
-                    .name(format!("forward-{}", item.port))
-                    .spawn(move || {
-                        if let Err(e) = forward::serve(item) {
-                            eprintln!("vmagent: forward listener failed: {e}");
-                        }
-                    });
-            }
+            start_forwards(&forwards);
         }
         let mut reader = match stream.try_clone() {
             Ok(reader) => reader,

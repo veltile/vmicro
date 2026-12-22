@@ -266,15 +266,17 @@ fn replacement_or_changed_bytes_after_sync_refuse() {
         sealed_fixture(&path, &bytes);
         let result = f.exact(|file, step| {
             real_sync(file, step)?;
-            if step == SyncStage::StateRoot {
-                if replace {
+            match (step, replace) {
+                (SyncStage::StateRoot, true) => {
                     fs::rename(&path, f.0.join("old-terminal"))?;
                     sealed_fixture(&path, &bytes);
-                } else {
+                }
+                (SyncStage::StateRoot, false) => {
                     let mut changed = terminal();
                     changed["monotonic_ns"] = serde_json::json!(13);
                     fs::write(&path, serde_json::to_vec(&changed).unwrap())?;
                 }
+                _ => {}
             }
             Ok(())
         });

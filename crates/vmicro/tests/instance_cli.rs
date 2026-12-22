@@ -26,6 +26,18 @@ struct Relay {
     state: PathBuf,
     stderr_path: PathBuf,
 }
+fn reap_relay(relay_pid: i32) {
+    loop {
+        let reaped = unsafe { libc::waitpid(relay_pid, std::ptr::null_mut(), 0) };
+        if reaped == relay_pid
+            || (reaped == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD))
+        {
+            break;
+        }
+    }
+}
+
 impl Relay {
     /// Relay location and captured stderr for panic messages. `Drop` deletes
     /// the root, so callers must embed the text itself, not just the path.
@@ -136,17 +148,7 @@ while True:
         // parent's waitpid clears the zombie). `Drop`'s own reap then gets
         // ECHILD, which it ignores.
         let relay_pid = relay.child.id() as i32;
-        std::thread::spawn(move || {
-            loop {
-                let reaped = unsafe { libc::waitpid(relay_pid, std::ptr::null_mut(), 0) };
-                if reaped == relay_pid
-                    || (reaped == -1
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD))
-                {
-                    break;
-                }
-            }
-        });
+        std::thread::spawn(move || reap_relay(relay_pid));
         // Wait for the socket AND relay liveness: a relay that dies before
         // (or right after) binding must fail here with its stderr instead of
         // surfacing later as a confusing 129.

@@ -40,12 +40,13 @@ impl Drop for Fixture {
             "real-locks",
         ] {
             let path = self.0.join(leaf);
-            if let Ok(metadata) = fs::symlink_metadata(&path) {
-                if metadata.is_dir() {
-                    let _ = fs::remove_dir(path);
-                } else {
-                    let _ = fs::remove_file(path);
-                }
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir() {
+                let _ = fs::remove_dir(path);
+            } else {
+                let _ = fs::remove_file(path);
             }
         }
         let _ = fs::remove_dir(&self.0);

@@ -7,6 +7,12 @@
 
 #[path = "../src/firecracker.rs"]
 mod firecracker;
+#[path = "../src/firecracker_artifacts.rs"]
+mod firecracker_artifacts;
+#[path = "../src/guest_boot.rs"]
+mod guest_boot;
+use firecracker_artifacts::firecracker_layout;
+use guest_boot::guest_boot_args;
 #[allow(dead_code)]
 struct Instance {
     owner_run_id: Option<String>,
@@ -22,7 +28,7 @@ mod lifecycle;
 #[test]
 fn pinned_layout_and_config_fixture_are_deterministic() {
     let jail_id = "0123456789abcdef";
-    let layout = firecracker::firecracker_layout(
+    let layout = firecracker_layout(
         std::path::Path::new("/var/lib/vmicro"),
         "firecracker",
         jail_id,
@@ -45,7 +51,7 @@ fn pinned_layout_and_config_fixture_are_deterministic() {
         512,
         7,
         std::path::Path::new(firecracker::JAIL_VSOCK_UDS),
-        firecracker::guest_boot_args("x86_64").unwrap(),
+        guest_boot_args("x86_64").unwrap(),
     );
     assert_eq!(
         config,
@@ -71,7 +77,7 @@ fn pinned_layout_and_config_fixture_are_deterministic() {
 fn layout_accepts_only_16_lowercase_hex_digits_as_the_jail_id() {
     let base = std::path::Path::new("/var/lib/vmicro");
     let good = "b17eb00b5eedc0ff";
-    let layout = firecracker::firecracker_layout(base, "firecracker", good).unwrap();
+    let layout = firecracker_layout(base, "firecracker", good).unwrap();
     assert_eq!(layout.short_id, good);
     assert_eq!(
         layout.attempt_dir,
@@ -85,7 +91,7 @@ fn layout_accepts_only_16_lowercase_hex_digits_as_the_jail_id() {
         "",                                 // empty
         "0123456789abcdef0123456789abcdef", // a whole attempt id
     ] {
-        let error = firecracker::firecracker_layout(base, "firecracker", rejected).unwrap_err();
+        let error = firecracker_layout(base, "firecracker", rejected).unwrap_err();
         assert!(
             error.contains("invalid_firecracker_layout"),
             "jail id {rejected:?} must be refused: {error}"
@@ -101,8 +107,7 @@ fn layout_refusal_reports_the_offending_path_and_byte_length() {
     // A state root chosen so the api socket still fits (60 + 47 = 107 bytes)
     // and the vsock socket is the first to exceed the bound (60 + 49 = 109).
     let state = std::path::Path::new("/tmp").join(format!("v{}", "l".repeat(54)));
-    let error =
-        firecracker::firecracker_layout(&state, "firecracker", "0123456789abcdef").unwrap_err();
+    let error = firecracker_layout(&state, "firecracker", "0123456789abcdef").unwrap_err();
     let offending = state
         .join("firecracker")
         .join("0123456789abcdef")
@@ -137,7 +142,7 @@ fn staged_jail_passes_access_verification_for_the_vmm_identity() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let jail_id = "0123456789abcdef";
-    let layout = firecracker::firecracker_layout(&root, "firecracker", jail_id).unwrap();
+    let layout = firecracker_layout(&root, "firecracker", jail_id).unwrap();
     let objects = root.join("images").join("objects");
     std::fs::create_dir_all(&objects).unwrap();
     let pins = [
@@ -413,7 +418,7 @@ fn api_put_and_patch_preserve_json_entity_headers() {
                 "/boot-source",
                 firecracker::boot_json(
                     std::path::Path::new(firecracker::JAIL_KERNEL_PATH),
-                    firecracker::guest_boot_args("aarch64").unwrap(),
+                    guest_boot_args("aarch64").unwrap(),
                 ),
             ),
             (
@@ -469,13 +474,7 @@ fn api_put_and_patch_preserve_json_entity_headers() {
         port: 1024,
         cid: 7,
     };
-    firecracker::configure_and_start(
-        &path,
-        &spec,
-        firecracker::guest_boot_args("aarch64").unwrap(),
-        7,
-    )
-    .unwrap();
+    firecracker::configure_and_start(&path, &spec, guest_boot_args("aarch64").unwrap(), 7).unwrap();
     assert_eq!(firecracker::stop_api(&path).unwrap().status, 204);
     peer.join().unwrap();
     std::fs::remove_file(path).unwrap();
@@ -727,6 +726,21 @@ fn cid_allocation_uses_the_recorded_set_not_the_name() {
 }
 
 #[cfg(unix)]
+fn fixture_request_length(reader: &mut impl std::io::BufRead) -> usize {
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" {
+            return length;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse::<usize>().unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn api_peer_observes_all_configuration_calls_before_instance_start() {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -749,17 +763,7 @@ fn api_peer_observes_all_configuration_calls_before_instance_start() {
             let mut first = String::new();
             reader.read_line(&mut first).unwrap();
             assert!(first.starts_with(request), "unexpected API order: {first}");
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse::<usize>().unwrap();
-                }
-            }
+            let length = fixture_request_length(&mut reader);
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
             reader
@@ -784,13 +788,7 @@ fn api_peer_observes_all_configuration_calls_before_instance_start() {
         port: 1024,
         cid: 7,
     };
-    firecracker::configure_and_start(
-        &path,
-        &spec,
-        firecracker::guest_boot_args("x86_64").unwrap(),
-        7,
-    )
-    .unwrap();
+    firecracker::configure_and_start(&path, &spec, guest_boot_args("x86_64").unwrap(), 7).unwrap();
     peer.join().unwrap();
     let _ = std::fs::remove_file(path);
 }

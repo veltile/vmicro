@@ -62,15 +62,14 @@ impl LockedPurgeJournal {
         before: &'guard purge_guard::PurgeStopSnapshot,
         sync: impl FnMut(&File, StageSync) -> io::Result<()>,
     ) -> io::Result<PreparedPurge<'guard>> {
-        self.prepare_transaction_with_flush(state_dir, binding, before, true, sync)
+        self.prepare_transaction_with_flush(state_dir, binding, (before, true), sync)
     }
 
     fn prepare_transaction_with_flush<'guard>(
         &'guard self,
         state_dir: &Path,
         binding: &PurgeBinding,
-        before: &purge_guard::PurgeStopSnapshot,
-        flushed: bool,
+        (before, flushed): (&purge_guard::PurgeStopSnapshot, bool),
         mut sync: impl FnMut(&File, StageSync) -> io::Result<()>,
     ) -> io::Result<PreparedPurge<'guard>> {
         let scope = &self.0;
@@ -261,10 +260,12 @@ impl LockedPurgeJournal {
         purge_guard::recheck_owned_purge_stop(
             state_dir,
             binding,
-            &fence.before,
-            &scope._guard,
-            expected_slot,
-            fence.flushed,
+            purge_guard::HeldPurgeSnapshot {
+                before: &fence.before,
+                held_lock: &scope._guard,
+                expected_slot,
+                flushed: fence.flushed,
+            },
             |locks| verify_named(locks, &pending_name, &pending, &pending_bytes),
         )?;
         pending.sync_all()?;
@@ -333,10 +334,12 @@ impl LockedPurgeJournal {
         purge_guard::recheck_owned_purge_stop(
             state_dir,
             binding,
-            &fence.before,
-            &scope._guard,
-            purge_guard::ExpectedPurgeSlot::Absent,
-            fence.flushed,
+            purge_guard::HeldPurgeSnapshot {
+                before: &fence.before,
+                held_lock: &scope._guard,
+                expected_slot: purge_guard::ExpectedPurgeSlot::Absent,
+                flushed: fence.flushed,
+            },
             |locks| verify_named(locks, &pending_name, &pending, &pending_bytes),
         )?;
         if unsafe { libc::unlinkat(scope.locks.as_raw_fd(), pending_name.as_ptr(), 0) } != 0 {
@@ -355,7 +358,7 @@ pub(crate) fn execute(
 ) -> io::Result<()> {
     let journal = LockedPurgeJournal::lock(state_dir, &binding.name)?;
     journal
-        .prepare_transaction_with_flush(state_dir, binding, before, flushed, |file, _| {
+        .prepare_transaction_with_flush(state_dir, binding, (before, flushed), |file, _| {
             file.sync_all()
         })?
         .complete(state_dir)?;

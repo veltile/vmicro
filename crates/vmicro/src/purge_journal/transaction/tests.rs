@@ -523,6 +523,13 @@ fn completion_sync_faults_never_acknowledge_and_leave_fence() {
     }
 }
 
+fn substitute_instance_slot(root: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join("demo"))?;
+    fs::write(root.join("demo/unrelated"), b"keep")
+}
+
 #[test]
 fn exact_absence_and_receipt_pointer_are_rechecked_before_publication() {
     use super::cleanup::CompletionSync;
@@ -534,18 +541,13 @@ fn exact_absence_and_receipt_pointer_are_rechecked_before_publication() {
             .prepare_transaction(&lab.root, &lab.binding, &before)
             .unwrap();
         let result = proof.complete_with(&lab.root, |file, point| {
-            if point == CompletionSync::RemovedParent {
-                if substitute_slot {
-                    fs::DirBuilder::new()
-                        .mode(0o700)
-                        .create(lab.root.join("demo"))?;
-                    fs::write(lab.root.join("demo/unrelated"), b"keep")?;
-                } else {
-                    fs::write(
-                        lab.root.join("receipts/demo/resume.json"),
-                        br#"{"attempt_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
-                    )?;
-                }
+            match (point, substitute_slot) {
+                (CompletionSync::RemovedParent, true) => substitute_instance_slot(&lab.root)?,
+                (CompletionSync::RemovedParent, false) => fs::write(
+                    lab.root.join("receipts/demo/resume.json"),
+                    br#"{"attempt_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
+                )?,
+                _ => {}
             }
             file.sync_all()
         });

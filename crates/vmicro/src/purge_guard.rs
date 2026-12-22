@@ -278,13 +278,23 @@ pub(crate) enum ExpectedPurgeSlot {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) struct HeldPurgeSnapshot<'a> {
+    pub(crate) before: &'a PurgeStopSnapshot,
+    pub(crate) held_lock: &'a File,
+    pub(crate) expected_slot: ExpectedPurgeSlot,
+    pub(crate) flushed: bool,
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn recheck_owned_purge_stop(
     state_dir: &Path,
     binding: &crate::purge_history::PurgeBinding,
-    before: &PurgeStopSnapshot,
-    held_lock: &File,
-    expected_slot: ExpectedPurgeSlot,
-    flushed: bool,
+    HeldPurgeSnapshot {
+        before,
+        held_lock,
+        expected_slot,
+        flushed,
+    }: HeldPurgeSnapshot<'_>,
     require_exact_owned_pending: impl FnOnce(&File) -> io::Result<()>,
 ) -> io::Result<()> {
     let target = PurgeTarget {

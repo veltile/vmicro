@@ -266,6 +266,21 @@ impl Agent {
         })
     }
 
+    fn handle_ping(&self, payload: &[u8]) -> Result<Vec<u8>, Rejection> {
+        match payload {
+            [OP_PING, PROTOCOL_VERSION] => {
+                let workspace_feature = if cfg!(target_os = "linux") && self.workspace_flush {
+                    framing::OP_FEATURE_FLUSH_WORKSPACE
+                } else {
+                    0
+                };
+                Ok(vec![OP_PING, OP_FEATURES | workspace_feature])
+            }
+            [OP_PING] => Ok(vec![OP_PING]),
+            _ => Err(Rejection::Refused("PING carries a body".into())),
+        }
+    }
+
     /// Handle one framed request payload (the v2 opcode set). Returns the
     /// reply payload, or a [`Rejection`] describing the ERROR frame.
     pub fn handle(&self, payload: &[u8]) -> Result<Vec<u8>, Rejection> {
@@ -273,20 +288,7 @@ impl Agent {
             return Err(Rejection::Refused("empty request payload".into()));
         };
         match opcode {
-            OP_PING => {
-                if payload.len() == 2 && payload[1] == PROTOCOL_VERSION {
-                    let workspace_feature = if cfg!(target_os = "linux") && self.workspace_flush {
-                        framing::OP_FEATURE_FLUSH_WORKSPACE
-                    } else {
-                        0
-                    };
-                    Ok(vec![OP_PING, OP_FEATURES | workspace_feature])
-                } else if payload.len() == 1 {
-                    Ok(vec![OP_PING])
-                } else {
-                    Err(Rejection::Refused("PING carries a body".into()))
-                }
-            }
+            OP_PING => self.handle_ping(payload),
             #[cfg(target_os = "linux")]
             micro_rpc::stats::OP_STATS => {
                 if payload.len() != 1 {

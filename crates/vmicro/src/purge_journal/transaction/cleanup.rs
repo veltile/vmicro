@@ -166,16 +166,17 @@ impl OwnedLeaves {
         let mut files = Vec::new();
         // Keep disk last; any optional registry file precedes it.
         for name in [REGISTRY, OVERLAY, DISK] {
-            if names.contains(&name) {
-                let leaf = Leaf::open(slot, name, device)?;
-                if files
-                    .iter()
-                    .any(|existing: &Leaf| existing.identity == leaf.identity)
-                {
-                    return Err(invalid_journal("purge leaves alias one another"));
-                }
-                files.push(leaf);
+            if !names.contains(&name) {
+                continue;
             }
+            let leaf = Leaf::open(slot, name, device)?;
+            if files
+                .iter()
+                .any(|existing: &Leaf| existing.identity == leaf.identity)
+            {
+                return Err(invalid_journal("purge leaves alias one another"));
+            }
+            files.push(leaf);
         }
         Ok(Self(files))
     }
@@ -258,9 +259,77 @@ pub(super) enum CompletionSync {
     StateRoot,
 }
 
+fn verify_disk_record_last(slot: &File, leaf: &Leaf) -> io::Result<()> {
+    if read_names(slot)? != [DISK] {
+        return Err(invalid_journal(
+            "purge slot is not ready to remove disk record",
+        ));
+    }
+    leaf.verify(slot)
+}
+
 impl PreparedPurge<'_> {
     pub(super) fn complete(self, state_dir: &Path) -> io::Result<()> {
         self.complete_with(state_dir, |file, _| file.sync_all())
+    }
+
+    fn remove_prepared_slot(
+        &self,
+        slot: &File,
+        current: impl Fn(ExpectedPurgeSlot) -> io::Result<()>,
+        sync: &mut impl FnMut(&File, CompletionSync) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let scope = &self._guard.0;
+        let named_slot = || {
+            let named = open_directory_at(&scope.state_root, &scope.name)?;
+            if purge_history::private_directory(&named)? != self.stamp.directory
+                || purge_history::private_directory(slot)? != self.stamp.directory
+            {
+                return Err(invalid_journal("purge slot identity changed"));
+            }
+            Ok(())
+        };
+        let files = &self.owned_leaves.0;
+        for (index, leaf) in files.iter().enumerate() {
+            current(ExpectedPurgeSlot::Present)?;
+            named_slot()?;
+            let names = read_names(slot)?;
+            let remaining = &files[index..];
+            if names.len() != remaining.len()
+                || !remaining.iter().all(|file| names.contains(&file.name))
+            {
+                return Err(invalid_journal("purge slot inventory changed"));
+            }
+            for file in remaining {
+                file.verify(slot)?;
+            }
+            if leaf.name == DISK {
+                sync(slot, CompletionSync::SlotBeforeDisk)?;
+                current(ExpectedPurgeSlot::Present)?;
+                named_slot()?;
+                verify_disk_record_last(slot, leaf)?;
+            }
+            if unsafe { libc::unlinkat(slot.as_raw_fd(), leaf.name.as_ptr(), 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        sync(slot, CompletionSync::SlotAfterDisk)?;
+        current(ExpectedPurgeSlot::Empty)?;
+        named_slot()?;
+        if !read_names(slot)?.is_empty() {
+            return Err(invalid_journal("purge slot is not empty"));
+        }
+        if unsafe {
+            libc::unlinkat(
+                scope.state_root.as_raw_fd(),
+                scope.name.as_ptr(),
+                libc::AT_REMOVEDIR,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub(super) fn complete_with(
@@ -306,10 +375,12 @@ impl PreparedPurge<'_> {
             purge_guard::recheck_owned_purge_stop(
                 state_dir,
                 &self.stamp.binding,
-                &self.before,
-                &scope._guard,
-                absent,
-                self.flushed,
+                purge_guard::HeldPurgeSnapshot {
+                    before: &self.before,
+                    held_lock: &scope._guard,
+                    expected_slot: absent,
+                    flushed: self.flushed,
+                },
                 |locks| verify_named(locks, &pending_name, &self.pending, &pending_bytes),
             )
         };
@@ -320,60 +391,7 @@ impl PreparedPurge<'_> {
             return Err(invalid_journal("prior Completed checkpoint exists"));
         }
         if let Some(slot) = &self.slot {
-            let named_slot = || {
-                let named = open_directory_at(&scope.state_root, &scope.name)?;
-                if purge_history::private_directory(&named)? != self.stamp.directory
-                    || purge_history::private_directory(slot)? != self.stamp.directory
-                {
-                    return Err(invalid_journal("purge slot identity changed"));
-                }
-                Ok(())
-            };
-            let files = &self.owned_leaves.0;
-            for (index, leaf) in files.iter().enumerate() {
-                current(ExpectedPurgeSlot::Present)?;
-                named_slot()?;
-                let names = read_names(slot)?;
-                let remaining = &files[index..];
-                if names.len() != remaining.len()
-                    || !remaining.iter().all(|file| names.contains(&file.name))
-                {
-                    return Err(invalid_journal("purge slot inventory changed"));
-                }
-                for file in remaining {
-                    file.verify(slot)?;
-                }
-                if leaf.name == DISK {
-                    sync(slot, CompletionSync::SlotBeforeDisk)?;
-                    current(ExpectedPurgeSlot::Present)?;
-                    named_slot()?;
-                    if read_names(slot)? != [DISK] {
-                        return Err(invalid_journal(
-                            "purge slot is not ready to remove disk record",
-                        ));
-                    }
-                    leaf.verify(slot)?;
-                }
-                if unsafe { libc::unlinkat(slot.as_raw_fd(), leaf.name.as_ptr(), 0) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            sync(slot, CompletionSync::SlotAfterDisk)?;
-            current(ExpectedPurgeSlot::Empty)?;
-            named_slot()?;
-            if !read_names(slot)?.is_empty() {
-                return Err(invalid_journal("purge slot is not empty"));
-            }
-            if unsafe {
-                libc::unlinkat(
-                    scope.state_root.as_raw_fd(),
-                    scope.name.as_ptr(),
-                    libc::AT_REMOVEDIR,
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            self.remove_prepared_slot(slot, current, &mut sync)?;
         }
         sync(&scope.state_root, CompletionSync::RemovedParent)?;
         current(ExpectedPurgeSlot::Absent)?;

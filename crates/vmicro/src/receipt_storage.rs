@@ -78,6 +78,13 @@ pub(crate) struct ReceiptStore {
     directories: Vec<(PathBuf, File)>,
 }
 
+struct ReceiptPublication<'a> {
+    artifact: ReceiptArtifact,
+    path: &'a Path,
+    bytes: &'a [u8],
+    new_only: bool,
+}
+
 impl ReceiptStore {
     pub(crate) fn open(
         state_root: &Path,
@@ -148,7 +155,15 @@ impl ReceiptStore {
         path: &Path,
         bytes: &[u8],
     ) -> Result<(), PublicationError> {
-        self.publish_with_impl(artifact, path, bytes, true, |file, _| file.sync_all())
+        self.publish_with_impl(
+            ReceiptPublication {
+                artifact,
+                path,
+                bytes,
+                new_only: true,
+            },
+            |file, _| file.sync_all(),
+        )
     }
 
     fn publish_with(
@@ -158,15 +173,25 @@ impl ReceiptStore {
         bytes: &[u8],
         sync: impl FnMut(&File, &Path) -> io::Result<()>,
     ) -> Result<(), PublicationError> {
-        self.publish_with_impl(artifact, path, bytes, false, sync)
+        self.publish_with_impl(
+            ReceiptPublication {
+                artifact,
+                path,
+                bytes,
+                new_only: false,
+            },
+            sync,
+        )
     }
 
     fn publish_with_impl(
         &self,
-        artifact: ReceiptArtifact,
-        path: &Path,
-        bytes: &[u8],
-        new_only: bool,
+        ReceiptPublication {
+            artifact,
+            path,
+            bytes,
+            new_only,
+        }: ReceiptPublication<'_>,
         mut sync: impl FnMut(&File, &Path) -> io::Result<()>,
     ) -> Result<(), PublicationError> {
         let error = |stage, cause| PublicationError::new(artifact, stage, path, cause);
@@ -313,7 +338,17 @@ mod tests {
         };
         let held = crate::lock_instance_lifecycle(&state, name).unwrap();
         let first = synthetic(attempt1, generation, "00000000000000000000000000000001");
-        crate::write_stop_receipt(name, &first, false, &paths, Some(&held), None).unwrap();
+        crate::write_stop_receipt(
+            name,
+            &first,
+            false,
+            &paths,
+            crate::StopReceiptContext {
+                held: Some(&held),
+                firecracker_stop_mode: None,
+            },
+        )
+        .unwrap();
         let journal = state.join("receipts").join(name);
         let old = journal.join(format!("{attempt1}.json"));
         let old_receipt = fs::read(&old).unwrap();
@@ -323,16 +358,35 @@ mod tests {
 
         let drift = synthetic(attempt2, "abcdeb", "00000000000000000000000000000002");
         assert!(
-            crate::write_stop_receipt(name, &drift, false, &paths, Some(&held), None)
-                .unwrap_err()
-                .contains("resume receipt belongs to another machine binding")
+            crate::write_stop_receipt(
+                name,
+                &drift,
+                false,
+                &paths,
+                crate::StopReceiptContext {
+                    held: Some(&held),
+                    firecracker_stop_mode: None
+                }
+            )
+            .unwrap_err()
+            .contains("resume receipt belongs to another machine binding")
         );
         assert_eq!(fs::read(&old).unwrap(), old_receipt);
         assert_eq!(fs::read(&resume).unwrap(), old_pointer);
         assert!(!second_path.exists());
 
         let continuation = synthetic(attempt2, generation, "00000000000000000000000000000002");
-        crate::write_stop_receipt(name, &continuation, false, &paths, Some(&held), None).unwrap();
+        crate::write_stop_receipt(
+            name,
+            &continuation,
+            false,
+            &paths,
+            crate::StopReceiptContext {
+                held: Some(&held),
+                firecracker_stop_mode: None,
+            },
+        )
+        .unwrap();
         assert_eq!(fs::read(&old).unwrap(), old_receipt);
         let second = crate::read_resume_receipt(name, &paths).unwrap().unwrap();
         assert_eq!(second.generation.as_deref(), Some(generation));
@@ -387,7 +441,17 @@ mod tests {
         };
         let held = crate::lock_instance_lifecycle(&state, name).unwrap();
         let first = synthetic(attempt1, "abcdea", "00000000000000000000000000000001");
-        crate::write_stop_receipt(name, &first, false, &paths, Some(&held), None).unwrap();
+        crate::write_stop_receipt(
+            name,
+            &first,
+            false,
+            &paths,
+            crate::StopReceiptContext {
+                held: Some(&held),
+                firecracker_stop_mode: None,
+            },
+        )
+        .unwrap();
         let journal = state.join("receipts").join(name);
         let old = journal.join(format!("{attempt1}.json"));
         let old_receipt = fs::read(&old).unwrap();
@@ -398,9 +462,18 @@ mod tests {
         // byte-identical.
         let drift = synthetic(attempt2, "abcdeb", "00000000000000000000000000000002");
         assert!(
-            crate::write_stop_receipt(name, &drift, false, &paths, Some(&held), None)
-                .unwrap_err()
-                .contains("resume receipt belongs to another machine binding")
+            crate::write_stop_receipt(
+                name,
+                &drift,
+                false,
+                &paths,
+                crate::StopReceiptContext {
+                    held: Some(&held),
+                    firecracker_stop_mode: None
+                }
+            )
+            .unwrap_err()
+            .contains("resume receipt belongs to another machine binding")
         );
         assert_eq!(fs::read(&old).unwrap(), old_receipt);
         assert_eq!(fs::read(&resume).unwrap(), old_pointer);
@@ -417,8 +490,7 @@ mod tests {
         name: &str,
         generation: &str,
         attempt: &str,
-        owner: &str,
-        disk: &str,
+        (owner, disk): (&str, &str),
     ) {
         let binding = crate::purge_history::PurgeBinding {
             name: name.to_owned(),
@@ -507,7 +579,17 @@ mod tests {
             disk1,
             "00000000000000000000000000000001",
         );
-        crate::write_stop_receipt(name, &first, false, &paths, Some(&held), None).unwrap();
+        crate::write_stop_receipt(
+            name,
+            &first,
+            false,
+            &paths,
+            crate::StopReceiptContext {
+                held: Some(&held),
+                firecracker_stop_mode: None,
+            },
+        )
+        .unwrap();
         let journal = state.join("receipts").join(name);
         let old = journal.join(format!("{attempt1}.json"));
         let old_receipt = fs::read(&old).unwrap();
@@ -515,7 +597,7 @@ mod tests {
         drop(held);
         // The purge of (owner, abcdea, attempt1, disk1) journals the chain
         // as retired and removes the slot; the pointer stays as history.
-        journal_retirement(&state, name, "abcdea", attempt1, owner, disk1);
+        journal_retirement(&state, name, "abcdea", attempt1, (owner, disk1));
         assert!(old.exists(), "the retired receipt is retained");
         assert_eq!(fs::read(&old).unwrap(), old_receipt);
         assert!(!slot.exists(), "the purge removes the slot");
@@ -530,7 +612,17 @@ mod tests {
             "00000000000000000000000000000002",
         );
         let held = crate::lock_instance_lifecycle(&state, name).unwrap();
-        crate::write_stop_receipt(name, &second, false, &paths, Some(&held), None).unwrap();
+        crate::write_stop_receipt(
+            name,
+            &second,
+            false,
+            &paths,
+            crate::StopReceiptContext {
+                held: Some(&held),
+                firecracker_stop_mode: None,
+            },
+        )
+        .unwrap();
         let second_receipt: crate::StopReceipt =
             crate::decode_receipt(&fs::read(journal.join(format!("{attempt2}.json"))).unwrap())
                 .unwrap();
@@ -604,7 +696,17 @@ mod tests {
             disk1,
             "00000000000000000000000000000001",
         );
-        crate::write_stop_receipt(name, &first, false, &paths, Some(&held), None).unwrap();
+        crate::write_stop_receipt(
+            name,
+            &first,
+            false,
+            &paths,
+            crate::StopReceiptContext {
+                held: Some(&held),
+                firecracker_stop_mode: None,
+            },
+        )
+        .unwrap();
         let journal = state.join("receipts").join(name);
         let old = journal.join(format!("{attempt1}.json"));
         let old_receipt = fs::read(&old).unwrap();
@@ -613,7 +715,7 @@ mod tests {
         drop(held);
         // The purge of the first lifecycle journals its chain as retired and
         // removes the slot; the pointer stays as history.
-        journal_retirement(&state, name, "abcdea", attempt1, owner, disk1);
+        journal_retirement(&state, name, "abcdea", attempt1, (owner, disk1));
         fresh_lifecycle_slot(&state, name, disk2);
         let second = synthetic(
             attempt2,
@@ -627,9 +729,18 @@ mod tests {
         let real = crate::lock_instance_lifecycle(&state, name).unwrap();
         let unlocked = File::open(state.join("locks").join(format!("{name}.lifecycle"))).unwrap();
         assert!(
-            crate::write_stop_receipt(name, &second, false, &paths, Some(&unlocked), None)
-                .unwrap_err()
-                .contains("resume receipt belongs to another machine binding")
+            crate::write_stop_receipt(
+                name,
+                &second,
+                false,
+                &paths,
+                crate::StopReceiptContext {
+                    held: Some(&unlocked),
+                    firecracker_stop_mode: None
+                }
+            )
+            .unwrap_err()
+            .contains("resume receipt belongs to another machine binding")
         );
         assert_eq!(fs::read(&old).unwrap(), old_receipt);
         assert_eq!(fs::read(&resume).unwrap(), old_pointer);
@@ -638,7 +749,17 @@ mod tests {
         // waives: the refusal above was about the descriptor, not the
         // retirement.
         drop(unlocked);
-        crate::write_stop_receipt(name, &second, false, &paths, Some(&real), None).unwrap();
+        crate::write_stop_receipt(
+            name,
+            &second,
+            false,
+            &paths,
+            crate::StopReceiptContext {
+                held: Some(&real),
+                firecracker_stop_mode: None,
+            },
+        )
+        .unwrap();
         let second_receipt: crate::StopReceipt =
             crate::decode_receipt(&fs::read(journal.join(format!("{attempt2}.json"))).unwrap())
                 .unwrap();
@@ -710,13 +831,23 @@ mod tests {
             disks[0],
             "00000000000000000000000000000001",
         );
-        crate::write_stop_receipt(name, &first, false, &paths, Some(&held), None).unwrap();
+        crate::write_stop_receipt(
+            name,
+            &first,
+            false,
+            &paths,
+            crate::StopReceiptContext {
+                held: Some(&held),
+                firecracker_stop_mode: None,
+            },
+        )
+        .unwrap();
         let journal = state.join("receipts").join(name);
         let old = journal.join(format!("{}.json", attempts[0]));
         let old_receipt = fs::read(&old).unwrap();
         let resume = journal.join("resume.json");
         drop(held);
-        journal_retirement(&state, name, "abcdea", attempts[0], owner, disks[0]);
+        journal_retirement(&state, name, "abcdea", attempts[0], (owner, disks[0]));
         // The second lifecycle's stop is waived and moves the pointer.
         fresh_lifecycle_slot(&state, name, disks[1]);
         let second = synthetic(
@@ -726,7 +857,17 @@ mod tests {
             "00000000000000000000000000000002",
         );
         let held = crate::lock_instance_lifecycle(&state, name).unwrap();
-        crate::write_stop_receipt(name, &second, false, &paths, Some(&held), None).unwrap();
+        crate::write_stop_receipt(
+            name,
+            &second,
+            false,
+            &paths,
+            crate::StopReceiptContext {
+                held: Some(&held),
+                firecracker_stop_mode: None,
+            },
+        )
+        .unwrap();
         let second_receipt = fs::read(journal.join(format!("{}.json", attempts[1]))).unwrap();
         let pointer_after_second = fs::read(&resume).unwrap();
         // A third lifecycle is NOT waived: the only retired chain is the
@@ -739,9 +880,18 @@ mod tests {
             "00000000000000000000000000000003",
         );
         assert!(
-            crate::write_stop_receipt(name, &third, false, &paths, Some(&held), None)
-                .unwrap_err()
-                .contains("resume receipt belongs to another machine binding")
+            crate::write_stop_receipt(
+                name,
+                &third,
+                false,
+                &paths,
+                crate::StopReceiptContext {
+                    held: Some(&held),
+                    firecracker_stop_mode: None
+                }
+            )
+            .unwrap_err()
+            .contains("resume receipt belongs to another machine binding")
         );
         assert_eq!(fs::read(&resume).unwrap(), pointer_after_second);
         assert_eq!(fs::read(&old).unwrap(), old_receipt);

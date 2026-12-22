@@ -32,6 +32,11 @@
 // are not referenced by the native binary yet. Keep their existing lint scope.
 #![allow(dead_code)]
 
+use crate::firecracker_artifacts::{
+    FirecrackerLayout, ProviderArtifacts, firecracker_layout, parse_jail_entry,
+    valid_exec_file_name,
+};
+use crate::guest_boot::guest_boot_args;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Child;
@@ -194,25 +199,6 @@ fn api_call(
     })
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub struct FirecrackerLayout {
-    /// `<state>/<exec>/<jail id>/`: the per-attempt jail directory. It is
-    /// never reused: a spawn refuses when it already exists.
-    pub attempt_dir: PathBuf,
-    /// `<attempt_dir>/root`: the directory the jailer chroots to; the
-    /// staged assets and both sockets live inside it.
-    pub jail_root: PathBuf,
-    /// The jail id — 16 lowercase hex digits, the jail directory name and
-    /// the jailer's `--id`. It is derived from the WHOLE 32-hex-digit
-    /// attempt id (the first 16 hex of its SHA-256), so attempt ids that
-    /// share a prefix never share a jail.
-    pub short_id: String,
-    /// Host-side path of [`JAIL_API_SOCK`]: what vmicro dials and probes.
-    pub api_socket: PathBuf,
-    /// Host-side path of [`JAIL_VSOCK_UDS`]: the dialer's endpoint.
-    pub vsock_socket: PathBuf,
-}
-
 /// The jail directory name for an executable: the resolved binary's file
 /// name (normally installed as `firecracker`). A path without a usable
 /// final component is refused — it could never name the jailer's
@@ -220,60 +206,6 @@ pub struct FirecrackerLayout {
 pub fn exec_file_name(executable: &Path) -> Result<String, &'static str> {
     let name = executable.file_name().ok_or("invalid_firecracker_layout")?;
     valid_exec_file_name(name.to_str().ok_or("invalid_firecracker_layout")?).map(str::to_owned)
-}
-
-/// A single path component: no separator, never a relative traversal.
-fn valid_exec_file_name(name: &str) -> Result<&str, &'static str> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-        return Err("invalid_firecracker_layout");
-    }
-    Ok(name)
-}
-
-/// Syntactic layout only; callers must separately prove ownership of base.
-/// `jail_id` is the jail directory name and the jailer's `--id` for
-/// `--chroot-base-dir <base>`: exactly 16 LOWERCASE hex digits, derived by
-/// the caller from the whole 32-hex-digit attempt id (`jail_short_id` in
-/// the supervisor), so two attempt ids sharing a prefix never share a jail.
-pub fn firecracker_layout(
-    verified_base: &Path,
-    resolved_executable_name: &str,
-    jail_id: &str,
-) -> Result<FirecrackerLayout, String> {
-    if !verified_base.is_absolute()
-        || jail_id.len() != 16
-        || !jail_id
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    {
-        return Err("invalid_firecracker_layout".into());
-    }
-    let exec = valid_exec_file_name(resolved_executable_name)?;
-    let short_id = jail_id.to_owned();
-    let attempt_dir = verified_base.join(exec).join(&short_id);
-    let jail_root = attempt_dir.join("root");
-    let run = jail_root.join("run");
-    let layout = FirecrackerLayout {
-        api_socket: run.join("api.sock"),
-        attempt_dir,
-        jail_root,
-        short_id,
-        vsock_socket: run.join("vsock.sock"),
-    };
-    // sockaddr_un.sun_path includes a trailing NUL on Linux (108 bytes);
-    // the check must let an operator compute the limit, so the refusal
-    // names the offending path and its byte length.
-    for path in [&layout.api_socket, &layout.vsock_socket] {
-        let length = path.as_os_str().as_encoded_bytes().len();
-        if length >= 108 {
-            return Err(format!(
-                "firecracker_unix_path_too_long: {} is {length} bytes; the state directory \
-                 must be shorter",
-                path.display()
-            ));
-        }
-    }
-    Ok(layout)
 }
 
 /// A jail directory is never reused: a spawn with an attempt id whose jail
@@ -287,127 +219,6 @@ pub fn refuse_existing_jail(attempt_dir: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// The provider footprint of one Firecracker instance, self-describing in
-/// `<state>/<name>/provider.json`: EVERY jail directory that may hold a
-/// live VMM for the instance (normally one; a resume between its
-/// pre-jailer write and its verified rewrite lists the previous jails
-/// ahead of the new one), plus the workspace (disk file) — exactly what
-/// a `purge` — and a verified `resume` retiring its previous attempts —
-/// must remove beyond the generic instance files.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderArtifacts {
-    /// Every jail entry `<exec file name>/<jail id>` that may hold a
-    /// live VMM for this instance, in manifest order.
-    pub jails: Vec<String>,
-    /// The workspace disk FILE NAME under `<state>`.
-    pub workspace: String,
-}
-
-/// The exact field set a provider.json may carry; anything else is an
-/// error (fail closed).
-const PROVIDER_MANIFEST_FIELDS: [&str; 3] = ["provider", "jails", "workspace"];
-
-/// Validate one manifest jail entry `<exec file name>/<jail id>` with
-/// the layout rules (one safe path component over exactly 16 lowercase
-/// hex digits) and return its directory under `state`.
-fn parse_jail_entry(entry: &str, state: &Path) -> Result<PathBuf, String> {
-    let (exec, jail_id) = entry
-        .split_once('/')
-        .ok_or("invalid provider.json: every jail must be <exec file name>/<jail id>")?;
-    if valid_exec_file_name(exec).is_err() {
-        return Err(format!(
-            "invalid provider.json: jail {entry:?} is not a safe path under the state root"
-        ));
-    }
-    // Rebuild the layout: the jail id must be exactly 16 lowercase hex
-    // digits, so the path provably resolves under <state> as one
-    // `<exec>/<jail id>` component pair.
-    let layout = firecracker_layout(state, exec, jail_id)
-        .map_err(|error| format!("invalid provider.json: jail {entry:?}: {error}"))?;
-    Ok(layout.attempt_dir)
-}
-
-impl ProviderArtifacts {
-    /// The jail DIRECTORIES under `state`, in manifest order — what a
-    /// purge and a verified resume sweep and remove.
-    pub fn jail_dirs(&self, state: &Path) -> Vec<PathBuf> {
-        self.jails.iter().map(|jail| state.join(jail)).collect()
-    }
-
-    /// Parse and validate a provider.json payload. Fail closed:
-    /// `provider` must be `firecracker`; `jails` must be a NON-EMPTY
-    /// list of `<one safe path component>/<16 lowercase hex digits>`
-    /// entries — each, rebuilt through [`firecracker_layout`], provably
-    /// resolving under `<state>`, without duplicates; `workspace` must be
-    /// exactly
-    /// `workspace-<name>-<generation: up to 64 lowercase hex digits>.ext4`;
-    /// unknown fields and trailing bytes are errors.
-    pub fn parse(bytes: &[u8], state: &Path, name: &str) -> Result<ProviderArtifacts, String> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|error| format!("invalid provider.json: {error}"))?;
-        let value: serde_json::Value = serde_json::from_str(text)
-            .map_err(|error| format!("invalid provider.json: {error}"))?;
-        let object = value
-            .as_object()
-            .ok_or("invalid provider.json: expected a JSON object")?;
-        for key in object.keys() {
-            if !PROVIDER_MANIFEST_FIELDS.contains(&key.as_str()) {
-                return Err(format!("invalid provider.json: unrecognized field {key:?}"));
-            }
-        }
-        if object.get("provider").and_then(serde_json::Value::as_str) != Some("firecracker") {
-            return Err("invalid provider.json: provider must be \"firecracker\"".into());
-        }
-        let jails_value = object
-            .get("jails")
-            .and_then(serde_json::Value::as_array)
-            .ok_or("invalid provider.json: jails must be a non-empty list")?;
-        if jails_value.is_empty() {
-            return Err("invalid provider.json: jails must be a non-empty list".into());
-        }
-        let mut jails = Vec::new();
-        for entry in jails_value {
-            let jail = entry
-                .as_str()
-                .ok_or("invalid provider.json: every jail must be a string")?;
-            parse_jail_entry(jail, state)?;
-            if jails.iter().any(|listed| listed == jail) {
-                return Err(format!(
-                    "invalid provider.json: jail {jail:?} is listed twice"
-                ));
-            }
-            jails.push(jail.to_owned());
-        }
-        let workspace = object
-            .get("workspace")
-            .and_then(serde_json::Value::as_str)
-            .ok_or("invalid provider.json: workspace must be a string")?;
-        let generation = workspace
-            .strip_prefix(format!("workspace-{name}-").as_str())
-            .and_then(|rest| rest.strip_suffix(".ext4"))
-            .ok_or_else(|| {
-                format!(
-                    "invalid provider.json: workspace must be exactly workspace-{name}-<generation>.ext4"
-                )
-            })?;
-        let generation_is_valid = !generation.is_empty()
-            && generation.len() <= 64
-            && generation
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-        if !generation_is_valid {
-            return Err(
-                "invalid provider.json: workspace generation must be 1..=64 lowercase hex digits"
-                    .into(),
-            );
-        }
-        Ok(ProviderArtifacts {
-            jails,
-            workspace: workspace.to_owned(),
-        })
-    }
 }
 
 /// Write `<state>/<name>/provider.json` — the instance's self-describing
@@ -475,16 +286,8 @@ pub fn retired_manifest_entries(this_jail: String, unretired: Vec<String>) -> Ve
 /// canonical directory cannot be stat-ed fails the refusal closed
 /// through the same "cannot inspect /proc" channel — residency is
 /// decided by directory ids, never by how the root link renders.
-/// Without /proc (a non-Linux host) no Firecracker jail can be running,
-/// so nothing blocks here; the jail directory removal below still
-/// proves the footprint gone or fails.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn refuse_jail_in_use(jails: &[PathBuf]) -> Result<(), String> {
-    // Without /proc (a non-Linux host) no Firecracker jail can be running,
-    // so nothing can block here.
-    #[cfg(not(target_os = "linux"))]
-    let _ = jails;
-    #[cfg(target_os = "linux")]
     for jail_dir in jails {
         let jail_root = jail_dir.join("root");
         // A jail whose root cannot be canonicalized is already gone
@@ -974,27 +777,6 @@ pub fn config_json(
     })
 }
 
-/// The guest kernel command line, shared by the API `boot-source` body and
-/// the forwarded-cmdline builder so both can never drift. The console is
-/// per architecture (Firecracker's PL011 is ttyAMA0 on aarch64, the serial
-/// port ttyS0 on x86_64); the guest agent runs as PID 1 and listens for
-/// host-initiated vsock connections (`--vsock-listen`, default port 1024).
-/// `i8042.noaux` is an x86 parameter; the lab boot log shows no rejection
-/// on aarch64 and Linux ignores unknown parameters, so it stays on both.
-pub fn guest_boot_args(arch: &str) -> Result<&'static str, &'static str> {
-    match arch {
-        "aarch64" => Ok(
-            "console=ttyAMA0 reboot=k panic=1 pci=off i8042.noaux quiet init=/vmagent \
-             --vsock-listen",
-        ),
-        "x86_64" => Ok(
-            "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux quiet init=/vmagent \
-             --vsock-listen",
-        ),
-        _ => Err("firecracker_unsupported_guest_architecture"),
-    }
-}
-
 /// Boot the same image with its exact control-plane attempt identity.
 fn boot_args_for_attempt(arch: &str, port: u16, attempt: Option<&str>) -> Result<String, String> {
     let base = guest_boot_args(arch)?;
@@ -1076,21 +858,12 @@ pub fn relay_guest_connections(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
     use std::io;
-    use std::os::unix::net::UnixStream;
     listener.set_nonblocking(true)?;
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
         match listener.accept() {
-            Ok((mut incoming, _)) => {
+            Ok((incoming, _)) => {
                 let upstream = upstream.clone();
-                std::thread::spawn(move || {
-                    if let Ok(mut peer) = UnixStream::connect(upstream)
-                        && let (Ok(mut reverse), Ok(mut inbound)) =
-                            (peer.try_clone(), incoming.try_clone())
-                    {
-                        let _ = std::thread::spawn(move || io::copy(&mut inbound, &mut reverse));
-                        let _ = io::copy(&mut peer, &mut incoming);
-                    }
-                });
+                std::thread::spawn(move || relay_guest_stream(incoming, upstream));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1099,6 +872,19 @@ pub fn relay_guest_connections(
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn relay_guest_stream(mut incoming: std::os::unix::net::UnixStream, upstream: PathBuf) {
+    use std::io;
+    use std::os::unix::net::UnixStream;
+
+    if let Ok(mut peer) = UnixStream::connect(upstream)
+        && let (Ok(mut reverse), Ok(mut inbound)) = (peer.try_clone(), incoming.try_clone())
+    {
+        let _ = std::thread::spawn(move || io::copy(&mut inbound, &mut reverse));
+        let _ = io::copy(&mut peer, &mut incoming);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1284,11 +1070,9 @@ pub enum AccessCheck {
     Execute,
 }
 
-pub fn access_as(
-    uid: u32,
-    gid: u32,
-    file_uid: u32,
-    file_gid: u32,
+fn access_as(
+    (uid, gid): (u32, u32),
+    (file_uid, file_gid): (u32, u32),
     mode: u32,
     check: AccessCheck,
 ) -> bool {
@@ -1406,10 +1190,8 @@ fn bundle_readable_by(path: &Path, fc_uid: u32, fc_gid: u32, what: &str) -> Resu
     let metadata = std::fs::metadata(path)
         .map_err(|error| format!("cannot inspect {what} {}: {error}", path.display()))?;
     if access_as(
-        fc_uid,
-        fc_gid,
-        metadata.uid(),
-        metadata.gid(),
+        (fc_uid, fc_gid),
+        (metadata.uid(), metadata.gid()),
         metadata.permissions().mode(),
         AccessCheck::Read,
     ) {
@@ -1578,7 +1360,7 @@ pub fn jail_kvm_verdict(stat: Option<JailKvmStat>, fc_uid: u32, fc_gid: u32) -> 
         ));
     }
     for check in [AccessCheck::Read, AccessCheck::Write] {
-        if !access_as(fc_uid, fc_gid, stat.uid, stat.gid, stat.mode, check) {
+        if !access_as((fc_uid, fc_gid), (stat.uid, stat.gid), stat.mode, check) {
             return Err(format!(
                 "a character device fc_uid {fc_uid} cannot {} (uid {} gid {} mode {:o})",
                 match check {
@@ -1633,10 +1415,8 @@ fn verify_access_as(
     let metadata = std::fs::metadata(path)
         .map_err(|error| format!("cannot inspect staged {what} {}: {error}", path.display()))?;
     if !access_as(
-        fc_uid,
-        fc_gid,
-        metadata.uid(),
-        metadata.gid(),
+        (fc_uid, fc_gid),
+        (metadata.uid(), metadata.gid()),
         metadata.permissions().mode(),
         check,
     ) {
@@ -2157,30 +1937,30 @@ pub fn remove_created_artifacts(plan: &[PathBuf], attempt_dir: Option<&Path>) ->
         let is_dir = std::fs::symlink_metadata(path)
             .map(|metadata| metadata.is_dir())
             .unwrap_or(false);
-        let result = if is_dir {
-            if attempt_dir == Some(path.as_path()) {
-                std::fs::remove_dir_all(path)
-            } else {
-                match std::fs::remove_dir(path) {
-                    Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-                        match instance_dir_leftover_verdict(&unaccepted_instance_dir_leftovers(
-                            path,
-                        )) {
-                            InstanceDirLeftover::KeepSilently => Ok(()),
-                            InstanceDirLeftover::Name => Err(error),
-                        }
-                    }
-                    other => other,
-                }
-            }
-        } else {
+        let result = if !is_dir {
             std::fs::remove_file(path)
+        } else if attempt_dir == Some(path.as_path()) {
+            std::fs::remove_dir_all(path)
+        } else {
+            remove_instance_dir_if_empty(path)
         };
         if let Err(error) = result {
             failures.push(format!("{}: {error}", path.display()));
         }
     }
     failures
+}
+
+fn remove_instance_dir_if_empty(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+            match instance_dir_leftover_verdict(&unaccepted_instance_dir_leftovers(path)) {
+                InstanceDirLeftover::KeepSilently => Ok(()),
+                InstanceDirLeftover::Name => Err(error),
+            }
+        }
+        other => other,
+    }
 }
 
 /// One /proc pass over THIS jail's directory id: the pids PROVEN
@@ -3187,15 +2967,16 @@ enum VsockAttemptError {
     Connect(std::io::Error),
     Fatal(std::io::Error),
 }
+fn vsock_dial_timeout() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "vsock dial deadline")
+}
+
 impl micro_rpc::ByteStreamDialer for VsockDialer {
     type Stream = VsockStream;
     fn dial(&self, d: std::time::Instant) -> std::io::Result<VsockStream> {
         // The pre-dial passed-deadline check stays first.
         if std::time::Instant::now() >= d {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "vsock dial deadline",
-            ));
+            return Err(vsock_dial_timeout());
         }
         // A command issued right after `spawn` finds the guest agent not
         // listening yet: the VMM closes the negotiation stream, which one
@@ -3213,9 +2994,7 @@ impl micro_rpc::ByteStreamDialer for VsockDialer {
         let mut last_closed: Option<std::io::Error> = None;
         loop {
             if std::time::Instant::now() >= d {
-                return Err(last_closed.unwrap_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "vsock dial deadline")
-                }));
+                return Err(last_closed.unwrap_or_else(vsock_dial_timeout));
             }
             match self.connect_once(d) {
                 Ok(stream) => return Ok(stream),
@@ -3514,25 +3293,6 @@ mod tests {
             assert_eq!(calls, 1);
             assert_eq!(result, "test");
         }
-    }
-
-    #[test]
-    fn guest_boot_args_are_per_architecture_and_shared() {
-        let arm = guest_boot_args("aarch64").unwrap();
-        let x86 = guest_boot_args("x86_64").unwrap();
-        assert!(arm.contains("console=ttyAMA0"), "{arm}");
-        assert!(x86.contains("console=ttyS0"), "{x86}");
-        assert!(!arm.contains("ttyS0"), "{arm}");
-        for args in [arm, x86] {
-            assert!(args.contains("reboot=k panic=1 pci=off"), "{args}");
-            assert!(args.contains("i8042.noaux quiet"), "{args}");
-            assert!(args.contains("init=/vmagent --vsock-listen"), "{args}");
-            assert!(!args.contains("--vsock "), "{args}");
-        }
-        assert_eq!(
-            guest_boot_args("riscv64"),
-            Err("firecracker_unsupported_guest_architecture")
-        );
     }
 
     /// K2: the VMM identity verdict is a pure table over the peer
@@ -4489,24 +4249,52 @@ mod tests {
     fn access_as_matches_access_semantics() {
         let (uid, gid, fuid, fgid, mode) = (1000, 1000, 1000, 1000, 0o640);
         // Owner class of an rw-r----- file: read and write.
-        assert!(access_as(uid, gid, fuid, fgid, mode, AccessCheck::Read));
-        assert!(access_as(uid, gid, fuid, fgid, mode, AccessCheck::Write));
+        assert!(access_as((uid, gid), (fuid, fgid), mode, AccessCheck::Read));
+        assert!(access_as(
+            (uid, gid),
+            (fuid, fgid),
+            mode,
+            AccessCheck::Write
+        ));
         // Group class of the same file for a non-owner in the same group:
         // read-only.
-        assert!(access_as(1001, 1000, fuid, fgid, mode, AccessCheck::Read));
-        assert!(!access_as(1001, 1000, fuid, fgid, mode, AccessCheck::Write));
-        // Other class is denied entirely.
-        assert!(!access_as(1002, 1002, fuid, fgid, mode, AccessCheck::Read));
-        // An r-------- owner file denies the owner's write.
-        assert!(!access_as(uid, gid, fuid, fgid, 0o400, AccessCheck::Write));
-        // The root bypass and directory traversal.
-        assert!(access_as(0, 0, fuid, fgid, 0o400, AccessCheck::Write));
-        assert!(access_as(uid, gid, fuid, fgid, 0o750, AccessCheck::Execute));
+        assert!(access_as(
+            (1001, 1000),
+            (fuid, fgid),
+            mode,
+            AccessCheck::Read
+        ));
         assert!(!access_as(
-            uid,
-            gid,
-            fuid,
-            fgid,
+            (1001, 1000),
+            (fuid, fgid),
+            mode,
+            AccessCheck::Write
+        ));
+        // Other class is denied entirely.
+        assert!(!access_as(
+            (1002, 1002),
+            (fuid, fgid),
+            mode,
+            AccessCheck::Read
+        ));
+        // An r-------- owner file denies the owner's write.
+        assert!(!access_as(
+            (uid, gid),
+            (fuid, fgid),
+            0o400,
+            AccessCheck::Write
+        ));
+        // The root bypass and directory traversal.
+        assert!(access_as((0, 0), (fuid, fgid), 0o400, AccessCheck::Write));
+        assert!(access_as(
+            (uid, gid),
+            (fuid, fgid),
+            0o750,
+            AccessCheck::Execute
+        ));
+        assert!(!access_as(
+            (uid, gid),
+            (fuid, fgid),
             0o644,
             AccessCheck::Execute
         ));
@@ -5106,6 +4894,20 @@ mod tests {
         std::env::temp_dir().join(format!("vmicro-fc-vsock-{tag}-{}.sock", std::process::id()))
     }
 
+    #[cfg(unix)]
+    fn read_vsock_test_line(stream: &mut impl std::io::Read) -> Vec<u8> {
+        let mut line = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream.read(&mut byte).unwrap();
+            assert!(n > 0);
+            line.push(byte[0]);
+            if byte[0] == b'\n' {
+                return line;
+            }
+        }
+    }
+
     // A fake VMM peer: accepts one connection, reads the ONE request line
     // byte-by-byte up to its newline, then hands the line and the stream to
     // `serve` (raw bytes from here on).
@@ -5114,20 +4916,10 @@ mod tests {
         path: &Path,
         serve: impl FnOnce(Vec<u8>, &mut std::os::unix::net::UnixStream) + Send + 'static,
     ) -> std::thread::JoinHandle<()> {
-        use std::io::Read;
         let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
         std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut line = Vec::new();
-            let mut byte = [0u8; 1];
-            loop {
-                let n = s.read(&mut byte).unwrap();
-                assert!(n > 0);
-                line.push(byte[0]);
-                if byte[0] == b'\n' {
-                    break;
-                }
-            }
+            let line = read_vsock_test_line(&mut s);
             serve(line, &mut s);
         })
     }
@@ -5145,23 +4937,13 @@ mod tests {
         count: usize,
         serve: impl Fn(usize, Vec<u8>, &mut std::os::unix::net::UnixStream) + Send + 'static,
     ) -> std::thread::JoinHandle<()> {
-        use std::io::Read;
         use std::sync::atomic::Ordering;
         let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
         std::thread::spawn(move || {
             for i in 0..count {
                 let (mut s, _) = listener.accept().unwrap();
                 accepted.fetch_add(1, Ordering::SeqCst);
-                let mut line = Vec::new();
-                let mut byte = [0u8; 1];
-                loop {
-                    let n = s.read(&mut byte).unwrap();
-                    assert!(n > 0);
-                    line.push(byte[0]);
-                    if byte[0] == b'\n' {
-                        break;
-                    }
-                }
+                let line = read_vsock_test_line(&mut s);
                 serve(i, line, &mut s);
             }
             listener.set_nonblocking(true).unwrap();
@@ -5778,116 +5560,121 @@ mod fc_w1a_r4_model_tests {
                     StartingIdentity::Unknown("empty_scope_requires_verified_missing")
                 }
             }
-            ScopeEvidence::ExplicitOtherProvider => {
-                // ANY Present Firecracker evidence conflicts — including a
-                // MATCHING observed attempt and observed birth.
-                let present_conflict = evidence.stored.is_present()
-                    || evidence.candidate.is_present()
-                    || evidence.api_peer_pid.is_present()
-                    || evidence.reported_attempt.is_present()
-                    || evidence.observed_birth.is_present();
-                if present_conflict {
-                    StartingIdentity::Unknown("present_evidence_conflicts_with_scope")
-                } else {
-                    // Strictly require VerifiedMissing for all five: an
-                    // Unobserved slot leaves the scope unresolved.
-                    let all_missing = evidence.stored.is_verified_missing()
-                        && evidence.candidate.is_verified_missing()
-                        && evidence.api_peer_pid.is_verified_missing()
-                        && evidence.reported_attempt.is_verified_missing()
-                        && evidence.observed_birth.is_verified_missing();
-                    if all_missing {
-                        StartingIdentity::NotFirecracker
-                    } else {
-                        StartingIdentity::Unknown("scope_evidence_unresolved")
-                    }
-                }
+            ScopeEvidence::ExplicitOtherProvider => classify_other_provider(evidence),
+            ScopeEvidence::DurableStartingFirecracker => classify_durable_start(evidence, expected),
+        }
+    }
+
+    fn classify_other_provider(evidence: &StartingEvidence) -> StartingIdentity {
+        // ANY Present Firecracker evidence conflicts — including a
+        // MATCHING observed attempt and observed birth.
+        let present_conflict = evidence.stored.is_present()
+            || evidence.candidate.is_present()
+            || evidence.api_peer_pid.is_present()
+            || evidence.reported_attempt.is_present()
+            || evidence.observed_birth.is_present();
+        if present_conflict {
+            StartingIdentity::Unknown("present_evidence_conflicts_with_scope")
+        } else {
+            // Strictly require VerifiedMissing for all five: an
+            // Unobserved slot leaves the scope unresolved.
+            let all_missing = evidence.stored.is_verified_missing()
+                && evidence.candidate.is_verified_missing()
+                && evidence.api_peer_pid.is_verified_missing()
+                && evidence.reported_attempt.is_verified_missing()
+                && evidence.observed_birth.is_verified_missing();
+            if all_missing {
+                StartingIdentity::NotFirecracker
+            } else {
+                StartingIdentity::Unknown("scope_evidence_unresolved")
             }
-            ScopeEvidence::DurableStartingFirecracker => {
-                // Without a valid candidate pair: ALWAYS Unknown, even when
-                // everything else reads VerifiedMissing.
-                let Evidence::Present(candidate) = &evidence.candidate else {
-                    return StartingIdentity::Unknown("candidate_evidence_missing");
-                };
-                // Only positive values are accepted, even when a fixture or
-                // caller constructed Evidence::Present directly around the
-                // constructors.
-                if candidate.pid == 0 || candidate.birth == 0 {
-                    return StartingIdentity::Unknown("candidate_evidence_invalid");
-                }
-                // Compare the whole PRESENT stored record against the
-                // candidate; an unobserved record has nothing to compare.
-                // Only positive values are accepted from directly built
-                // Present evidence.
-                if let Evidence::Present(stored) = &evidence.stored {
-                    // Only positive values are accepted from directly built
-                    // Present evidence.
-                    if stored.pid == 0 || stored.birth == 0 {
-                        return StartingIdentity::Unknown("stored_record_invalid");
-                    }
-                    if stored.pid != candidate.pid || stored.birth != candidate.birth {
-                        return StartingIdentity::Unknown("stored_record_conflicts_with_candidate");
-                    }
-                }
-                // Independent evidence: present mismatches are conflicts.
-                if let Evidence::Present(peer) = &evidence.api_peer_pid {
-                    // Only positive values are accepted from directly built
-                    // Present evidence.
-                    if *peer == 0 {
-                        return StartingIdentity::Unknown("peer_pid_invalid");
-                    }
-                    if *peer != candidate.pid {
-                        return StartingIdentity::Unknown("peer_pid_conflicts_with_candidate");
-                    }
-                }
-                if let Evidence::Present(observed) = &evidence.observed_birth {
-                    // Only positive values are accepted from directly built
-                    // Present evidence.
-                    if *observed == 0 {
-                        return StartingIdentity::Unknown("observed_birth_invalid");
-                    }
-                    if *observed != candidate.birth {
-                        return StartingIdentity::Unknown(
-                            "observed_birth_conflicts_with_candidate",
-                        );
-                    }
-                }
-                // Exact needs the stored record positively confirmed
-                // (VerifiedMissing, or a Present full non-zero binding that
-                // matches the candidate) AND all three independent facts
-                // Present AND matching. An Unobserved stored record can
-                // never make an Exact verdict — it stays Candidate. No
-                // mutation happens from here.
-                let stored_confirmed = evidence.stored.is_verified_missing()
-                    || matches!(
-                        &evidence.stored,
-                        Evidence::Present(stored)
-                            if stored
-                                == &StoredPidBinding {
-                                pid: candidate.pid,
-                                birth: candidate.birth,
-                            }
-                    );
-                let peer_confirmed = evidence.api_peer_pid == Evidence::Present(candidate.pid);
-                // Same typed borrowed comparison for the existing observed
-                // attempt — no synthetic attempt is ever constructed.
-                let attempt_confirmed = matches!(
-                    &evidence.reported_attempt,
-                    Evidence::Present(observed) if observed == expected
-                );
-                let birth_confirmed = evidence.observed_birth == Evidence::Present(candidate.birth);
-                if stored_confirmed && peer_confirmed && attempt_confirmed && birth_confirmed {
-                    StartingIdentity::Exact {
-                        attempt: expected.clone(),
+        }
+    }
+
+    fn classify_durable_start(
+        evidence: &StartingEvidence,
+        expected: &ExpectedAttempt,
+    ) -> StartingIdentity {
+        // Without a valid candidate pair: ALWAYS Unknown, even when
+        // everything else reads VerifiedMissing.
+        let Evidence::Present(candidate) = &evidence.candidate else {
+            return StartingIdentity::Unknown("candidate_evidence_missing");
+        };
+        // Only positive values are accepted, even when a fixture or
+        // caller constructed Evidence::Present directly around the
+        // constructors.
+        if candidate.pid == 0 || candidate.birth == 0 {
+            return StartingIdentity::Unknown("candidate_evidence_invalid");
+        }
+        // Compare the whole PRESENT stored record against the
+        // candidate; an unobserved record has nothing to compare.
+        // Only positive values are accepted from directly built
+        // Present evidence.
+        if let Evidence::Present(stored) = &evidence.stored {
+            // Only positive values are accepted from directly built
+            // Present evidence.
+            if stored.pid == 0 || stored.birth == 0 {
+                return StartingIdentity::Unknown("stored_record_invalid");
+            }
+            if stored.pid != candidate.pid || stored.birth != candidate.birth {
+                return StartingIdentity::Unknown("stored_record_conflicts_with_candidate");
+            }
+        }
+        // Independent evidence: present mismatches are conflicts.
+        if let Evidence::Present(peer) = &evidence.api_peer_pid {
+            // Only positive values are accepted from directly built
+            // Present evidence.
+            if *peer == 0 {
+                return StartingIdentity::Unknown("peer_pid_invalid");
+            }
+            if *peer != candidate.pid {
+                return StartingIdentity::Unknown("peer_pid_conflicts_with_candidate");
+            }
+        }
+        if let Evidence::Present(observed) = &evidence.observed_birth {
+            // Only positive values are accepted from directly built
+            // Present evidence.
+            if *observed == 0 {
+                return StartingIdentity::Unknown("observed_birth_invalid");
+            }
+            if *observed != candidate.birth {
+                return StartingIdentity::Unknown("observed_birth_conflicts_with_candidate");
+            }
+        }
+        // Exact needs the stored record positively confirmed
+        // (VerifiedMissing, or a Present full non-zero binding that
+        // matches the candidate) AND all three independent facts
+        // Present AND matching. An Unobserved stored record can
+        // never make an Exact verdict — it stays Candidate. No
+        // mutation happens from here.
+        let stored_confirmed = evidence.stored.is_verified_missing()
+            || matches!(
+                &evidence.stored,
+                Evidence::Present(stored)
+                    if stored
+                        == &StoredPidBinding {
                         pid: candidate.pid,
                         birth: candidate.birth,
                     }
-                } else {
-                    StartingIdentity::Candidate {
-                        pid: candidate.pid,
-                        birth: candidate.birth,
-                    }
-                }
+            );
+        let peer_confirmed = evidence.api_peer_pid == Evidence::Present(candidate.pid);
+        // Same typed borrowed comparison for the existing observed
+        // attempt — no synthetic attempt is ever constructed.
+        let attempt_confirmed = matches!(
+            &evidence.reported_attempt,
+            Evidence::Present(observed) if observed == expected
+        );
+        let birth_confirmed = evidence.observed_birth == Evidence::Present(candidate.birth);
+        if stored_confirmed && peer_confirmed && attempt_confirmed && birth_confirmed {
+            StartingIdentity::Exact {
+                attempt: expected.clone(),
+                pid: candidate.pid,
+                birth: candidate.birth,
+            }
+        } else {
+            StartingIdentity::Candidate {
+                pid: candidate.pid,
+                birth: candidate.birth,
             }
         }
     }
