@@ -68,13 +68,18 @@ jobs:
   test-linux:
     name: tests + inventory (ubuntu-latest, x86_64)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
+      - name: Compile the full workspace test suite
+        run: cargo test --workspace --locked --all-targets --all-features --no-run
       - name: Full workspace test run (Windows-only suite appears as a 0-test block)
         env:
           CHECK_TEST_LOG: test-log.txt
-        run: ./scripts/check.sh --test
+          # Keep the last started fixture visible if a test blocks.
+          RUST_TEST_THREADS: '1'
+        run: timeout --kill-after=10s 180s ./scripts/check.sh --test
       - name: Upload test log
         if: always()
         uses: actions/upload-artifact@v6
