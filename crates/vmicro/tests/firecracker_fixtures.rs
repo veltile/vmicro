@@ -673,6 +673,11 @@ fn api_socket_probe_reflects_listener_presence() {
         "a live API listener means the VMM is still serving"
     );
     drop(listener);
+    assert_eq!(
+        firecracker::probe_api_socket(&socket),
+        firecracker::ApiProbe::Silent,
+        "a refused connect on the unchanged socket is silent"
+    );
     std::fs::remove_file(&socket).unwrap();
     assert_eq!(
         firecracker::probe_api_socket(&socket),

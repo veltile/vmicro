@@ -653,16 +653,24 @@ fn spawn_with_fake_helper(
     child.wait_with_output().unwrap()
 }
 
+struct RecordedStop<'a> {
+    name: &'a str,
+    generation: &'a str,
+    owner: &'a str,
+    disk: &'a str,
+    attempt: &'a str,
+}
+
 /// Serialized test input for Linux's historical-receipt reader, not a
 /// provider launch or assertion that a real guest shut down.
-fn write_linux_stop_history(
-    relay: &Relay,
-    name: &str,
-    generation: &str,
-    owner: &str,
-    disk: &str,
-    attempt: &str,
-) -> PathBuf {
+fn write_linux_stop_history(relay: &Relay, binding: RecordedStop<'_>) -> PathBuf {
+    let RecordedStop {
+        name,
+        generation,
+        owner,
+        disk,
+        attempt,
+    } = binding;
     use std::os::unix::fs::OpenOptionsExt as _;
     let receipts = relay.state.join("receipts");
     let scope = receipts.join(name);
@@ -716,7 +724,16 @@ fn stopped_owned_disk_fixture(
         )
         .unwrap();
         std::fs::set_permissions(disk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        write_linux_stop_history(relay, name, generation, owner, disk_id, attempt);
+        write_linux_stop_history(
+            relay,
+            RecordedStop {
+                name,
+                generation,
+                owner,
+                disk: disk_id,
+                attempt,
+            },
+        );
         return (name, generation, owner, disk_id);
     }
     let created = spawn_with_fake_helper(
@@ -2268,8 +2285,16 @@ fn stop_resume_stop_retains_two_exact_receipts_and_the_same_disk() {
     if cfg!(target_os = "linux") {
         // Deliberately inject two closed historical attempts to exercise
         // exact acknowledgements and stale-chain refusal, not provider stop.
-        let second =
-            write_linux_stop_history(&relay, name, generation, owner, disk_id, second_attempt);
+        let second = write_linux_stop_history(
+            &relay,
+            RecordedStop {
+                name,
+                generation,
+                owner,
+                disk: disk_id,
+                attempt: second_attempt,
+            },
+        );
         assert_eq!(second, second_receipt);
         let receipt_names = [
             format!("receipts/{name}/{first_attempt}.json"),
@@ -2795,11 +2820,13 @@ fn attempt_receipt_ack_is_keyed_and_flush_authoritative() {
         assert_eq!(std::fs::read(&path).unwrap(), confirmed);
         write_linux_stop_history(
             &relay,
-            "test",
-            "aaaa1111bbbb",
-            "run-1",
-            "0123456789abcdef0123456789abcdef",
-            "0123456789abcdef0123456789abcdef",
+            RecordedStop {
+                name: "test",
+                generation: "aaaa1111bbbb",
+                owner: "run-1",
+                disk: "0123456789abcdef0123456789abcdef",
+                attempt: "0123456789abcdef0123456789abcdef",
+            },
         )
     } else {
         path.clone()

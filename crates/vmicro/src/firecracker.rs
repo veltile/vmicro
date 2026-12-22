@@ -575,24 +575,6 @@ pub fn process_state_from_stat(stat: &str) -> Option<char> {
     stat[end + 2..].chars().next()
 }
 
-/// The per-attempt Firecracker API socket path used for terminal evidence.
-/// The full layout validation still runs; the executable name is the jail
-/// directory name the spawn used (the configured binary's file name) and
-/// `jail_id` is the spawn's jail id (the supervisor re-derives it from the
-/// recorded attempt id with `jail_short_id`).
-pub fn api_socket_path(
-    base: &Path,
-    exec_file_name: &str,
-    jail_id: &str,
-) -> Result<PathBuf, &'static str> {
-    firecracker_layout(base, exec_file_name, jail_id)
-        .map(|layout| layout.api_socket)
-        .map_err(|error| match error.as_str() {
-            "invalid_firecracker_layout" => "invalid_firecracker_layout",
-            _ => "firecracker_unix_path_too_long",
-        })
-}
-
 /// The VMM identity comes from the kernel, never from the socket FILE:
 /// the process that called `listen(2)` on the API socket IS the VMM (the
 /// `--daemonize` jailer launcher exits and only the VMM binds), and Linux
@@ -607,20 +589,156 @@ mod proc_identity {
     use super::ApiProbe;
     use std::path::Path;
 
-    /// Observe the per-attempt API socket for teardown evidence: a vanished
-    /// socket file, or a socket file with no listener behind it, means
-    /// nothing answers; an unexpected probe error is evidence absent.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Observe the socket without treating a missing or replaced parent
+    /// directory as evidence that the leaf is gone.
     pub fn probe_api_socket(path: &Path) -> ApiProbe {
-        use std::os::unix::net::UnixStream;
-        match UnixStream::connect(path) {
-            Ok(_) => ApiProbe::Answering,
-            Err(error) => match error.raw_os_error() {
-                Some(libc::ENOENT) | Some(libc::ECONNREFUSED) => ApiProbe::Silent,
-                Some(libc::ENOTSOCK) => ApiProbe::Unknown("api socket is not a socket"),
-                _ => ApiProbe::Unknown("api socket probe failed"),
-            },
+        let Some(parent) = path.parent() else {
+            return ApiProbe::Unknown("api socket has no parent directory");
+        };
+        probe_api_socket_in_state(parent, path)
+    }
+
+    /// A terminal probe is anchored to the verified state directory and
+    /// the same real directory chain down to the attempt's run directory.
+    /// This is a pair of metadata snapshots, not atomic custody against a
+    /// process with write access to the owner-private state root.
+    pub fn probe_api_socket_in_state(state: &Path, path: &Path) -> ApiProbe {
+        probe_api_socket_with_connect(state, path, connect_api_socket)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn connect_api_socket(path: &Path) -> std::io::Result<()> {
+        use std::io;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        // SAFETY: sockaddr_un contains only integer and byte array fields.
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() || bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid API socket path",
+            ));
         }
+        address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (slot, &byte) in address.sun_path.iter_mut().zip(bytes) {
+            *slot = byte as libc::c_char;
+        }
+        let length = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+        // SAFETY: socket has no borrowed pointers. A nonnegative result
+        // is a new owned descriptor; close it on all exit paths.
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was just obtained from socket() and is not shared.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: address remains live, and length covers the initialized
+        // family and NUL-terminated pathname without exceeding its size.
+        // A full listen backlog cannot block this descriptor.
+        if unsafe {
+            libc::connect(
+                fd.as_raw_fd(),
+                std::ptr::addr_of!(address).cast(),
+                length as libc::socklen_t,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn connect_api_socket(path: &Path) -> std::io::Result<()> {
+        std::os::unix::net::UnixStream::connect(path).map(drop)
+    }
+
+    fn directory_chain_ids(base: &Path, path: &Path) -> Option<Vec<super::DirectoryId>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let parent = path.parent()?;
+        if !parent.starts_with(base) {
+            return None;
+        }
+        let mut ids = Vec::new();
+        for directory in parent.ancestors() {
+            let metadata = std::fs::symlink_metadata(directory).ok()?;
+            if !metadata.is_dir() {
+                return None;
+            }
+            ids.push(super::DirectoryId {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            });
+            if directory == base {
+                return Some(ids);
+            }
+        }
+        None
+    }
+
+    fn socket_file_id(path: &Path) -> Result<Option<(u64, u64)>, &'static str> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_socket() => {
+                Ok(Some((metadata.dev(), metadata.ino())))
+            }
+            Ok(_) => Err("api socket is not a socket"),
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+            Err(_) => Err("api socket metadata probe failed"),
+        }
+    }
+
+    pub(super) fn probe_api_socket_with_connect(
+        base: &Path,
+        path: &Path,
+        connect: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> ApiProbe {
+        let Some(directory_ids) = directory_chain_ids(base, path) else {
+            return ApiProbe::Unknown("api socket parent directory cannot be verified");
+        };
+        let socket_id = match socket_file_id(path) {
+            Ok(id) => id,
+            Err(reason) => return ApiProbe::Unknown(reason),
+        };
+        if socket_id.is_some() {
+            match connect(path) {
+                Ok(()) => return ApiProbe::Answering,
+                Err(error) => match error.raw_os_error() {
+                    Some(libc::ECONNREFUSED) => {}
+                    Some(libc::ENOENT) => {
+                        return ApiProbe::Unknown("api socket disappeared during probe");
+                    }
+                    Some(libc::EAGAIN | libc::EINPROGRESS) => {
+                        return ApiProbe::Unknown(
+                            "api socket connection did not complete immediately",
+                        );
+                    }
+                    _ => return ApiProbe::Unknown("api socket probe failed"),
+                },
+            }
+        }
+        // Linux can return ECONNREFUSED even for a regular file. Only
+        // absence under the same directory or refusal from the same
+        // verified socket supports a terminal inference.
+        match socket_file_id(path) {
+            Ok(id) if id == socket_id => {}
+            Ok(_) => return ApiProbe::Unknown("api socket changed during probe"),
+            Err(reason) => return ApiProbe::Unknown(reason),
+        }
+        if directory_chain_ids(base, path).as_ref() != Some(&directory_ids) {
+            return ApiProbe::Unknown("api socket parent directory changed during probe");
+        }
+        ApiProbe::Silent
     }
 
     /// The peer credentials of an established connection to the API
@@ -754,7 +872,7 @@ mod proc_identity {
     }
 }
 #[cfg(any(target_os = "linux", test))]
-pub use proc_identity::probe_api_socket;
+pub use proc_identity::{probe_api_socket, probe_api_socket_in_state};
 #[cfg(target_os = "linux")]
 pub use proc_identity::{resolve_vmm_identity, terminate_vmm};
 
@@ -2226,7 +2344,8 @@ fn require_previous_jails_quiet(state: &Path, name: &str, manifest: &Path) -> Re
         let proof = sweep_pass_verdict(&residents, unknown)
             .map(|verdict| sweep_final_verdict(caller_euid(), verdict));
         if !matches!(proof, Some(SweepVerdict::Empty))
-            || probe_api_socket(
+            || probe_api_socket_in_state(
+                state,
                 &directory
                     .join("root")
                     .join(JAIL_API_SOCK.trim_start_matches('/')),
@@ -4542,6 +4661,62 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         assert_eq!(probe_api_socket(&path), ApiProbe::Answering);
         drop(listener);
+        assert_eq!(
+            probe_api_socket(&path),
+            ApiProbe::Silent,
+            "a stale, unchanged socket is silent"
+        );
+        let link = root.join("alias.sock");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(
+            probe_api_socket(&link),
+            ApiProbe::Unknown("api socket is not a socket")
+        );
+
+        assert_eq!(
+            probe_api_socket(&root.join("missing/run/api.sock")),
+            ApiProbe::Unknown("api socket parent directory cannot be verified")
+        );
+        let pending = proc_identity::probe_api_socket_with_connect(&root, &path, |_| {
+            Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+        });
+        assert_eq!(
+            pending,
+            ApiProbe::Unknown("api socket connection did not complete immediately")
+        );
+        let run = root.join("real-run");
+        std::fs::create_dir(&run).unwrap();
+        let run_alias = root.join("alias-run");
+        std::os::unix::fs::symlink(&run, &run_alias).unwrap();
+        assert_eq!(
+            probe_api_socket_in_state(&root, &run_alias.join("api.sock")),
+            ApiProbe::Unknown("api socket parent directory cannot be verified")
+        );
+
+        let displaced = root.join("displaced.sock");
+        let verdict = proc_identity::probe_api_socket_with_connect(&root, &path, |path| {
+            std::fs::rename(path, displaced).unwrap();
+            let replacement = UnixListener::bind(path).unwrap();
+            drop(replacement);
+            Err(std::io::Error::from_raw_os_error(libc::ECONNREFUSED))
+        });
+        assert_eq!(
+            verdict,
+            ApiProbe::Unknown("api socket changed during probe"),
+            "a refused connection cannot establish silence after the socket was replaced"
+        );
+        let run_socket = run.join("api.sock");
+        drop(UnixListener::bind(&run_socket).unwrap());
+        let moved_run = root.join("moved-run");
+        assert_eq!(
+            proc_identity::probe_api_socket_with_connect(&root, &run_socket, |path| {
+                std::fs::rename(&run, &moved_run).unwrap();
+                std::fs::create_dir(&run).unwrap();
+                std::fs::rename(moved_run.join("api.sock"), path).unwrap();
+                Err(std::io::Error::from_raw_os_error(libc::ECONNREFUSED))
+            }),
+            ApiProbe::Unknown("api socket parent directory changed during probe")
+        );
         std::fs::remove_file(&path).unwrap();
         assert_eq!(probe_api_socket(&path), ApiProbe::Silent);
         assert_eq!(
@@ -4596,12 +4771,14 @@ mod tests {
     #[test]
     fn provider_terminal_evidence_path_is_per_attempt_and_validated() {
         let jail_id = "0123456789abcdef";
-        let socket = api_socket_path(Path::new("/state"), "firecracker", jail_id).unwrap();
+        let socket = firecracker_layout(Path::new("/state"), "firecracker", jail_id)
+            .unwrap()
+            .api_socket;
         assert_eq!(
             socket,
             Path::new("/state/firecracker/0123456789abcdef/root/run/api.sock")
         );
-        assert!(api_socket_path(Path::new("/state"), "firecracker", "short").is_err());
+        assert!(firecracker_layout(Path::new("/state"), "firecracker", "short").is_err());
     }
 
     /// G5/F6: the provider manifest parses fail closed — exactly the

@@ -705,9 +705,10 @@ mod tests {
     /// (`fcntl(F_GETFD)`), serve one scripted PING through `serve_stream`,
     /// close, and accept a second connection. A host without vsock fails
     /// the listen with `EAFNOSUPPORT`/`EPROTONOSUPPORT`/`ENOENT`: the test
-    /// prints one SKIP line and returns. Every cross-thread step is bounded
-    /// by a deadline (`recv_timeout`, `poll`, a socket read timeout), so it
-    /// cannot hang.
+    /// reports that narrower capability. Some kernels can bind and listen
+    /// but cannot route CID_LOCAL. On those hosts assert the actual listener
+    /// mode and CLOEXEC before reporting that live accept/PING is untested.
+    /// Cross-thread steps are bounded by deadlines, so the test cannot hang.
     #[cfg(target_os = "linux")]
     #[test]
     fn listen_host_serves_loopback_dials_with_cloexec_fds() {
@@ -738,8 +739,8 @@ mod tests {
         }
 
         // Take the first free candidate port. A host without AF_VSOCK
-        // answers listen_host with one of the no-vsock errnos; the test
-        // skips there instead of failing (or hanging).
+        // answers listen_host with one of the no-vsock errnos. Report
+        // that capability separately from a live loopback result.
         let mut found = None;
         for candidate in TEST_PORT_FIRST..TEST_PORT_FIRST + TEST_PORT_COUNT {
             match listen_host(candidate) {
@@ -748,7 +749,7 @@ mod tests {
                     break;
                 }
                 Err(error) if no_vsock(&error) => {
-                    println!("skip: AF_VSOCK is not available in this kernel ({error})");
+                    println!("AF_VSOCK is not available in this kernel ({error})");
                     return;
                 }
                 Err(error) if error.raw_os_error() == Some(libc::EADDRINUSE) => continue,
@@ -762,6 +763,29 @@ mod tests {
             "the loopback CID must stay pinned to the UAPI constant"
         );
 
+        // Establish the kernel-facing listener contract independently of
+        // the presence of a local VSOCK routing implementation.
+        let fd = listener.fd.as_raw_fd();
+        // SAFETY: the descriptor is held by `listener` throughout the call.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        let mut accepting: libc::c_int = 0;
+        let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: both out-pointers refer to writable storage of the sizes
+        // provided; the descriptor stays owned by `listener`.
+        let result = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ACCEPTCONN,
+                std::ptr::addr_of_mut!(accepting).cast(),
+                &mut length,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        assert_eq!(length as usize, size_of::<libc::c_int>());
+        assert_eq!(accepting, 1, "vsock listener must be accepting connections");
+
         // Dial the listener over the loopback transport from a thread and
         // wait for the result behind the deadline: a wedged connect costs
         // the test a failure, never a hang.
@@ -769,10 +793,19 @@ mod tests {
         std::thread::spawn(move || {
             let _ = tx.send(connect_once(VMADDR_CID_LOCAL, port));
         });
-        let mut dialed = rx
+        let mut dialed = match rx
             .recv_timeout(DEADLINE)
             .expect("the loopback dial must report within the deadline")
-            .expect("the loopback dial must succeed");
+        {
+            Ok(stream) => stream,
+            Err(error) if error.raw_os_error() == Some(libc::ENETUNREACH) => {
+                println!(
+                    "AF_VSOCK listens with FD_CLOEXEC, but this kernel cannot route CID_LOCAL"
+                );
+                return;
+            }
+            Err(error) => panic!("the loopback dial must succeed: {error}"),
+        };
 
         // The dial succeeded, so the connection is already queued; poll the
         // listener anyway so a pathological reset fails at the deadline

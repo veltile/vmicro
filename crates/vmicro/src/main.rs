@@ -5113,24 +5113,46 @@ fn firecracker_terminal_evidence(
     instance: &Instance,
     paths: &ResolvedPaths,
 ) -> Result<(), &'static str> {
-    if instance.proc_start.is_none() {
-        return Err("record has no process start token; identity cannot be re-derived");
+    let process_start = instance
+        .proc_start
+        .filter(|&start| start != 0)
+        .ok_or("record has no process start token; identity cannot be re-derived")?;
+    let pid = i32::try_from(instance.pid)
+        .ok()
+        .filter(|&pid| pid > 1)
+        .ok_or("recorded Firecracker process id is invalid")?;
+    // SAFETY: pid identifies one positive PID and signal 0 has no effect.
+    let pid_gone = if unsafe { libc::kill(pid, 0) } != 0 {
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    } else {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            firecracker::process_state_from_stat(&stat) == Some('Z')
+                && firecracker::start_ticks_from_stat(&stat) == Some(process_start)
+        })
+    };
+    if !pid_gone {
+        return Err("vmm_process_still_alive");
     }
+
     let attempt = instance
         .attempt_id
         .as_deref()
-        .ok_or("record has no attempt binding")?;
-    // The jail directory name is the spawn's resolved binary file name; the
-    // configured path carries the same name (a PATH hit keeps its base
-    // name), so terminal evidence survives an uninstalled binary only when
-    // the configuration still names it.
+        .filter(|attempt| is_valid_attempt_id(attempt))
+        .ok_or("record has no valid attempt binding")?;
     let exec = firecracker::exec_file_name(&firecracker_configured_bin(paths))
         .map_err(|_| "configured firecracker binary has no jail directory name")?;
-    let socket = firecracker::api_socket_path(&paths.state_dir, &exec, &jail_short_id(attempt))
-        .map_err(|_| "attempt binding is invalid")?;
-    let pid_gone = process_confirmed_dead(instance.pid as i32);
-    firecracker::terminal_stop_evidence(pid_gone, firecracker::probe_api_socket(&socket))
+    let layout =
+        firecracker_artifacts::firecracker_layout(&paths.state_dir, &exec, &jail_short_id(attempt))
+            .map_err(|_| "attempt binding is invalid")?;
+    if instance.socket_path != layout.vsock_socket {
+        return Err("recorded Firecracker vsock path is outside the exact attempt layout");
+    }
+    firecracker::terminal_stop_evidence(
+        true,
+        firecracker::probe_api_socket_in_state(&paths.state_dir, &layout.api_socket),
+    )
 }
+
 #[cfg(all(unix, not(target_os = "linux")))]
 fn require_vz_stop_proofs(
     helper_dead: bool,
@@ -6505,6 +6527,7 @@ mod tests {
                     .join("receipts/demo/0123456789abcdef0123456789abcdef.json")
                     .exists()
             );
+            std::fs::create_dir(state.join("demo")).unwrap();
             std::fs::write(
                 state.join("demo/disk.json"),
                 br#"{"disk_id":"cccccccccccccccccccccccccccccccc"}"#,
