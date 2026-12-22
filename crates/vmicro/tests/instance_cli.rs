@@ -107,6 +107,44 @@ impl Relay {
                 .unwrap_or_else(|e| format!("<unreadable: {e}>"))
         )
     }
+    #[cfg(target_os = "linux")]
+    fn start_idle_terminal_fixture() -> Self {
+        // This test only needs an exact process identity, not an RPC
+        // server. Its one child is never used to emulate a guest.
+        let root = std::env::temp_dir().join(format!(
+            "vmc-idle-{}-{}",
+            std::process::id(),
+            RELAY_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let state = root.join("state");
+        std::fs::create_dir_all(state.join("test")).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let fixture = Self {
+            child,
+            stderr_path: root.join("relay.stderr"),
+            root,
+            state,
+        };
+        let pid = fixture.child.id();
+        std::fs::write(
+            fixture.state.join("test/instance.json"),
+            serde_json::to_vec(&json!({
+                "pid": pid, "proc_start": fixture_process_start_token(pid),
+                "socket_path": fixture.state.join("test/relay.sock"), "image": "fixture",
+                "created_unix": 1, "generation": "aaaa1111bbbb",
+                "attempt_id": "0123456789abcdef0123456789abcdef"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fixture
+    }
+
     fn start() -> Self {
         Self::start_configured(None)
     }
@@ -300,8 +338,9 @@ while True:
     }
 
     fn stage_linux_terminal_layout(&self, name: &str, disk: &str) -> PathBuf {
-        // This is the persisted slot for an already-dead fixture, not a
-        // Firecracker socket server and not a guest shutdown assertion.
+        // A standalone terminal fixture has exact native layout but no
+        // managed guest shutdown proof. V2 history is never forged from
+        // a reference relay's exit.
         let marker = self.state.join(name).join("instance.json");
         let mut record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
@@ -314,6 +353,7 @@ while True:
         record["transport"] = json!("vsock");
         record["vsock_cid"] = json!(3);
         record["spawn_claim_id"] = serde_json::Value::Null;
+        record["owner_run_id"] = serde_json::Value::Null;
         record["disk_id"] = json!(disk);
         let dir = marker.parent().unwrap();
         std::fs::write(
@@ -321,7 +361,11 @@ while True:
             serde_json::to_vec(&json!({"disk_id":disk})).unwrap(),
         )
         .unwrap();
-        std::fs::write(marker, serde_json::to_vec(&record).unwrap()).unwrap();
+        std::fs::write(&marker, serde_json::to_vec(&record).unwrap()).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for path in [&marker, &dir.join("disk.json")] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         socket
     }
 
@@ -1904,6 +1948,9 @@ fn purge_after_marker_deletion_uses_receipt_and_preserves_receipt() {
 
 #[test]
 fn confirmed_finished_stop_writes_receipt() {
+    #[cfg(target_os = "linux")]
+    let mut relay = Relay::start_idle_terminal_fixture();
+    #[cfg(not(target_os = "linux"))]
     let mut relay = Relay::start();
     let generation = "aaaa1111bbbb";
     let record = relay.state.join("test/instance.json");
@@ -1917,27 +1964,27 @@ fn confirmed_finished_stop_writes_receipt() {
         serde_json::to_vec(&json!({"disk_id":disk_id})).unwrap(),
     )
     .unwrap();
-    relay.publish_committed_claim("test", Some(disk_id));
     if cfg!(target_os = "linux") {
         relay.stage_linux_terminal_layout("test", disk_id);
+    } else {
+        relay.publish_committed_claim("test", Some(disk_id));
     }
     relay.child.kill().unwrap();
     let _ = relay.child.wait();
-    let result = relay
-        .vmicro()
-        .args([
-            "stop",
-            "--name",
-            "test",
-            "--generation",
-            generation,
-            "--attempt",
-            "0123456789abcdef0123456789abcdef",
-            "--owner",
-            "run-1",
-        ])
-        .output()
-        .unwrap();
+    let mut stop = relay.vmicro();
+    stop.args([
+        "stop",
+        "--name",
+        "test",
+        "--generation",
+        generation,
+        "--attempt",
+        "0123456789abcdef0123456789abcdef",
+    ]);
+    if !cfg!(target_os = "linux") {
+        stop.args(["--owner", "run-1"]);
+    }
+    let result = stop.output().unwrap();
     assert_eq!(
         result.status.code(),
         Some(0),
@@ -1958,15 +2005,25 @@ fn confirmed_finished_stop_writes_receipt() {
     assert!(receipt["stopped_unix"].as_u64().unwrap() > 0);
     assert_eq!(receipt["flush"], "skipped");
     assert_eq!(receipt["schema"], 1);
+    if cfg!(target_os = "linux") {
+        assert!(receipt["owner_run_id"].is_null());
+        assert!(receipt["firecracker_stop_mode"].is_null());
+        assert!(!relay.state.join("test/provider.json").exists());
+    }
     assert!(!record.exists());
 }
 
 #[test]
 fn stop_checkpoint_refusal_preserves_metadata_then_a_normal_retry_finishes() {
+    #[cfg(target_os = "linux")]
+    let mut relay = Relay::start_idle_terminal_fixture();
+    #[cfg(not(target_os = "linux"))]
     let mut relay = Relay::start();
     let generation = "aaaa1111bbbb";
     let attempt = "0123456789abcdef0123456789abcdef";
-    relay.publish_committed_claim("test", None);
+    if !cfg!(target_os = "linux") {
+        relay.publish_committed_claim("test", None);
+    }
     let reservation = relay.state.join("reservations/test.json");
     let marker = relay.state.join("test/instance.json");
     let socket = if cfg!(target_os = "linux") {
@@ -1988,21 +2045,20 @@ fn stop_checkpoint_refusal_preserves_metadata_then_a_normal_retry_finishes() {
     relay.child.kill().unwrap();
     let _ = relay.child.wait();
     let stop = || {
-        relay
-            .vmicro()
-            .args([
-                "stop",
-                "--name",
-                "test",
-                "--generation",
-                generation,
-                "--attempt",
-                attempt,
-                "--owner",
-                "run-1",
-            ])
-            .output()
-            .unwrap()
+        let mut stop = relay.vmicro();
+        stop.args([
+            "stop",
+            "--name",
+            "test",
+            "--generation",
+            generation,
+            "--attempt",
+            attempt,
+        ]);
+        if !cfg!(target_os = "linux") {
+            stop.args(["--owner", "run-1"]);
+        }
+        stop.output().unwrap()
     };
 
     let refused = stop();

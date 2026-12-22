@@ -861,3 +861,84 @@ fn validate_current_stop(
     }
     Ok(())
 }
+
+/// Build durable-state inputs from a benign fixture child and actual test
+/// files. Synthetic receipt bytes exercise readers, not guest shutdown.
+#[cfg(test)]
+pub(crate) fn publish_test_footprint(
+    paths: &ResolvedPaths,
+    machine: &MachineBinding,
+    attempt: &str,
+    process: (u32, u64),
+    prior_receipt: Option<&[u8]>,
+) -> Vec<u8> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let state = &paths.state_dir;
+    let slot = state.join(&machine.name);
+    for dir in [state, &slot] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let metadata = slot.join("disk.json");
+    fs::write(
+        &metadata,
+        serde_json::to_vec(&firecracker::WorkspaceIdentity {
+            disk_id: machine.disk_id.clone(),
+            digest: "fixture".into(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(metadata, fs::Permissions::from_mode(0o600)).unwrap();
+    let storage = FootprintStore::open(state, &machine.name).unwrap();
+    let context = context(paths, machine, &storage);
+    let workspace = state.join(context.workspace_name());
+    fs::write(&workspace, b"disk").unwrap();
+    fs::set_permissions(&workspace, fs::Permissions::from_mode(0o600)).unwrap();
+    let workspace = object_at(&workspace, false).unwrap();
+    let exec = firecracker::exec_file_name(&crate::firecracker_configured_bin(paths)).unwrap();
+    let candidate = Attempt::reserved(attempt.into(), exec);
+    let layout = candidate.layout(state, &jail_short_id).unwrap();
+    fs::create_dir_all(layout.jail_root.join("run")).unwrap();
+    let jail = jail_identity(&layout).unwrap();
+    let (pid_namespace_device, pid_namespace_inode) = current_namespace().unwrap();
+    let process = ProcessIdentity {
+        pid: process.0,
+        start_ticks: process.1,
+        pid_namespace_device,
+        pid_namespace_inode,
+    };
+    let mut footprint = Footprint::reserve_first(&context, candidate).unwrap();
+    for phase in [
+        AttemptPhase::Prepared { jail: jail.clone() },
+        AttemptPhase::LaunchUncertain { jail: jail.clone() },
+        AttemptPhase::Running {
+            jail: jail.clone(),
+            process: process.clone(),
+        },
+    ] {
+        footprint = footprint
+            .advance(&context, attempt, phase, workspace)
+            .unwrap();
+    }
+    if let Some(receipt) = prior_receipt {
+        footprint = footprint
+            .advance(
+                &context,
+                attempt,
+                AttemptPhase::Terminal {
+                    jail,
+                    process,
+                    receipt: TerminalReceiptRef {
+                        sha256: sha256_hex(receipt),
+                    },
+                },
+                workspace,
+            )
+            .unwrap();
+    }
+    let bytes = footprint.encode(&context).unwrap();
+    let old = storage.read().unwrap();
+    storage.publish(old.as_ref(), &bytes).unwrap();
+    bytes
+}

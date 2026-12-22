@@ -6360,11 +6360,18 @@ mod tests {
                 &jail_short_id(attempt),
             )
             .unwrap();
-            std::fs::write(
-                state.join("demo/disk.json"),
-                format!(r#"{{"disk_id":"{disk_id}"}}"#),
-            )
-            .unwrap();
+            super::firecracker_history::publish_test_footprint(
+                &paths,
+                &super::firecracker_artifacts::footprint::MachineBinding {
+                    name: "demo".into(),
+                    owner_run_id: "run-1".into(),
+                    generation: "aaaa1111bbbb".into(),
+                    disk_id: disk_id.into(),
+                },
+                attempt,
+                (pid, token),
+                None,
+            );
             (
                 layout.vsock_socket,
                 Some(disk_id.to_owned()),

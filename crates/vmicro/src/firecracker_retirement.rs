@@ -276,15 +276,53 @@ mod tests {
             body["firecracker_stop_mode"] =
                 serde_json::json!("guest_shutdown_accepted_and_terminal_observed");
             fs::write(&receipt, body.to_string()).unwrap();
-            let cmd = crate::Command::Purge {
-                name: "demo".into(),
-                generation: "acbd".into(),
-                attempt: Some(attempt.into()),
-                owner: Some("owner".into()),
-                disk_id: Some(disk.into()),
-                flush_guest: false,
-            };
-            assert_eq!(crate::run_resolved(cmd, resolved()), 0);
+            let legacy = manifest("acbd").into_bytes();
+            assert_eq!(crate::run_resolved(checked_purge(), resolved()), 1);
+            assert_eq!(fs::read(slot.join("provider.json")).unwrap(), legacy);
+            assert_eq!(fs::read(&workspace).unwrap(), b"disk");
+
+            // Put a real benign live child behind an exact synthetic v2
+            // terminal receipt. Even that binding cannot retire a live
+            // process or mutate its objects.
+            use std::process::{Command, Stdio};
+            let mut child = Command::new("sh")
+                .args(["-c", "read -r line; exit 0"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let birth = crate::process_start_token(pid).unwrap();
+            let input = body.to_string();
+            let old_proof = Proof::current("demo", &paths).unwrap();
+            fs::remove_file(slot.join("provider.json")).unwrap();
+            let v2 = crate::firecracker_history::publish_test_footprint(
+                &paths,
+                &crate::firecracker_artifacts::footprint::MachineBinding {
+                    name: "demo".into(),
+                    owner_run_id: "owner".into(),
+                    generation: "acbd".into(),
+                    disk_id: disk.into(),
+                },
+                attempt,
+                (pid, birth),
+                Some(input.as_bytes()),
+            );
+            assert_eq!(crate::run_resolved(checked_purge(), resolved()), 1);
+            assert!(child.try_wait().unwrap().is_none());
+            assert_eq!(fs::read(slot.join("provider.json")).unwrap(), v2);
+            assert_eq!(fs::read(&receipt).unwrap(), input.as_bytes());
+            assert_eq!(fs::read(&workspace).unwrap(), b"disk");
+            assert!(Proof::verified("demo", &paths).is_err());
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+
+            // Exercise the receipt store's own publication gate separately.
+            // Real V2 stage/dispose and recovery have dedicated transaction
+            // tests; no root-wide visibility is assumed in this unit test.
+            fs::remove_dir_all(&slot).unwrap();
+            assert!(old_proof.publish(&paths).is_err());
+            fs::remove_file(&workspace).unwrap();
+            old_proof.publish(&paths).unwrap();
             assert_eq!(crate::status("demo", &paths), 129);
         }
         #[cfg(not(target_os = "linux"))]
