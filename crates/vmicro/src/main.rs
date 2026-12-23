@@ -1980,10 +1980,9 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
         }
     };
     if spec.intent == "create"
-        && let Some(owner) = spec.owner_run_id.as_deref()
         && let Err(error) = firecracker_retirement::admit_create(
             &spec.name,
-            owner,
+            spec.owner_run_id.as_deref(),
             &generation,
             &attempt_id,
             &disk_id,
