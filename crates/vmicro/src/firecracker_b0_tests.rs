@@ -1,9 +1,9 @@
 //! W1-B0-R8: accepted R5/R6.1/R7.1 plus the missing write-refusal gate —
-//! an injected FakeStore refusal at the ACTUAL CAS write boundary (all
+//! an injected `FakeStore` refusal at the ACTUAL CAS write boundary (all
 //! checks passed, prior to insertion) leaves the full pending claim
-//! unchanged, reports process_unknown, releases the guard, and never
-//! relaunches. The ack is a REAL receipt from send_start, nonconstructible
-//! outside the fake_connection submodule and bound to the connection id
+//! unchanged, reports `process_unknown`, releases the guard, and never
+//! relaunches. The ack is a REAL receipt from `send_start`, nonconstructible
+//! outside the `fake_connection` submodule and bound to the connection id
 //! and slot — never reconstructed from a unit variant. No I/O, no wiring,
 //! no VM, and guest readiness is never declared.
 
@@ -422,7 +422,7 @@ mod fake_connection {
 }
 use fake_connection::{FakeConnection, StartAckReceipt};
 
-/// The published record: Starting → ProviderStarted. Built ONLY from the
+/// The published record: Starting → `ProviderStarted`. Built ONLY from the
 /// actual Exact { attempt, pid, birth } of the same run plus a delivered
 /// ack — never from CAS parameters or the expected claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -432,7 +432,7 @@ struct ProviderStarted {
     birth: u64,
 }
 
-/// The publish proof, assembled in the flow from the SAME run: the SlotId
+/// The publish proof, assembled in the flow from the SAME run: the `SlotId`
 /// and token of the live guard that did the work, the full saved claim,
 /// the actual Exact attempt/pid/birth, and the ack returned by the same
 /// connection. The CAS verifies every element; the caller can never
