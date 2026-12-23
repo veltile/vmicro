@@ -5,11 +5,11 @@ use micro_rpc::{MAX_FRAME_BYTES, framing, stats::GuestStats};
 fn decoder_property_sweep_is_bounded_and_never_panics_or_partially_accepts() {
     let mut state = 0x5ec3_u32;
     for len in 0..8192usize {
-        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let size = (state as usize) % 128;
         let mut bytes = Vec::with_capacity(size);
         for _ in 0..size {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             bytes.push((state >> 24) as u8);
         }
         let result = std::panic::catch_unwind(|| {

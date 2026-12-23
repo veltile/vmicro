@@ -1,4 +1,8 @@
 //! Public-client deadline and connection boundary checks without a hypervisor.
+// Fixture helpers are test assertions, not production code: `#[test]`
+// bodies already unwrap under clippy.toml's allow-unwrap-in-tests, and
+// these helpers sit just outside that scope.
+#![allow(clippy::unwrap_used)]
 use micro_rpc::{
     ByteStream, ByteStreamDialer, FlushRootError, SerialRpcClient, flush_root_on_stream,
 };
@@ -33,12 +37,14 @@ struct ScriptStream {
 impl ByteStreamDialer for ScriptDialer {
     type Stream = ScriptStream;
     fn dial(&self, deadline: Instant) -> io::Result<Self::Stream> {
-        let mut trace = self.trace.lock().unwrap();
-        trace.dials.push(deadline);
-        if trace.dials.len() != 1 {
-            return Err(io::Error::other(
-                "script only has one negotiated connection",
-            ));
+        {
+            let mut trace = self.trace.lock().unwrap();
+            trace.dials.push(deadline);
+            if trace.dials.len() != 1 {
+                return Err(io::Error::other(
+                    "script only has one negotiated connection",
+                ));
+            }
         }
         Ok(ScriptStream {
             trace: self.trace.clone(),
@@ -94,11 +100,13 @@ fn scripted_client(
     (client, trace)
 }
 
+// The let-else panic names the offending dial trace on fixture failure.
+#[allow(clippy::panic)]
 fn assert_one_budget(trace: &DeadlineTrace) {
     let [dial] = trace.dials.as_slice() else {
         panic!("expected one dial: {:?}", trace.dials);
     };
-    assert!(!trace.arms.is_empty());
+    assert_ne!(trace.arms, [] as [Instant; 0]);
     assert!(trace.arms.iter().all(|armed| armed == dial));
 }
 
@@ -174,8 +182,8 @@ fn borrowed_stream_flush_never_dials_or_extends_the_supplied_deadline() {
     };
     flush_root_on_stream(&mut stream, deadline).unwrap();
     let trace = trace.lock().unwrap();
-    assert!(trace.dials.is_empty());
-    assert!(!trace.arms.is_empty());
+    assert_eq!(trace.dials, [] as [Instant; 0]);
+    assert_ne!(trace.arms, [] as [Instant; 0]);
     assert!(trace.arms.iter().all(|&seen| seen == deadline));
     assert_eq!(trace.sent, PING_AND_FLUSH);
 }
@@ -195,5 +203,5 @@ fn elapsed_borrowed_stream_deadline_sends_no_frames() {
         flush_root_on_stream(&mut stream, deadline),
         Err(FlushRootError::Deadline)
     ));
-    assert!(trace.lock().unwrap().sent.is_empty());
+    assert_eq!(trace.lock().unwrap().sent, [] as [u8; 0]);
 }

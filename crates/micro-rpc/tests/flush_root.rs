@@ -1,6 +1,10 @@
-//! FLUSH_ROOT typed outcomes exercised over real AF_UNIX sockets.
+//! `FLUSH_ROOT` typed outcomes exercised over real `AF_UNIX` sockets.
 
 #![cfg(unix)]
+// Fixture helpers are test assertions, not production code: `#[test]`
+// bodies already unwrap under clippy.toml's allow-unwrap-in-tests, and
+// these helpers sit just outside that scope.
+#![allow(clippy::unwrap_used)]
 
 use micro_rpc::{
     FlushRootError, OP_FEATURE_FLUSH_ROOT, OP_FEATURE_V2, OP_FLUSH_ROOT, OP_PING, SerialRpcClient,
@@ -36,11 +40,13 @@ fn read_payload(stream: &mut UnixStream) -> Vec<u8> {
 
 fn write_payload(stream: &mut UnixStream, payload: &[u8]) {
     stream
-        .write_all(&(payload.len() as u32).to_be_bytes())
+        .write_all(&(u32::try_from(payload.len()).unwrap()).to_be_bytes())
         .unwrap();
     stream.write_all(payload).unwrap();
 }
 
+// A failed fixture accept aborts the test through the joined worker thread.
+#[allow(clippy::panic)]
 fn server(
     features: u8,
     accept_flush: bool,
