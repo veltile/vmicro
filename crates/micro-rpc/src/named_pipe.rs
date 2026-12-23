@@ -94,6 +94,7 @@ mod windows_impl {
     use crate::dial::{ByteStream, ByteStreamDialer};
     use std::{fs::OpenOptions, io, path::PathBuf, time::Instant};
 
+    #[derive(Debug)]
     pub struct NamedPipeDialer {
         path: PathBuf,
     }
