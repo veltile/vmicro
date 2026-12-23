@@ -235,7 +235,7 @@ fn prove_stop<'a>(
 
 /// Codec seam only. `NewScoped` models the outcome of a future exclusive
 /// publication; it is not permission to probe an on-disk pathname for absence
-/// then publish with the replace-capable ordinary ReceiptStore writer.
+/// then publish with the replace-capable ordinary `ReceiptStore` writer.
 #[derive(Clone, Copy)]
 enum ReceiptSlot {
     NewScoped,

@@ -977,7 +977,7 @@ pub fn config_json(
 /// The guest kernel command line, shared by the API `boot-source` body and
 /// the forwarded-cmdline builder so both can never drift. The console is
 /// per architecture (Firecracker's PL011 is ttyAMA0 on aarch64, the serial
-/// port ttyS0 on x86_64); the guest agent runs as PID 1 and listens for
+/// port ttyS0 on `x86_64`); the guest agent runs as PID 1 and listens for
 /// host-initiated vsock connections (`--vsock-listen`, default port 1024).
 /// `i8042.noaux` is an x86 parameter; the lab boot log shows no rejection
 /// on aarch64 and Linux ignores unknown parameters, so it stays on both.
@@ -3557,7 +3557,7 @@ mod tests {
 
     /// F2: the privilege decision is typed, fails closed on an absent
     /// mask, and names every missing capability. Root passes with no mask
-    /// at all; an unprivileged caller needs the whole set, and CAP_CHOWN
+    /// at all; an unprivileged caller needs the whole set, and `CAP_CHOWN`
     /// only when the VMM identity differs from the caller.
     #[test]
     fn jail_privilege_decision_fails_closed_and_names_missing_capabilities() {
@@ -3982,7 +3982,7 @@ mod tests {
     }
 
     /// The id classifier is a pure table: equal ids prove the jail, a
-    /// different device or a different inode proves elsewhere, NotFound
+    /// different device or a different inode proves elsewhere, `NotFound`
     /// proves the process is gone, and every other read error (a VMM
     /// running as another uid the caller may not inspect) proves NOTHING.
     #[test]
@@ -4026,7 +4026,7 @@ mod tests {
     /// string refused every such VMM ("the VMM root is outside the
     /// jail") because the strings can never match; the id classifier
     /// does not take the readlink string as an input at all, so the same
-    /// lab situation classifies InJail.
+    /// lab situation classifies `InJail`.
     #[test]
     fn jailer_vmm_root_link_renders_slash_but_ids_match_still_in_jail() {
         // The ids the lab observed: the VMM's proc root IS the jail root.
@@ -4063,7 +4063,7 @@ mod tests {
     /// G2: the sweep fails CLOSED on a proc root it cannot read. The
     /// per-pid classification is a pure table: equal directory ids prove
     /// the process is inside THIS jail, a different id proves it is
-    /// elsewhere, NotFound proves it is gone, and every other read
+    /// elsewhere, `NotFound` proves it is gone, and every other read
     /// error (a VMM running as another uid the caller may not inspect)
     /// proves NOTHING. A jail root that could not be canonicalized makes
     /// the WHOLE sweep Undetermined, and a pass with an unreadable root
@@ -5453,7 +5453,7 @@ mod fc_w1a_r4_model_tests {
     }
 
     /// A separately-typed observed attempt. An invalid raw value can NEVER
-    /// become VerifiedMissing: it passes through as invalid evidence. The
+    /// become `VerifiedMissing`: it passes through as invalid evidence. The
     /// typed cross-comparison against the expected attempt is the exact,
     /// case-sensitive seam the reducer uses.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5514,9 +5514,9 @@ mod fc_w1a_r4_model_tests {
             Evidence::VerifiedMissing
         }
         /// Decoded-record constructor: an successfully decoded record
-        /// WITHOUT a pair maps positively to VerifiedMissing; a decoded
-        /// half pair or zeros maps to InvalidOrUnreadable. An unknown or
-        /// failed read is a DIFFERENT state (Evidence::Unobserved) and is
+        /// WITHOUT a pair maps positively to `VerifiedMissing`; a decoded
+        /// half pair or zeros maps to `InvalidOrUnreadable`. An unknown or
+        /// failed read is a DIFFERENT state (`Evidence`::Unobserved) and is
         /// never produced here.
         pub(crate) fn from_decoded_record_parts(
             pid: Option<u32>,
@@ -5544,7 +5544,7 @@ mod fc_w1a_r4_model_tests {
             Evidence::VerifiedMissing
         }
         /// Raw PID-file halves: an EMPTY EXISTING file (None, None) is
-        /// corrupt evidence (InvalidOrUnreadable), NOT a confirmed absence —
+        /// corrupt evidence (`InvalidOrUnreadable`), NOT a confirmed absence —
         /// confirmed absence comes only from `verified_missing()` given
         /// positive proof the file is gone. A half pair or zeros are
         /// equally corrupt.
@@ -5582,8 +5582,8 @@ mod fc_w1a_r4_model_tests {
     /// The Starting-identity verdict. Exact carries the attempt ID.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum StartingIdentity {
-        /// VerifiedEmptyFirecracker with ALL five evidence slots positively
-        /// VerifiedMissing. Not a CLI-absent claim; authorizes nothing.
+        /// `VerifiedEmptyFirecracker` with ALL five evidence slots positively
+        /// `VerifiedMissing`. Not a CLI-absent claim; authorizes nothing.
         Fresh,
         /// Canonical scope with a valid candidate pair; confirmations
         /// incomplete. No mutation happens from here.
@@ -5603,8 +5603,8 @@ mod fc_w1a_r4_model_tests {
         NotFirecracker,
     }
 
-    /// The pure Starting reducer. Order: any InvalidOrUnreadable evidence,
-    /// an invalid observed attempt, or an UnverifiedOrConflicting scope is
+    /// The pure Starting reducer. Order: any `InvalidOrUnreadable` evidence,
+    /// an invalid observed attempt, or an `UnverifiedOrConflicting` scope is
     /// Unknown FIRST; the expected-vs-observed attempt mismatch is a known
     /// negation checked before the scope verdicts; then per-scope rules.
     pub(crate) fn attribute_starting(
@@ -5780,9 +5780,9 @@ mod fc_w1a_r4_model_tests {
         }
     }
 
-    /// Identical VerifiedMissing ×5 evidence: VerifiedEmpty gives Fresh,
-    /// DurableStarting gives Unknown (candidate always required),
-    /// UnverifiedOrConflicting and ExplicitOther give their scope verdicts.
+    /// Identical `VerifiedMissing` ×5 evidence: `VerifiedEmpty` gives Fresh,
+    /// `DurableStarting` gives Unknown (candidate always required),
+    /// `UnverifiedOrConflicting` and `ExplicitOther` give their scope verdicts.
     #[test]
     fn identical_missing_evidence_is_decided_by_scope_alone() {
         assert_eq!(
@@ -5815,7 +5815,7 @@ mod fc_w1a_r4_model_tests {
         );
     }
 
-    /// Fresh requires ALL five VerifiedMissing: changing ANY single slot to
+    /// Fresh requires ALL five `VerifiedMissing`: changing ANY single slot to
     /// Invalid, Unobserved, or Present means Fresh is never returned.
     #[test]
     fn fresh_is_never_returned_when_any_slot_leaves_verified_missing() {
@@ -5888,9 +5888,9 @@ mod fc_w1a_r4_model_tests {
         }
     }
 
-    /// Pair constructors: a half pair or zeros map to InvalidOrUnreadable
+    /// Pair constructors: a half pair or zeros map to `InvalidOrUnreadable`
     /// for BOTH stored and candidate; nothing recorded maps to
-    /// VerifiedMissing; a full valid pair maps to Present.
+    /// `VerifiedMissing`; a full valid pair maps to Present.
     #[test]
     fn pair_constructors_map_halves_and_zeros_to_invalid() {
         assert_eq!(
@@ -5938,7 +5938,7 @@ mod fc_w1a_r4_model_tests {
     }
 
     /// An invalid raw observed attempt passes through as invalid evidence —
-    /// it can never become VerifiedMissing; valid raw values present as
+    /// it can never become `VerifiedMissing`; valid raw values present as
     /// typed attempts; case-exact matching is preserved.
     #[test]
     fn observed_attempt_invalid_raw_stays_invalid_and_case_exact() {
@@ -5972,9 +5972,9 @@ mod fc_w1a_r4_model_tests {
     }
     const GUID_LIKE_NONHEX: &str = "gggggggggggggggggggggggggggggggg";
 
-    /// ExplicitOtherProvider: a MATCHING observed attempt and an observed
+    /// `ExplicitOtherProvider`: a MATCHING observed attempt and an observed
     /// birth EACH conflict independently; Unobserved leftovers leave the
-    /// scope unresolved; all VerifiedMissing resolves NotFirecracker.
+    /// scope unresolved; all `VerifiedMissing` resolves `NotFirecracker`.
     #[test]
     fn explicit_other_provider_conflicts_independently() {
         let matching_attempt = StartingEvidence {
@@ -6003,7 +6003,7 @@ mod fc_w1a_r4_model_tests {
         );
     }
 
-    /// DurableStarting: a valid candidate with present conflicting stored /
+    /// `DurableStarting`: a valid candidate with present conflicting stored /
     /// peer / birth records is Unknown; missing confirmations stay
     /// Candidate; all three present and matching give Exact that carries
     /// the attempt ID.
@@ -6135,7 +6135,7 @@ mod fc_w1a_r5_tests {
     }
 
     /// (3) Zero PID/birth values are refused inside the reducer even when
-    /// Evidence::Present was constructed directly around the constructors.
+    /// `Evidence`::Present was constructed directly around the constructors.
     #[test]
     fn zero_values_directly_in_present_are_refused() {
         // candidate
@@ -6177,9 +6177,9 @@ mod fc_w1a_r5_tests {
     }
 
     /// (2) The three stored-record states are distinct: a decoded record
-    /// without a pair is positively VerifiedMissing; an unknown or failed
+    /// without a pair is positively `VerifiedMissing`; an unknown or failed
     /// read is separately Unobserved; a half pair is
-    /// InvalidOrUnreadable. Both halves are covered.
+    /// `InvalidOrUnreadable`. Both halves are covered.
     #[test]
     fn decoded_pair_unknown_read_and_halves_are_three_distinct_states() {
         // Decoded without a pair → VerifiedMissing.

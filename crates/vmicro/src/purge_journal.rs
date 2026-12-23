@@ -38,7 +38,7 @@ pub(crate) enum DiskObservation<'a> {
 /// Must be gathered independently after locking, never from the request or
 /// the journal. A current stop means the exact latest, confirmed stop receipt
 /// (including any required flush), no marker and no pending spawn. Any
-/// unverified input leaves current_stop as None.
+/// unverified input leaves `current_stop` as None.
 #[cfg(test)]
 pub(crate) struct PurgeObservation<'a> {
     pub(crate) current_stop: Option<&'a PurgeBinding>,

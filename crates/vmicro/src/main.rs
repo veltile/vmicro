@@ -424,7 +424,7 @@ fn main() -> ExitCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Transport {
-    /// AF_UNIX control socket (macOS VZ helper default).
+    /// `AF_UNIX` control socket (macOS VZ helper default).
     Unix,
     /// Firecracker host-side vsock packet socket (CONNECT handshake).
     Vsock,
@@ -2969,7 +2969,7 @@ fn non_running_process_state(_pid: u32) -> Option<&'static str> {
 
 /// A gone pid is a confirmed stop only when the record's identity can be
 /// re-derived: a record without a start token (the pre-D1 Firecracker
-/// format recorded the jailer launcher) is process_unknown, never stopped.
+/// format recorded the jailer launcher) is `process_unknown`, never stopped.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn stopped_state_for_record(observed: &'static str, proc_start: Option<u64>) -> &'static str {
     match (observed, proc_start) {
@@ -4055,7 +4055,7 @@ enum VzTerminalProof {
 /// Decode and identity-check terminal evidence. A historical helper event
 /// might corroborate that the helper exited; it is never promoted into a
 /// new successful checked-stop receipt. Exact historical *runner receipts*
-/// are still read/acknowledged by stop_absent_attempt.
+/// are still read/acknowledged by `stop_absent_attempt`.
 #[cfg(not(target_os = "linux"))]
 fn read_vz_terminal_proof(
     name: &str,
@@ -5571,7 +5571,7 @@ mod tests {
 
     /// A gone pid is a confirmed stop only for records whose identity can
     /// be re-derived: pre-D1 Firecracker records (jailer launcher pid, no
-    /// start token) are process_unknown, never stopped.
+    /// start token) are `process_unknown`, never stopped.
     #[test]
     fn gone_pid_without_start_token_is_process_unknown() {
         assert_eq!(stopped_state_for_record("stopped", None), "process_unknown");
@@ -6447,8 +6447,8 @@ mod tests {
         );
     }
 
-    /// F1: the real path mint_attempt_id → jail_short_id →
-    /// firecracker_layout. Every auto-minted id starts with 16 zero hex
+    /// F1: the real path `mint_attempt_id` → `jail_short_id` →
+    /// `firecracker_layout`. Every auto-minted id starts with 16 zero hex
     /// digits (nanos < 2^64), so the old `attempt[..16]` rule named one
     /// jail for every spawn; the whole-id digest must send two different
     /// minting timestamps to two different attempt directories.
@@ -6573,7 +6573,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
     /// F6: the provider footprint is removed BEFORE the generic directory
-    /// purge, in a retry-safe order: a forced purge_instance_directory
+    /// purge, in a retry-safe order: a forced `purge_instance_directory`
     /// failure leaves a state where a second purge succeeds and nothing
     /// is removed twice; a VZ-style directory without provider.json
     /// purges exactly as before.
