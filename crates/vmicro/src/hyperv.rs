@@ -359,11 +359,11 @@ pub fn rpc_pipe(name: &str) -> PathBuf {
 /// Stable service UUID shared with the Linux guest's `--hypervsock-service`.
 /// This is a deterministic UUID-shaped name hash (not a security primitive).
 pub fn service_id(name: &str) -> [u8; 16] {
-    let mut a = 0xcbf29ce484222325u64;
-    let mut b = 0x84222325cbf29ce4u64;
+    let mut a = 0xcbf2_9ce4_8422_2325u64;
+    let mut b = 0x8422_2325_cbf2_9ce4u64;
     for byte in name.bytes() {
-        a = (a ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-        b = (b ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        a = (a ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        b = (b ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
         b ^= a.rotate_left(17);
     }
     let mut out = [0; 16];

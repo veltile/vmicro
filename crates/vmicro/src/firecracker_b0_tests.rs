@@ -23,7 +23,7 @@ const OTHER_ATTEMPT: &str = "ffffffffffffffffffffffffffffffff";
 const REAL_PID: u32 = 42711;
 const REAL_BIRTH: u64 = 1_000_000_000_777;
 const BASELINE_PID: u32 = 878;
-const BASELINE_BIRTH: u64 = 18446744073709551;
+const BASELINE_BIRTH: u64 = 18_446_744_073_709_551;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SlotId(String);
