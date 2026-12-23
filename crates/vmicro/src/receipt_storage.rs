@@ -250,8 +250,13 @@ fn open_directory(path: &Path) -> io::Result<File> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    // Test-only module: fail-fast unwrap/panic keeps a broken fixture
+    // loud. Scoped test allowance sanctioned by the r11-s3 brief.
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
 
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn standalone_same_disk_accepts_new_attempt_only_in_original_generation() {
         use std::os::unix::fs::DirBuilderExt;
@@ -394,6 +399,8 @@ mod tests {
 
     /// The journal transaction that retires the first lifecycle's chain,
     /// exactly as the purge command drives it.
+    // Structural debt (r11-s3 inventory): the helper signature mirrors the scenario table; reshaping deferred to a dedicated brief.
+    #[allow(clippy::too_many_arguments)]
     #[cfg(target_os = "macos")]
     fn journal_retirement(
         state: &Path,
@@ -437,6 +444,8 @@ mod tests {
         fs::write(slot.join("overlay.img"), b"overlay").unwrap();
     }
 
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[cfg(target_os = "macos")]
     #[test]
     fn a_retired_chain_waives_the_pointer_refusal_for_a_new_lifecycle() {
@@ -534,6 +543,8 @@ mod tests {
     /// when the chain is provably retired; the same state with the real
     /// holder's descriptor does waive, pinning the refusal to the missing
     /// lock and not to the retirement.
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[cfg(target_os = "macos")]
     #[test]
     fn an_unlocked_descriptor_of_the_same_lock_does_not_waive_the_refusal() {
@@ -634,6 +645,8 @@ mod tests {
         fs::remove_dir_all(state).unwrap();
     }
 
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[cfg(target_os = "macos")]
     #[test]
     fn a_retirement_of_a_different_attempt_does_not_waive_the_refusal() {

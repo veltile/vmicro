@@ -839,7 +839,7 @@ mod proc_identity {
         match UnixStream::connect(path) {
             Ok(_) => ApiProbe::Answering,
             Err(error) => match error.raw_os_error() {
-                Some(libc::ENOENT) | Some(libc::ECONNREFUSED) => ApiProbe::Silent,
+                Some(libc::ENOENT | libc::ECONNREFUSED) => ApiProbe::Silent,
                 Some(libc::ENOTSOCK) => ApiProbe::Unknown("api socket is not a socket"),
                 _ => ApiProbe::Unknown("api socket probe failed"),
             },
@@ -1800,12 +1800,12 @@ pub(super) fn scan_used_vsock_cids(
             .map_err(|e| format!("invalid instance record {}: {e}", marker.display()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
         match record.get("vsock_cid").and_then(serde_json::Value::as_u64) {
-            Some(cid) if cid > 0 && u64::from(u32::MAX) >= cid => {
-                used.insert(cid as u32);
-            }
-            Some(_) => {
-                return Err(format!("instance {name} records an invalid vsock CID"));
-            }
+            Some(cid) => match u32::try_from(cid) {
+                Ok(cid) if cid > 0 => {
+                    used.insert(cid);
+                }
+                _ => return Err(format!("instance {name} records an invalid vsock CID")),
+            },
             None => {
                 used.insert(cid_for(&name));
             }
@@ -1860,7 +1860,7 @@ pub(super) fn resolve_launch_tools(
 /// the attempt when a LATER supervisor step — the instance directory,
 /// the record write, the identity re-verification — fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SpawnedVmm {
+pub(super) struct SpawnedVmm {
     pub pid: u32,
     pub proc_start: u64,
     pub vsock_socket: PathBuf,
@@ -3183,6 +3183,8 @@ impl micro_rpc::ByteStreamDialer for VsockDialer {
 mod tests {
     use super::*;
 
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn layout_rejects_untrusted_inputs_and_checks_unix_boundary() {
         let jail_id = "0123456789abcdef";
@@ -3310,7 +3312,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&disk).unwrap().len(), before);
         let foreign = WorkspaceIdentity {
             digest: "sha256:foreign".into(),
-            ..identity.clone()
+            ..identity
         };
         assert!(
             open_workspace_disk(&disk, &metadata, &foreign)
@@ -3380,7 +3382,7 @@ mod tests {
             guest_boot_args("x86_64").unwrap(),
         );
         assert!(config.get("network-interfaces").is_none());
-        assert!(config.to_string().find("firecracker.socket").is_none());
+        assert!(!config.to_string().contains("firecracker.socket"));
         assert_eq!(config["drives"][0]["is_read_only"], true);
         assert_eq!(config["drives"][1]["drive_id"], "workspace");
         assert!(config.get("vsock").is_some());
@@ -3459,6 +3461,8 @@ mod tests {
     /// whose root directory id equals the jail root's is the VMM. Every
     /// other combination fails closed with a static reason (the typed
     /// error is `firecracker-vmm-identity-unknown: <reason>`).
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn identity_verdict_table_fails_closed_on_every_unproven_input() {
         let jail_peer = PeerCred {
@@ -3683,6 +3687,8 @@ mod tests {
     /// naming what was found. (The provider never creates the node — the
     /// jailer does — so no test can build one on this host; the stat
     /// inputs are synthetic.)
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn jail_kvm_verdict_accepts_only_a_rw_character_device() {
         let root_device = JailKvmStat {
@@ -3806,6 +3812,8 @@ mod tests {
     /// `instance.conf` registry remains. Jail membership is a pure
     /// classification of its own: see
     /// `classify_root_and_sweep_passes_fail_closed`.
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn failed_spawn_cleanup_plan_and_removal_are_scoped_and_symlink_safe() {
         let attempt_dir = PathBuf::from("/state/firecracker/0123456789abcdef");
@@ -3829,7 +3837,7 @@ mod tests {
         );
         assert_eq!(
             failed_spawn_cleanup_plan("resume", &created),
-            vec![attempt_dir.clone()],
+            vec![attempt_dir],
             "resume never removes a workspace that existed before"
         );
 
@@ -4155,10 +4163,7 @@ mod tests {
                 reason: KeepReason::Unreadable
             })
         );
-        assert_eq!(
-            canonical_jail_root(Ok(canonical.clone())),
-            Ok(canonical.clone())
-        );
+        assert_eq!(canonical_jail_root(Ok(canonical.clone())), Ok(canonical));
 
         // One /proc pass: an unreadable root fails the pass closed even
         // when residents were also seen (they were killed first), a
@@ -4257,6 +4262,8 @@ mod tests {
     /// the jail empty removes — a live process or an undetermined sweep
     /// keeps the jail (fail closed), naming the pid when one is known and
     /// the non-root reason when the sweep was downgraded (J4).
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn guard_verdict_removes_only_when_the_jail_is_provably_empty() {
         use GuardDecision::{Keep, Remove};
@@ -4403,28 +4410,86 @@ mod tests {
 
     /// F3: access(2)-equivalent reasoning over a stat result, including the
     /// root bypass and the exact single-group rule of the jailer identity.
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn access_as_matches_access_semantics() {
-        let (uid, gid, fuid, fgid, mode) = (1000, 1000, 1000, 1000, 0o640);
+        let (uid, group, file_uid, file_group, mode) = (1000, 1000, 1000, 1000, 0o640);
         // Owner class of an rw-r----- file: read and write.
-        assert!(access_as(uid, gid, fuid, fgid, mode, AccessCheck::Read));
-        assert!(access_as(uid, gid, fuid, fgid, mode, AccessCheck::Write));
+        assert!(access_as(
+            uid,
+            group,
+            file_uid,
+            file_group,
+            mode,
+            AccessCheck::Read
+        ));
+        assert!(access_as(
+            uid,
+            group,
+            file_uid,
+            file_group,
+            mode,
+            AccessCheck::Write
+        ));
         // Group class of the same file for a non-owner in the same group:
         // read-only.
-        assert!(access_as(1001, 1000, fuid, fgid, mode, AccessCheck::Read));
-        assert!(!access_as(1001, 1000, fuid, fgid, mode, AccessCheck::Write));
+        assert!(access_as(
+            1001,
+            1000,
+            file_uid,
+            file_group,
+            mode,
+            AccessCheck::Read
+        ));
+        assert!(!access_as(
+            1001,
+            1000,
+            file_uid,
+            file_group,
+            mode,
+            AccessCheck::Write
+        ));
         // Other class is denied entirely.
-        assert!(!access_as(1002, 1002, fuid, fgid, mode, AccessCheck::Read));
+        assert!(!access_as(
+            1002,
+            1002,
+            file_uid,
+            file_group,
+            mode,
+            AccessCheck::Read
+        ));
         // An r-------- owner file denies the owner's write.
-        assert!(!access_as(uid, gid, fuid, fgid, 0o400, AccessCheck::Write));
-        // The root bypass and directory traversal.
-        assert!(access_as(0, 0, fuid, fgid, 0o400, AccessCheck::Write));
-        assert!(access_as(uid, gid, fuid, fgid, 0o750, AccessCheck::Execute));
         assert!(!access_as(
             uid,
-            gid,
-            fuid,
-            fgid,
+            group,
+            file_uid,
+            file_group,
+            0o400,
+            AccessCheck::Write
+        ));
+        // The root bypass and directory traversal.
+        assert!(access_as(
+            0,
+            0,
+            file_uid,
+            file_group,
+            0o400,
+            AccessCheck::Write
+        ));
+        assert!(access_as(
+            uid,
+            group,
+            file_uid,
+            file_group,
+            0o750,
+            AccessCheck::Execute
+        ));
+        assert!(!access_as(
+            uid,
+            group,
+            file_uid,
+            file_group,
             0o644,
             AccessCheck::Execute
         ));
@@ -4436,6 +4501,8 @@ mod tests {
     /// stays 0600 through staging (the source must already be readable by
     /// the VMM identity; `image add` publishes objects at 0644) — while
     /// the copy branch yields 0644 on its own new inode.
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[cfg(unix)]
     #[test]
     fn staging_links_pins_and_refuses_mismatched_copies() {
@@ -4592,7 +4659,7 @@ mod tests {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
         };
         for dir in [
-            exec_dir.clone(),
+            exec_dir,
             attempt_dir.clone(),
             jail_root.clone(),
             jail_root.join("run"),
@@ -4738,6 +4805,10 @@ mod tests {
     /// three fields, a NON-EMPTY list of safe jails under <state> without
     /// duplicates, and the instance's own generation-suffixed workspace;
     /// everything else is an error.
+    // Structural debt (r11-s3 inventory): complex test driver; restructuring deferred to a dedicated brief.
+    #[allow(clippy::cognitive_complexity)]
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn provider_artifacts_parse_fails_closed() {
         let state = Path::new("/state");
@@ -4872,7 +4943,7 @@ mod tests {
         // A non-string entry is refused.
         assert!(
             ProviderArtifacts::parse(
-                manifest(r#"[7]"#, "workspace-demo-ab12cd34ef56.ext4", "firecracker").as_bytes(),
+                manifest("[7]", "workspace-demo-ab12cd34ef56.ext4", "firecracker").as_bytes(),
                 state,
                 "demo",
             )
@@ -4937,10 +5008,12 @@ mod tests {
     /// that no longer parses is dropped; the new jail is never listed
     /// twice); AFTER the verification it lists this attempt's jail plus
     /// only the previous jails whose retirement did not complete.
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn resume_manifest_entries_before_and_after_verification() {
         let parse = |jails: &[&str]| ProviderArtifacts {
-            jails: jails.iter().map(|jail| jail.to_string()).collect(),
+            jails: jails.iter().copied().map(str::to_string).collect(),
             workspace: "workspace-demo-g1.ext4".into(),
         };
         // Before verification: the previous entries stay ahead of the new
@@ -5027,6 +5100,8 @@ mod tests {
     // A fake VMM peer: accepts one connection, reads the ONE request line
     // byte-by-byte up to its newline, then hands the line and the stream to
     // `serve` (raw bytes from here on).
+    // Structural debt (r11-s3 inventory): nested setup/teardown block in a test fixture; extraction deferred to a dedicated brief.
+    #[allow(clippy::excessive_nesting)]
     #[cfg(unix)]
     fn fake_vsock_peer(
         path: &Path,
@@ -5056,6 +5131,8 @@ mod tests {
     // last served connection any further queued connection is drained into
     // the counter too, so a test can assert how many connections the dialer
     // really made.
+    // Structural debt (r11-s3 inventory): nested setup/teardown block in a test fixture; extraction deferred to a dedicated brief.
+    #[allow(clippy::excessive_nesting)]
     #[cfg(unix)]
     fn fake_vsock_peer_seq(
         path: &Path,
@@ -5091,6 +5168,8 @@ mod tests {
 
     // The deterministic payload pattern the raw-stream fixtures check.
     #[cfg(unix)]
+    // The modulus keeps every value below 256, so the cast never truncates.
+    #[allow(clippy::cast_possible_truncation)]
     fn payload_byte(i: usize) -> u8 {
         (i % 251) as u8
     }
@@ -5102,6 +5181,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vsock_connect_text_handshake_then_raw_stream() {
+        use micro_rpc::ByteStream;
         use std::io::{Read, Write};
         const REQUEST_LEN: usize = 32 * 1024;
         const REPLY_LEN: usize = 12 * 1024;
@@ -5130,7 +5210,6 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
         )
         .unwrap();
-        use micro_rpc::ByteStream;
         s.set_deadline(std::time::Instant::now() + std::time::Duration::from_secs(5))
             .unwrap();
         let request: Vec<u8> = (0..REQUEST_LEN).map(payload_byte).collect();
@@ -5267,6 +5346,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vsock_stream_peer_close_after_handshake_is_eof_not_a_hang() {
+        use micro_rpc::ByteStream;
         use std::io::{Read, Write};
         let path = vsock_test_socket("close");
         let _ = std::fs::remove_file(&path);
@@ -5281,7 +5361,6 @@ mod tests {
         )
         .unwrap();
         peer.join().unwrap();
-        use micro_rpc::ByteStream;
         s.set_deadline(std::time::Instant::now() + std::time::Duration::from_secs(2))
             .unwrap();
         let mut b = [0u8; 16];
@@ -5298,6 +5377,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vsock_dial_retries_a_closed_stream_until_the_agent_answers() {
+        use micro_rpc::ByteStream;
         use std::io::{Read, Write};
         use std::sync::atomic::Ordering;
         const PAYLOAD_LEN: usize = 4096;
@@ -5328,7 +5408,6 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
         )
         .unwrap();
-        use micro_rpc::ByteStream;
         s.set_deadline(std::time::Instant::now() + std::time::Duration::from_secs(5))
             .unwrap();
         let request: Vec<u8> = (0..PAYLOAD_LEN).map(payload_byte).collect();
@@ -5442,6 +5521,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn vsock_dial_reply_in_two_delayed_parts_still_passes() {
+        use micro_rpc::ByteStream;
         use std::io::{Read, Write};
         const PAYLOAD_LEN: usize = 4096;
         let path = vsock_test_socket("retry-split");
@@ -5467,7 +5547,6 @@ mod tests {
             std::time::Instant::now() + std::time::Duration::from_secs(5),
         )
         .unwrap();
-        use micro_rpc::ByteStream;
         s.set_deadline(std::time::Instant::now() + std::time::Duration::from_secs(5))
             .unwrap();
         let request: Vec<u8> = (0..PAYLOAD_LEN).map(payload_byte).collect();
@@ -5540,13 +5619,13 @@ mod fc_w1a_r4_model_tests {
 
     impl<T> Evidence<T> {
         fn is_invalid_or_unreadable(&self) -> bool {
-            matches!(self, Evidence::InvalidOrUnreadable)
+            matches!(self, Self::InvalidOrUnreadable)
         }
         fn is_present(&self) -> bool {
-            matches!(self, Evidence::Present(_))
+            matches!(self, Self::Present(_))
         }
         fn is_verified_missing(&self) -> bool {
-            matches!(self, Evidence::VerifiedMissing)
+            matches!(self, Self::VerifiedMissing)
         }
     }
 
@@ -5565,7 +5644,7 @@ mod fc_w1a_r4_model_tests {
         /// Decoded-record constructor: an successfully decoded record
         /// WITHOUT a pair maps positively to `VerifiedMissing`; a decoded
         /// half pair or zeros maps to `InvalidOrUnreadable`. An unknown or
-        /// failed read is a DIFFERENT state (`Evidence`::Unobserved) and is
+        /// failed read is a DIFFERENT state ([`Evidence::Unobserved`]) and is
         /// never produced here.
         pub(crate) fn from_decoded_record_parts(
             pid: Option<u32>,
@@ -5656,6 +5735,12 @@ mod fc_w1a_r4_model_tests {
     /// an invalid observed attempt, or an `UnverifiedOrConflicting` scope is
     /// Unknown FIRST; the expected-vs-observed attempt mismatch is a known
     /// negation checked before the scope verdicts; then per-scope rules.
+    // Structural debt (r11-s3 inventory): complex test driver; restructuring deferred to a dedicated brief.
+    #[allow(clippy::cognitive_complexity)]
+    // Structural debt (r11-s3 inventory): nested setup/teardown block in a test fixture; extraction deferred to a dedicated brief.
+    #[allow(clippy::excessive_nesting)]
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn attribute_starting(
         evidence: &StartingEvidence,
         expected: &ExpectedAttempt,
@@ -5866,6 +5951,8 @@ mod fc_w1a_r4_model_tests {
 
     /// Fresh requires ALL five `VerifiedMissing`: changing ANY single slot to
     /// Invalid, Unobserved, or Present means Fresh is never returned.
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn fresh_is_never_returned_when_any_slot_leaves_verified_missing() {
         let slots = [
@@ -6184,7 +6271,7 @@ mod fc_w1a_r5_tests {
     }
 
     /// (3) Zero PID/birth values are refused inside the reducer even when
-    /// `Evidence`::Present was constructed directly around the constructors.
+    /// [`Evidence::Present`] was constructed directly around the constructors.
     #[test]
     fn zero_values_directly_in_present_are_refused() {
         // candidate

@@ -77,7 +77,7 @@ fn validated_component(value: &str) -> bool {
     crate::validate_name(&value.to_ascii_lowercase()).is_ok()
 }
 
-fn expected_binding(binding: Binding<'_>) -> io::Result<()> {
+fn expected_binding(binding: &Binding<'_>) -> io::Result<()> {
     if !validated_component(binding.name)
         || !validated_component(binding.owner)
         || !crate::is_valid_generation(binding.generation)
@@ -166,9 +166,9 @@ fn read_event(file: &File) -> io::Result<Vec<u8>> {
 /// and this reader cannot supply the process/runner observations itself.
 fn prove_stop<'a>(
     state_root: &Path,
-    binding: Binding<'a>,
-    process: ProcessObservation<'_>,
-    flush: RunnerFlush<'_>,
+    binding: &Binding<'a>,
+    process: &ProcessObservation<'_>,
+    flush: &RunnerFlush<'_>,
     mut sync: impl FnMut(&File, SyncStage) -> io::Result<()>,
 ) -> io::Result<EligibleTerminal<'a>> {
     expected_binding(binding)?;
@@ -228,7 +228,7 @@ fn prove_stop<'a>(
         ));
     }
     Ok(EligibleTerminal {
-        binding,
+        binding: *binding,
         terminal_sha256: crate::sha256_hex(&bytes),
     })
 }

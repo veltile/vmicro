@@ -6,6 +6,10 @@
 //! outside the `fake_connection` submodule and bound to the connection id
 //! and slot — never reconstructed from a unit variant. No I/O, no wiring,
 //! no VM, and guest readiness is never declared.
+//! Test-only module: the fixtures drive deliberately failing inputs, and
+//! the fail-fast unwrap/panic keeps a broken fixture loud instead of
+//! silently passing. Scoped test allowance sanctioned by the r11-s3 brief.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 
@@ -572,6 +576,8 @@ fn read_only_status(store: &FakeStore, slot: &SlotId) -> &'static str {
 // after Exact. A replacement is observed but neither it nor the original
 // sends Start; a lost ack is never retried; the guard is always released
 // on exit, leaving the pending claim as the slot's protection.
+// Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+#[allow(clippy::too_many_lines)]
 fn run_start_flow(
     run: &mut FakeRun,
     slot: &SlotId,
@@ -644,8 +650,7 @@ fn run_start_flow(
     // injected write refusal at the store boundary) is a typed unresolved
     // outcome, never a panic — and there is never a second Start on any
     // refusal.
-    let mut published = false;
-    if let Some(receipt) = outcome.as_ref() {
+    let published = if let Some(receipt) = outcome.as_ref() {
         let proof = PublishProof {
             slot,
             guard: &guard,
@@ -655,8 +660,10 @@ fn run_start_flow(
             birth,
             ack: Some(receipt),
         };
-        published = run.store.cas_publish_provider_started(proof).is_ok();
-    }
+        run.store.cas_publish_provider_started(proof).is_ok()
+    } else {
+        false
+    };
     // Always release, on every path.
     let _ = run.store.release(&guard);
     match outcome {
@@ -1046,6 +1053,8 @@ fn repeat_cas_under_new_guard_is_refused_and_record_preserved() {
     let _ = store.release(&fresh);
 }
 
+// Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+#[allow(clippy::too_many_lines)]
 #[test]
 fn mismatched_proof_is_rejected_with_no_writes() {
     let slot = SlotId("project:demo/vm-1".into());
@@ -1128,6 +1137,8 @@ fn mismatched_proof_is_rejected_with_no_writes() {
     let _ = store.release(&guard);
 }
 
+// Structural debt (r11-s3 inventory): complex test driver; restructuring deferred to a dedicated brief.
+#[allow(clippy::cognitive_complexity)]
 #[test]
 fn refused_cas_write_keeps_pending_and_blocks_relaunch() {
     let slot = SlotId("project:demo/vm-1".into());

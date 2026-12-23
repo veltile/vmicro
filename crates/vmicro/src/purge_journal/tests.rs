@@ -1,7 +1,12 @@
+//! Test-only module: the fixtures drive deliberately failing inputs, and
+//! the fail-fast unwrap/panic keeps a broken fixture loud instead of
+//! silently passing. Scoped test allowance sanctioned by the r11-s3 brief.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const NAME: &str = "purge-fixture";
 const DISK: &str = "dddddddddddddddddddddddddddddddd";
@@ -70,7 +75,7 @@ impl Fixture {
 
     fn checkpoint(&self, disk: DiskObservation<'_>) -> Result<PurgePhase, PurgeJournalError> {
         self.open()
-            .checkpoint(&self.binding, stopped(&self.binding, disk))
+            .checkpoint(&self.binding, &stopped(&self.binding, disk))
     }
 }
 
@@ -111,7 +116,7 @@ fn prepared_retries_after_empty_slot_removal_under_the_same_lock() {
     let phase = journal
         .checkpoint_with(
             &fixture.binding,
-            stopped(&fixture.binding, DiskObservation::Missing),
+            &stopped(&fixture.binding, DiskObservation::Missing),
             |file, point| {
                 if point == SyncPoint::AbsentSlotParent {
                     synced_absence = true;
@@ -172,7 +177,7 @@ fn injected_sync_refusal_does_not_acknowledge_and_retry_never_rewrites() {
         (SyncPoint::ReceiptNamespace, true),
     ] {
         let observed = stopped(&fixture.binding, DiskObservation::Recorded(DISK));
-        let outcome = journal.checkpoint_with(&fixture.binding, observed, |file, point| {
+        let outcome = journal.checkpoint_with(&fixture.binding, &observed, |file, point| {
             if point == failed_at {
                 Err(io::Error::other("fake sync refusal"))
             } else {
@@ -201,7 +206,7 @@ fn injected_sync_refusal_does_not_acknowledge_and_retry_never_rewrites() {
         (SyncPoint::StateRoot, true),
     ] {
         let observed = stopped(&fixture.binding, DiskObservation::Missing);
-        let outcome = journal.checkpoint_with(&fixture.binding, observed, |file, point| {
+        let outcome = journal.checkpoint_with(&fixture.binding, &observed, |file, point| {
             if point == failed_at && (!was_visible || completed.exists()) {
                 Err(io::Error::other("fake sync refusal"))
             } else {
@@ -225,7 +230,7 @@ fn injected_sync_refusal_does_not_acknowledge_and_retry_never_rewrites() {
 #[test]
 fn immutable_publication_refuses_duplicate_and_orphan_completion() {
     let fixture = Fixture::new();
-    let mut journal = fixture.open();
+    let journal = fixture.open();
     let root = DirectoryIdentity::from_handle(&journal.0.state_root).unwrap();
     let dir = open_directory_at(&journal.0.state_root, &journal.0.name).unwrap();
     let stamp = PurgeStamp {
@@ -246,13 +251,15 @@ fn immutable_publication_refuses_duplicate_and_orphan_completion() {
         io::ErrorKind::AlreadyExists
     );
     assert!(matches!(
-        journal.checkpoint(&fixture.binding, stopped(&fixture.binding, DiskObservation::Recorded(DISK))),
+        journal.checkpoint(&fixture.binding, &stopped(&fixture.binding, DiskObservation::Recorded(DISK))),
         Err(PurgeJournalError::Storage(error)) if error.kind() == io::ErrorKind::InvalidData
     ));
     assert_eq!(fs::metadata(completed).unwrap().ino(), inode);
     assert!(!fixture.file(PurgePhase::Prepared).exists());
 }
 
+// Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+#[allow(clippy::too_many_lines)]
 #[test]
 fn reducer_refuses_unverified_stop_foreign_binding_and_changed_identity() {
     let binding = binding();
@@ -327,7 +334,7 @@ fn reducer_refuses_unverified_stop_foreign_binding_and_changed_identity() {
         ),
     ] {
         assert_eq!(
-            next_checkpoint(&binding, observed, root, slot, state),
+            next_checkpoint(&binding, &observed, root, slot, &state),
             Err(refusal)
         );
     }
@@ -352,13 +359,17 @@ fn reducer_refuses_unverified_stop_foreign_binding_and_changed_identity() {
         let observed = || stopped(&other, DiskObservation::Missing);
         for expected in [&binding, &other] {
             assert_eq!(
-                next_checkpoint(expected, observed(), root, absent, prepared()),
+                next_checkpoint(expected, &observed(), root, absent, &prepared()),
                 Err(PurgeRefusal::BindingMismatch)
             );
         }
     }
 }
 
+// Structural debt (r11-s3 inventory): complex test driver; restructuring deferred to a dedicated brief.
+#[allow(clippy::cognitive_complexity)]
+// Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+#[allow(clippy::too_many_lines)]
 #[test]
 fn retained_generations_are_immutable_and_not_aliasable() {
     use crate::purge_history::has_retained_retirement;
@@ -411,7 +422,7 @@ fn retained_generations_are_immutable_and_not_aliasable() {
         disk_id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
         ..fixture.binding.clone()
     };
-    let next_checkpoint = |disk| fixture.open().checkpoint(&next, stopped(&next, disk));
+    let next_checkpoint = |disk| fixture.open().checkpoint(&next, &stopped(&next, disk));
     assert_eq!(
         next_checkpoint(DiskObservation::Recorded(&next.disk_id)).unwrap(),
         PurgePhase::Prepared
@@ -425,7 +436,6 @@ fn retained_generations_are_immutable_and_not_aliasable() {
     // Check both receipts with a short allowance for transient lock
     // contention under the parallel harness. This does not change the
     // deliberate, immediate WouldBlock assertion above while the lock is held.
-    use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_millis(250);
     for generation in ["a1", "a2"] {
         loop {

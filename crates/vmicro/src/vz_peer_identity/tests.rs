@@ -1,3 +1,7 @@
+//! Test-only module: the fixtures drive deliberately failing inputs, and
+//! the fail-fast unwrap/panic keeps a broken fixture loud instead of
+//! silently passing. Scoped test allowance sanctioned by the r11-s3 brief.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use std::fs::{self, DirBuilder};
 use std::io::{Read, Write};
@@ -12,6 +16,8 @@ const CHILD_FLUSH: &str = "VMICRO_VZ_PEER_TEST_FLUSH";
 
 const BUDGET: Duration = Duration::from_secs(3);
 
+// Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+#[allow(clippy::too_many_lines)]
 #[test]
 fn exact_identity_is_bracketed_and_unknown_never_falls_back() {
     let want = HelperIdentity {
@@ -109,7 +115,7 @@ impl Fixture {
             let root = std::env::temp_dir().join(format!("vzp-{}-{nonce}", std::process::id()));
             match DirBuilder::new().mode(0o700).create(&root) {
                 Ok(()) => return Self(root),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("cannot create private peer fixture: {error}"),
             }
         }
@@ -148,7 +154,7 @@ fn kernel_peer_fixture_child() {
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
             {
-                std::thread::sleep(Duration::from_millis(5))
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(error) => panic!("cannot accept isolated child connection: {error}"),
         }
@@ -199,7 +205,7 @@ fn with_owned_peer(
                         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                     ) && Instant::now() < deadline =>
                 {
-                    std::thread::sleep(Duration::from_millis(5))
+                    std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(error) => panic!("isolated child socket did not become available: {error}"),
             }

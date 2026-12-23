@@ -1,3 +1,7 @@
+//! Test-only module: the fixtures drive deliberately failing inputs, and
+//! the fail-fast unwrap/panic keeps a broken fixture loud instead of
+//! silently passing. Scoped test allowance sanctioned by the r11-s3 brief.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use std::fs::{self, DirBuilder};
 use std::io::Write;
@@ -26,7 +30,7 @@ impl Fixture {
             let path = parent.join(format!("vztproof-{}-{nonce}", std::process::id()));
             match DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => break path,
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("cannot create private fixture: {error}"),
             }
         };
@@ -54,9 +58,9 @@ impl Fixture {
     ) -> io::Result<EligibleTerminal<'static>> {
         prove_stop(
             &self.0,
-            BINDING,
-            ProcessObservation::ExactDeath(BINDING),
-            RunnerFlush::Confirmed(BINDING),
+            &BINDING,
+            &ProcessObservation::ExactDeath(BINDING),
+            &RunnerFlush::Confirmed(BINDING),
             sync,
         )
     }
@@ -159,7 +163,7 @@ fn unrelated_death_or_unconfirmed_runner_flush_never_passes() {
         ),
     ] {
         assert_eq!(
-            prove_stop(&f.0, BINDING, death, flush, unexpected_sync)
+            prove_stop(&f.0, &BINDING, &death, &flush, unexpected_sync)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidData
@@ -168,6 +172,8 @@ fn unrelated_death_or_unconfirmed_runner_flush_never_passes() {
 }
 
 #[test]
+// MAX_EVENT_BYTES is a small protocol constant, far below usize range.
+#[allow(clippy::cast_possible_truncation)]
 fn missing_legacy_and_invalid_exact_terminal_are_not_proof() {
     let f = Fixture::new();
     let legacy = f.0.join("terminals").join(format!("{}.json", BINDING.name));
@@ -257,6 +263,8 @@ fn every_sync_failure_denies_even_valid_bytes() {
     }
 }
 
+// Structural debt (r11-s3 inventory): nested setup/teardown block in a test fixture; extraction deferred to a dedicated brief.
+#[allow(clippy::excessive_nesting)]
 #[test]
 fn replacement_or_changed_bytes_after_sync_refuse() {
     for replace in [true, false] {
@@ -282,7 +290,7 @@ fn replacement_or_changed_bytes_after_sync_refuse() {
     }
 }
 
-fn ordinary_receipt() -> crate::StopReceiptWrite<'static> {
+const fn ordinary_receipt() -> crate::StopReceiptWrite<'static> {
     crate::StopReceiptWrite {
         name: BINDING.name,
         generation: Some(BINDING.generation),

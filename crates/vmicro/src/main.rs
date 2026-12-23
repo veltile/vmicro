@@ -5158,7 +5158,7 @@ fn exec(
             return 126;
         }
     };
-    exec_with_client(client, timeout, argv, &input, owner.is_some())
+    exec_with_client(client, timeout, argv.to_vec(), &input, owner.is_some())
 }
 // CLI console contract: this function writes the pinned stderr protocol lines.
 // Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
@@ -5568,6 +5568,9 @@ fn manifest_matches_attempt(entries: &[String], exec_file_name: &str, attempt_id
 
 #[cfg(test)]
 mod tests {
+    // Test-only module: fail-fast unwrap/panic keeps a broken fixture
+    // loud. Scoped test allowance sanctioned by the r11-s3 brief.
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     #[cfg(unix)]
     #[cfg(unix)]
     #[test]
@@ -5607,6 +5610,8 @@ mod tests {
         assert!(now.get() >= provider_finishes);
     }
 
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[cfg(target_os = "macos")]
     #[test]
     fn managed_stop_partial_bindings_never_fall_back_to_legacy() {
@@ -5657,13 +5662,13 @@ mod tests {
         value["spawn_claim_id"] = serde_json::json!("e".repeat(32));
         value["owner_run_id"] = serde_json::json!(owner);
         value["attempt_id"] = serde_json::json!(attempt);
-        let owned = instance(value.clone());
+        let record = instance(value.clone());
         assert_eq!(
-            crate::managed_vz_stop_policy(&owned, Some(generation), Some(attempt), Some(owner)),
+            crate::managed_vz_stop_policy(&record, Some(generation), Some(attempt), Some(owner)),
             Ok(true)
         );
         assert!(
-            crate::managed_vz_stop_policy(&owned, Some(generation), None, Some(owner)).is_err()
+            crate::managed_vz_stop_policy(&record, Some(generation), None, Some(owner)).is_err()
         );
         value["spawn_claim_id"] = serde_json::json!("truncated");
         assert!(
@@ -5734,6 +5739,8 @@ mod tests {
     /// D2: dialer selection reads only the sealed transport field. Legacy
     /// records fail closed except when the socket path is exactly the VZ
     /// helper default.
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn guest_transport_reads_the_recorded_field_and_defaults_only_for_the_helper_socket() {
         use super::{Transport, guest_transport};
@@ -5817,6 +5824,8 @@ mod tests {
     /// D5: flush admission is identical for both providers — lock, record
     /// identity, live process identity, and the caller binding. The dialer
     /// selection beyond this gate is transport-specific.
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[cfg(all(test, unix))]
     #[test]
     fn flush_admission_validates_identity_and_binding() {
@@ -5969,6 +5978,8 @@ mod tests {
 
     /// New receipt requires an exact requested VZ provider stop, independent
     /// of legacy terminal events, helpers that failed and signal delivery.
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[cfg(all(test, unix, not(target_os = "linux")))]
     #[test]
     fn vz_finish_requires_requested_positive_provider_state_and_exact_death() {
@@ -6110,9 +6121,9 @@ mod tests {
         let decode = |value: &serde_json::Value| {
             super::decode_firecracker_spawn_spec(&serde_json::to_vec(value).unwrap())
         };
-        assert!(decode(&input).unwrap().forwards.is_empty());
+        assert_eq!(decode(&input).unwrap().forwards, Vec::new());
         input["forwards"] = serde_json::json!([]);
-        assert!(decode(&input).unwrap().forwards.is_empty());
+        assert_eq!(decode(&input).unwrap().forwards, Vec::new());
         input["forwards"] = serde_json::json!([{"port": 4096, "guest_socket": "/fixture.sock"}]);
         assert_eq!(
             decode(&input).unwrap_err(),
@@ -6327,6 +6338,8 @@ mod tests {
         assert!(!include_str!("main.rs").contains(needle));
     }
 
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn spawn_image_resolution_and_validation() {
         let root = std::env::temp_dir().join(format!("vmicro-spec-{}", std::process::id()));
@@ -6650,7 +6663,7 @@ mod tests {
         let paths = ResolvedPaths {
             config_path: root.join("config.toml"),
             config: Config::default(),
-            state_dir: state.clone(),
+            state_dir: state,
         };
         let exit = super::image_add(&bundle, None, &paths);
         assert_eq!(exit, 0);
@@ -6694,7 +6707,7 @@ mod tests {
         let paths = ResolvedPaths {
             config_path: root.join("config.toml"),
             config: Config::default(),
-            state_dir: state.clone(),
+            state_dir: state,
         };
         assert_eq!(super::image_add(&bundle, None, &paths), 0);
         let manifest = super::read_manifest(&paths).unwrap();
@@ -6722,6 +6735,8 @@ mod tests {
     /// failure leaves a state where a second purge succeeds and nothing
     /// is removed twice; a VZ-style directory without provider.json
     /// purges exactly as before.
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[cfg(unix)]
     #[test]
     fn purge_removes_provider_artifacts_first_and_stays_retry_safe() {

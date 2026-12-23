@@ -77,10 +77,10 @@ enum CheckpointStep {
 #[cfg(test)]
 fn next_checkpoint(
     expected: &PurgeBinding,
-    observation: PurgeObservation<'_>,
+    observation: &PurgeObservation<'_>,
     state_root: DirectoryIdentity,
     directory: DirectoryObservation,
-    journal: JournalState<'_>,
+    journal: &JournalState<'_>,
 ) -> Result<CheckpointStep, PurgeRefusal> {
     match observation.current_stop {
         None => return Err(PurgeRefusal::StopNotProved),
@@ -177,18 +177,18 @@ impl LockedPurgeJournal {
 
     #[cfg(test)]
     pub(crate) fn checkpoint(
-        &mut self,
+        &self,
         expected: &PurgeBinding,
-        observation: PurgeObservation<'_>,
+        observation: &PurgeObservation<'_>,
     ) -> Result<PurgePhase, PurgeJournalError> {
         self.checkpoint_with(expected, observation, |file, _| file.sync_all())
     }
 
     #[cfg(test)]
     fn checkpoint_with(
-        &mut self,
+        &self,
         expected: &PurgeBinding,
-        observation: PurgeObservation<'_>,
+        observation: &PurgeObservation<'_>,
         mut sync: impl FnMut(&File, SyncPoint) -> io::Result<()>,
     ) -> Result<PurgePhase, PurgeJournalError> {
         let name = self.0.name.to_str().map_err(io::Error::other)?;
@@ -222,7 +222,7 @@ impl LockedPurgeJournal {
             observation,
             DirectoryIdentity::from_handle(&self.0.state_root)?,
             directory,
-            state,
+            &state,
         )
         .map_err(PurgeJournalError::Refused)?;
         if let CheckpointStep::WritePrepared(stamp) = step {
