@@ -13,6 +13,9 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct Temp(PathBuf);
 impl Temp {
+    // Fixture helper outside a #[test] body (clippy's test exemption does
+    // not apply): setup failures must abort the test loudly.
+    #[allow(clippy::unwrap_used)]
     fn new() -> Self {
         let p = std::env::temp_dir().join(format!(
             "vmicro-spawn-{}-{}-{}",
@@ -38,9 +41,10 @@ fn evidence(
         std::fs::read_to_string(path)
             .unwrap_or_else(|e| format!("<unavailable: {}: {e}>", path.display()))
     };
-    let script_text = script
-        .map(|path| format!("{}:\n{}", path.display(), read(path)))
-        .unwrap_or_else(|| "<none>".to_owned());
+    let script_text = script.map_or_else(
+        || "<none>".to_owned(),
+        |path| format!("{}:\n{}", path.display(), read(path)),
+    );
     let mut files = Vec::new();
     for name in ["received.json", "received.env"] {
         let path = root.join(name);
@@ -86,10 +90,16 @@ fn isolated(command: &mut Command, root: &std::path::Path) {
     command.env("VMICRO_CONFIG", root.join("missing-config.toml"));
 }
 
+// Fixture helper outside a #[test] body (clippy's test exemption does not
+// apply): a failed config write must abort the test loudly.
+#[allow(clippy::unwrap_used)]
 fn write_config(path: &std::path::Path, contents: &str) {
     std::fs::write(path, contents).unwrap();
 }
 
+// Fixture helper outside a #[test] body (clippy's test exemption does not
+// apply): a failed `image add` must abort the test loudly.
+#[allow(clippy::unwrap_used)]
 fn image_digest(bundle: &std::path::Path, state: &std::path::Path) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_vmicro"))
         .args(["image", "add", "--path"])
@@ -101,6 +111,9 @@ fn image_digest(bundle: &std::path::Path, state: &std::path::Path) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+// Fixture helper outside a #[test] body (clippy's test exemption does not
+// apply): a failed script write must abort the test loudly.
+#[allow(clippy::unwrap_used)]
 fn helper_script(root: &std::path::Path, output: &std::path::Path) -> PathBuf {
     let script = root.join("runtime.sh");
     std::fs::write(
@@ -112,6 +125,73 @@ fn helper_script(root: &std::path::Path, output: &std::path::Path) -> PathBuf {
     script
 }
 
+// Fixture helper: the fake runtime prints its argv, dumps its stdin, and
+// exits 37. A failed script write must abort the test loudly.
+#[allow(clippy::unwrap_used)]
+fn argv_dump_script(
+    root: &std::path::Path,
+    argv: &std::path::Path,
+    body: &std::path::Path,
+) -> PathBuf {
+    let script = root.join("runtime.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\nexit 37\n",
+            argv.display(),
+            body.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+// Fixture helper: the fake runtime exports the state dir it received, dumps
+// its stdin, and exits 0. A failed script write must abort the test loudly.
+#[allow(clippy::unwrap_used)]
+fn state_env_dump_script(
+    root: &std::path::Path,
+    env_path: &std::path::Path,
+    body: &std::path::Path,
+) -> PathBuf {
+    let script = root.join("runtime.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$VMICRO_STATE_DIR\" > '{}'\ncat > '{}'\nexit 0\n",
+            env_path.display(),
+            body.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+// Fixture helpers outside #[test] bodies (clippy's test exemption does not
+// apply): setup and spawn failures must abort the test loudly.
+#[allow(clippy::unwrap_used)]
+fn write_kernel_rootfs(root: &std::path::Path) {
+    std::fs::write(root.join("vmlinux"), b"kernel").unwrap();
+    std::fs::write(root.join("rootfs.ext4"), b"rootfs").unwrap();
+}
+
+#[allow(clippy::unwrap_used)]
+fn spawn_spec_and_wait(mut command: Command, spec: &Value) -> Option<i32> {
+    let mut child = command.spawn().unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), spec).unwrap();
+    child.wait().unwrap().code()
+}
+
+#[allow(clippy::unwrap_used)]
+fn json_file(path: impl AsRef<std::path::Path>) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+// Fixture helper outside a #[test] body (clippy's test exemption does not
+// apply): spawn and handshake failures must abort the test loudly.
+#[allow(clippy::unwrap_used)]
 fn run_vz_spawn(
     root: &std::path::Path,
     script: &std::path::Path,
@@ -239,21 +319,10 @@ fn fake_runtime_receives_translated_spec_and_exit_status() {
         return;
     }
     let t = Temp::new();
-    std::fs::write(t.0.join("vmlinux"), b"kernel").unwrap();
-    std::fs::write(t.0.join("rootfs.ext4"), b"rootfs").unwrap();
+    write_kernel_rootfs(&t.0);
     let output = t.0.join("received.json");
     let argv_output = t.0.join("received.argv");
-    let script = t.0.join("runtime.sh");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\nexit 37\n",
-            argv_output.display(),
-            output.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = argv_dump_script(&t.0, &argv_output, &output);
     let mut command = Command::new(env!("CARGO_BIN_EXE_vmicro"));
     command
         .arg("spawn")
@@ -261,13 +330,11 @@ fn fake_runtime_receives_translated_spec_and_exit_status() {
         .stdin(Stdio::piped());
     isolated(&mut command, &t.0);
     command.env("VMICRO_STATE_DIR", t.0.join("state"));
-    let mut child = command.spawn().unwrap();
-    serde_json::to_writer(child.stdin.take().unwrap(), &base(t.0.to_str().unwrap())).unwrap();
-    let exit_code = child.wait().unwrap().code();
+    let exit_code = spawn_spec_and_wait(command, &base(t.0.to_str().unwrap()));
     assert_with_evidence!(&t.0, Some(&script), exit_code, exit_code == Some(37));
     let received_argv = std::fs::read_to_string(argv_output).unwrap();
     assert_with_evidence!(&t.0, Some(&script), exit_code, received_argv == "spawn\n");
-    let received: Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    let received = json_file(&output);
     assert_with_evidence!(
         &t.0,
         Some(&script),
@@ -347,21 +414,10 @@ fn config_runtime_and_state_are_used_and_state_is_exported() {
         return;
     }
     let t = Temp::new();
-    std::fs::write(t.0.join("vmlinux"), b"kernel").unwrap();
-    std::fs::write(t.0.join("rootfs.ext4"), b"rootfs").unwrap();
+    write_kernel_rootfs(&t.0);
     let stdin_path = t.0.join("received.json");
     let env_path = t.0.join("received.env");
-    let script = t.0.join("runtime.sh");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nprintf '%s' \"$VMICRO_STATE_DIR\" > '{}'\ncat > '{}'\nexit 0\n",
-            env_path.display(),
-            stdin_path.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = state_env_dump_script(&t.0, &env_path, &stdin_path);
     let config = t.0.join("config.toml");
     write_config(
         &config,
@@ -381,9 +437,7 @@ fn config_runtime_and_state_are_used_and_state_is_exported() {
     command.env("VMICRO_CONFIG", &config);
     let state_dir = t.0.join("state");
     command.env("VMICRO_STATE_DIR", &state_dir);
-    let mut child = command.spawn().unwrap();
-    serde_json::to_writer(child.stdin.take().unwrap(), &base(t.0.to_str().unwrap())).unwrap();
-    let exit_code = child.wait().unwrap().code();
+    let exit_code = spawn_spec_and_wait(command, &base(t.0.to_str().unwrap()));
     assert_with_evidence!(&t.0, Some(&script), exit_code, exit_code == Some(0));
     let received_env = std::fs::read_to_string(&env_path).unwrap();
     assert_with_evidence!(
@@ -486,12 +540,12 @@ fn malformed_config_fails_closed_and_unknown_key_warns() {
         .stderr(Stdio::from(stderr_file));
     isolated(&mut command, &t.0);
     command.env("VMICRO_CONFIG", &config);
-    let _status = command.status().unwrap();
+    let status = command.status().unwrap();
     let stderr = std::fs::read_to_string(stderr_path).unwrap();
     assert_with_evidence!(
         &t.0,
         None,
-        _status.code(),
+        status.code(),
         stderr.contains("unknown config keys")
     );
 }
