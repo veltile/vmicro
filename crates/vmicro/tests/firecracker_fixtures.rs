@@ -19,6 +19,24 @@ struct Instance {
 #[allow(dead_code)]
 mod lifecycle;
 
+/// One length-prefixed fixture exchange with the relay under test: send
+/// `payload`, read the length-prefixed reply back.
+// Fixture helper outside a #[test] body (clippy's test exemption does not
+// apply): a failed exchange must abort the test loudly.
+#[allow(clippy::unwrap_used)]
+fn exchange(stream: &mut std::os::unix::net::UnixStream, payload: &[u8]) -> Vec<u8> {
+    use std::io::{Read, Write};
+    stream
+        .write_all(&u32::try_from(payload.len()).unwrap().to_be_bytes())
+        .unwrap();
+    stream.write_all(payload).unwrap();
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).unwrap();
+    let mut response = vec![0; u32::from_be_bytes(length) as usize];
+    stream.read_exact(&mut response).unwrap();
+    response
+}
+
 #[test]
 fn pinned_layout_and_config_fixture_are_deterministic() {
     let jail_id = "0123456789abcdef";
@@ -60,7 +78,7 @@ fn pinned_layout_and_config_fixture_are_deterministic() {
         })
     );
     assert!(config.get("network-interfaces").is_none());
-    assert!(config.to_string().find("firecracker.socket").is_none());
+    assert!(!config.to_string().contains("firecracker.socket"));
 }
 
 /// F1: the jail id is exactly 16 LOWERCASE hex digits — the jail directory
@@ -178,9 +196,10 @@ fn staged_jail_passes_access_verification_for_the_vmm_identity() {
     // The invoking user's uid plays the VMM uid here: the staged jail must
     // be fully usable by an identity that is not root and owns nothing but
     // what staging handed it.
-    let fc_uid = unsafe { libc::geteuid() };
-    let fc_gid = unsafe { libc::getegid() };
-    firecracker::verify_stage_access(&layout, fc_uid, fc_gid).unwrap();
+    firecracker::verify_stage_access(&layout, unsafe { libc::geteuid() }, unsafe {
+        libc::getegid()
+    })
+    .unwrap();
     let staged_mode = std::fs::metadata(layout.jail_root.join(firecracker::JAIL_WORKSPACE_PATH))
         .unwrap()
         .permissions()
@@ -366,93 +385,99 @@ fn api_get_has_no_body_and_preserves_success_and_fault_responses() {
     let _ = std::fs::remove_file(path);
 }
 
+/// Verify one wire API request byte for byte and answer `204 No Content`.
+// Fixture helper outside a #[test] body (clippy's test exemption does not
+// apply): a malformed peer exchange must abort the test loudly.
+#[allow(clippy::unwrap_used)]
+fn read_request(
+    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+    method: &str,
+    path: &str,
+    body: &serde_json::Value,
+) {
+    use std::io::{BufRead, Read, Write};
+    let expected = serde_json::to_vec(body).unwrap();
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+    }
+    assert_eq!(
+        headers,
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            expected.len()
+        )
+    );
+    let mut got = vec![0; expected.len()];
+    reader.read_exact(&mut got).unwrap();
+    assert_eq!(got, expected);
+    reader
+        .get_mut()
+        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+}
+
+/// The fixture API peer for the PUT/PATCH entity-header contract: it serves
+/// six PUT requests and one PATCH, verifying each wire request byte for
+/// byte and answering `204 No Content`.
+// Fixture helper outside a #[test] body (clippy's test exemption does not
+// apply): a malformed peer exchange must abort the test loudly.
+#[allow(clippy::unwrap_used)]
+fn json_entity_peer(listener: &std::os::unix::net::UnixListener) {
+    use std::io::BufReader;
+    use std::time::Duration;
+
+    let kernel = std::path::Path::new(firecracker::JAIL_KERNEL_PATH);
+    let rootfs = std::path::Path::new(firecracker::JAIL_ROOTFS_PATH);
+    let workspace = std::path::Path::new(firecracker::JAIL_WORKSPACE_PATH);
+    let boot_args = firecracker::guest_boot_args("aarch64").unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    for (path, body) in [
+        ("/boot-source", firecracker::boot_json(kernel, boot_args)),
+        ("/drives/rootfs", firecracker::drive_json(rootfs, true)),
+        (
+            "/drives/workspace",
+            firecracker::drive_json(workspace, false),
+        ),
+        (
+            "/vsock",
+            firecracker::vsock_json(7, std::path::Path::new(firecracker::JAIL_VSOCK_UDS)),
+        ),
+        (
+            "/machine-config",
+            serde_json::json!({"mem_size_mib": 512, "vcpu_count": 1}),
+        ),
+        (
+            "/actions",
+            serde_json::json!({"action_type":"InstanceStart"}),
+        ),
+    ] {
+        read_request(&mut reader, "PUT", path, &body);
+    }
+    let (stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    read_request(
+        &mut BufReader::new(stream),
+        "PATCH",
+        "/vm",
+        &serde_json::json!({"state":"Paused"}),
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn api_put_and_patch_preserve_json_entity_headers() {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::net::{UnixListener, UnixStream};
-    use std::time::Duration;
-
-    fn read_request(
-        reader: &mut BufReader<UnixStream>,
-        method: &str,
-        path: &str,
-        body: serde_json::Value,
-    ) {
-        let expected = serde_json::to_vec(&body).unwrap();
-        let mut headers = String::new();
-        while !headers.ends_with("\r\n\r\n") {
-            assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
-        }
-        assert_eq!(
-            headers,
-            format!(
-                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                expected.len()
-            )
-        );
-        let mut got = vec![0; expected.len()];
-        reader.read_exact(&mut got).unwrap();
-        assert_eq!(got, expected);
-        reader
-            .get_mut()
-            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-            .unwrap();
-    }
+    use std::os::unix::net::UnixListener;
 
     let path = std::env::temp_dir().join(format!("fc-json-{}.sock", std::process::id()));
     let listener = UnixListener::bind(&path).unwrap();
-    let peer = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut reader = BufReader::new(stream);
-        for (path, body) in [
-            (
-                "/boot-source",
-                firecracker::boot_json(
-                    std::path::Path::new(firecracker::JAIL_KERNEL_PATH),
-                    firecracker::guest_boot_args("aarch64").unwrap(),
-                ),
-            ),
-            (
-                "/drives/rootfs",
-                firecracker::drive_json(std::path::Path::new(firecracker::JAIL_ROOTFS_PATH), true),
-            ),
-            (
-                "/drives/workspace",
-                firecracker::drive_json(
-                    std::path::Path::new(firecracker::JAIL_WORKSPACE_PATH),
-                    false,
-                ),
-            ),
-            (
-                "/vsock",
-                firecracker::vsock_json(7, std::path::Path::new(firecracker::JAIL_VSOCK_UDS)),
-            ),
-            (
-                "/machine-config",
-                serde_json::json!({"mem_size_mib": 512, "vcpu_count": 1}),
-            ),
-            (
-                "/actions",
-                serde_json::json!({"action_type":"InstanceStart"}),
-            ),
-        ] {
-            read_request(&mut reader, "PUT", path, body);
-        }
-        let (stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        read_request(
-            &mut BufReader::new(stream),
-            "PATCH",
-            "/vm",
-            serde_json::json!({"state":"Paused"}),
-        );
-    });
+    let peer = std::thread::spawn(move || json_entity_peer(&listener));
     let spec = firecracker::SpawnSpec {
         name: "fixture".into(),
         generation: "generation".into(),
@@ -539,18 +564,6 @@ fn guest_relay_accepts_a_second_connection_after_first_closes() {
         atomic::{AtomicBool, Ordering},
     };
 
-    fn exchange(stream: &mut UnixStream, payload: &[u8]) -> Vec<u8> {
-        stream
-            .write_all(&(payload.len() as u32).to_be_bytes())
-            .unwrap();
-        stream.write_all(payload).unwrap();
-        let mut length = [0; 4];
-        stream.read_exact(&mut length).unwrap();
-        let mut response = vec![0; u32::from_be_bytes(length) as usize];
-        stream.read_exact(&mut response).unwrap();
-        response
-    }
-
     let root = std::env::temp_dir().join(format!("vmicro-fc-relay-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir(&root).unwrap();
@@ -560,9 +573,9 @@ fn guest_relay_accepts_a_second_connection_after_first_closes() {
     let upstream = UnixListener::bind(&upstream_path).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let relay_stop = Arc::clone(&stop);
-    let relay_upstream = upstream_path.clone();
+    let relay_upstream = upstream_path;
     let relay = std::thread::spawn(move || {
-        firecracker::relay_guest_connections(&incoming, &relay_upstream, &relay_stop).unwrap()
+        firecracker::relay_guest_connections(&incoming, &relay_upstream, &relay_stop).unwrap();
     });
     let peer = std::thread::spawn(move || {
         for expected in [vec![b'P'], vec![b'e', 0, 0, 0, 0]] {
@@ -578,7 +591,7 @@ fn guest_relay_accepts_a_second_connection_after_first_closes() {
                 vec![b'e', 0]
             };
             stream
-                .write_all(&(reply.len() as u32).to_be_bytes())
+                .write_all(&u32::try_from(reply.len()).unwrap().to_be_bytes())
                 .unwrap();
             stream.write_all(&reply).unwrap();
         }
@@ -725,10 +738,43 @@ fn cid_allocation_uses_the_recorded_set_not_the_name() {
     let _ = std::fs::remove_dir_all(state);
 }
 
+/// Read one fixture API request, verify the request line against `request`,
+/// and answer `204 No Content`, mirroring the Firecracker API the runner
+/// drives during configuration.
+// Fixture helper outside a #[test] body (clippy's test exemption does not
+// apply): a malformed peer exchange must abort the test loudly.
+#[allow(clippy::unwrap_used)]
+fn read_put_request(
+    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+    request: &str,
+) {
+    use std::io::{BufRead, Read, Write};
+    let mut first = String::new();
+    reader.read_line(&mut first).unwrap();
+    assert!(first.starts_with(request), "unexpected API order: {first}");
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse::<usize>().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    reader
+        .get_mut()
+        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn api_peer_observes_all_configuration_calls_before_instance_start() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::BufReader;
     use std::os::unix::net::UnixListener;
     let path = std::env::temp_dir().join(format!("vmicro-fc-sequence-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -745,26 +791,7 @@ fn api_peer_observes_all_configuration_calls_before_instance_start() {
             "PUT /actions",
         ];
         for request in expected {
-            let mut first = String::new();
-            reader.read_line(&mut first).unwrap();
-            assert!(first.starts_with(request), "unexpected API order: {first}");
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse::<usize>().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            reader
-                .get_mut()
-                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
-                .unwrap();
+            read_put_request(&mut reader, request);
         }
     });
     let spec = firecracker::SpawnSpec {
