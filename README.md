@@ -7,7 +7,7 @@ agent work. The providers are at different stages:
 
 - **macOS** — Virtualization.framework (VZ) via a small Swift helper; live-verified.
 - **Windows** — Hyper-V provider implemented and host-probed; live checks need a real Hyper-V host.
-- **Linux** — Firecracker provider implemented and host-probed; live checks need a real KVM host. The jailer chroots every VMM into a per-attempt jail under the state directory. A fail-closed failure guard stops what a failed spawn may have left running and removes its artifacts when a `/proc` sweep proves the jail empty, so the same command can be retried; otherwise the jail is kept and the error names the pid — and a non-root caller never gets a removal once the jailer was started. `purge` removes the jail and workspace only behind the stop-receipt checks.
+- **Linux** — Firecracker provider implemented and host-probed; live checks need a real KVM host. The jailer chroots every VMM into a per-attempt jail under the state directory. A fail-closed failure guard stops what a failed spawn may have left running and removes its artifacts when a `/proc` sweep proves the jail empty, so the same command can be retried; otherwise the jail is kept and the error names the PID — and a non-root caller never gets a removal once the jailer was started. `purge` removes the jail and workspace only behind the stop-receipt checks.
 
 The guest control path is the **vmcrate serial control protocol**: a
 length-prefixed protocol over the VM's serial console (PING/EXEC in v1).
