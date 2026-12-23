@@ -27,7 +27,7 @@ impl IoBudget {
     ///
     /// Returns a static rejection label when a limit is zero or the frame
     /// cap exceeds [`MAX_FRAME_BYTES`].
-    pub fn validate(self) -> Result<Self, &'static str> {
+    pub const fn validate(self) -> Result<Self, &'static str> {
         if self.max_frame_bytes == 0
             || self.max_frame_bytes > MAX_FRAME_BYTES
             || self.timeout_ms == 0
@@ -87,7 +87,8 @@ pub struct SockAddrHv {
 }
 
 /// Build the socket address for a target VM and service.
-pub fn sockaddr_hv(vmid: [u8; 16], service: [u8; 16]) -> SockAddrHv {
+#[must_use]
+pub const fn sockaddr_hv(vmid: [u8; 16], service: [u8; 16]) -> SockAddrHv {
     SockAddrHv {
         family: AF_HYPERV,
         reserved: 0,

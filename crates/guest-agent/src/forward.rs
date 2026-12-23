@@ -90,7 +90,14 @@ fn listener(_: u16) -> io::Result<UnixStream> {
 /// Panics if the connection-permit mutex is poisoned — a bridge thread
 /// panicked while holding the permit — which ends this forward listener
 /// (it runs on its own thread and cannot take the agent down).
-pub fn serve(forward: Forward) -> io::Result<()> {
+// The permit-mutex `unwrap`s below are that documented fail-closed
+// contract: poisoning requires a bridge thread to have panicked while
+// holding the permit, an impossible state in normal operation. The
+// "ready" line is the operator's startup evidence for the forward bridge,
+// printed from its own thread: plain stderr, unchanged (a panic there
+// cannot kill PID 1).
+#[allow(clippy::unwrap_used, clippy::print_stderr)]
+pub fn serve(forward: &Forward) -> io::Result<()> {
     let listener = listener(forward.port)?;
     eprintln!(
         "vmagent: forward {} -> {} ready",
@@ -99,7 +106,7 @@ pub fn serve(forward: Forward) -> io::Result<()> {
     );
     let permits = std::sync::Arc::new(std::sync::Mutex::new(0usize));
     loop {
-        let (fd, _) = unsafe { accept_fd(listener.as_raw_fd())? };
+        let (fd, ()) = unsafe { accept_fd(listener.as_raw_fd())? };
         let mut n = permits.lock().unwrap();
         if *n >= 8 {
             unsafe {

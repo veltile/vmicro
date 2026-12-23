@@ -98,7 +98,7 @@ fn collect_regular_files(
         Err(e) => return Err(internal(e)),
     };
     let mut children = children.collect::<Result<Vec<_>, _>>().map_err(internal)?;
-    children.sort_by_key(|child| child.file_name());
+    children.sort_by_key(fs::DirEntry::file_name);
     for child in children {
         let path = child.path();
         let meta = fs::symlink_metadata(&path).map_err(internal)?;
@@ -106,7 +106,7 @@ fn collect_regular_files(
         if file_type.is_symlink() {
             // Symlinked directories are skipped (never followed); symlink
             // files (and dangling links) are a refusal, mirroring the relay.
-            let target_is_dir = fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
+            let target_is_dir = fs::metadata(&path).is_ok_and(|m| m.is_dir());
             if target_is_dir {
                 continue;
             }

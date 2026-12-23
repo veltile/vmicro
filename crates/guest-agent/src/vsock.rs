@@ -162,7 +162,8 @@ pub struct SockAddrVm {
 }
 
 /// Build the connect address for `cid:port`.
-pub fn sockaddr_vm(cid: u32, port: u32) -> SockAddrVm {
+#[must_use]
+pub const fn sockaddr_vm(cid: u32, port: u32) -> SockAddrVm {
     SockAddrVm {
         svm_family: AF_VSOCK,
         svm_reserved1: 0,
@@ -219,8 +220,7 @@ pub fn connect(cid: u32, port: u32) -> io::Result<UnixStream> {
                     // not depend on a working stderr.
                     pid1::log_start_failure(format_args!(
                         "vmagent: vsock CID {cid} port {port} not answering yet ({error}); \
-                         retrying every {:?} for up to {:?}",
-                        RETRY_INTERVAL, CONNECT_BUDGET
+                         retrying every {RETRY_INTERVAL:?} for up to {CONNECT_BUDGET:?}"
                     ));
                 }
                 last = Some(error);
@@ -228,7 +228,10 @@ pub fn connect(cid: u32, port: u32) -> io::Result<UnixStream> {
         }
         let now = std::time::Instant::now();
         if now >= deadline {
-            // At least one attempt always precedes this check.
+            // At least one attempt always precedes this check (the `Ok` arm
+            // returned instead), so `last` is always set here; the expect
+            // is the deliberate fail-closed marker for that invariant.
+            #[allow(clippy::expect_used)]
             let last = last.expect("at least one connect attempt was made");
             return Err(io::Error::new(
                 last.kind(),
