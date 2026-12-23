@@ -1,14 +1,14 @@
-//! COPY_IN and EXPORT_DIFF: bulk file transfer under the guest workspace
+//! `COPY_IN` and `EXPORT_DIFF`: bulk file transfer under the guest workspace
 //! root (`/workspace` in the image; `--workspace` for host tests).
 //!
 //! Path policy mirrors `safe_guest_path` in `guest/agent-linux-x86_64/
 //! serial_relay.py` (the reference peer): paths must be relative UTF-8 with
 //! no empty/`.`/`..` components, `.git/hooks` is refused, and every symlink
 //! component (including the leaf) is refused. One fail-closed delta: the
-//! COPY_IN request carries no allow-hidden flag byte, so hidden path
+//! `COPY_IN` request carries no allow-hidden flag byte, so hidden path
 //! components (leading-dot entries) are refused outright by the agent.
 //!
-//! EXPORT_DIFF walks the workspace tree skipping symlinked directories and
+//! `EXPORT_DIFF` walks the workspace tree skipping symlinked directories and
 //! refusing symlink files (`symlink in workspace`), reads regular files up
 //! to the 6 MiB blob cap, and answers with a full-tree snapshot whose
 //! complete reply payload is capped at `MAX_FRAME_BYTES - 13` — an
@@ -29,10 +29,17 @@ fn internal<E: std::fmt::Display>(error: E) -> Rejection {
     Rejection::Refused(format!("agent internal error: {error}"))
 }
 
-/// COPY_IN: write every entry under `root`, creating parent directories and
-/// applying `mode & 0o777` (write-then-chmod, mirroring the relay). Ack is
-/// the single opcode byte. Refused entries abort mid-batch exactly like the
-/// relay: entries written before the refusal stay written.
+/// `COPY_IN`: write every entry under `root`.
+///
+/// Parent directories are created and `mode & 0o777` is applied
+/// (write-then-chmod, mirroring the relay); the ack is the single opcode
+/// byte. Refused entries abort mid-batch exactly like the relay: entries
+/// written before the refusal stay written.
+///
+/// # Errors
+///
+/// Returns a `Rejection::Refused` for any path-policy refusal or I/O
+/// failure while writing the entries.
 pub fn copy_in(root: &Path, entries: &[TransferEntry]) -> Result<Vec<u8>, Rejection> {
     fs::create_dir_all(root).map_err(internal)?;
     for entry in entries {
@@ -47,9 +54,15 @@ pub fn copy_in(root: &Path, entries: &[TransferEntry]) -> Result<Vec<u8>, Reject
     Ok(vec![OP_COPY_IN])
 }
 
-/// EXPORT_DIFF: a full-tree `/workspace` snapshot (v1 semantics; true
+/// `EXPORT_DIFF`: a full-tree `/workspace` snapshot (v1 semantics; true
 /// change-based diffing is deferred), encoded with the L1 wire helpers and
 /// capped at `MAX_FRAME_BYTES - 13`.
+///
+/// # Errors
+///
+/// Returns a `Rejection::Refused` when the workspace tree cannot be read,
+/// contains a symlink file or an unsupported entry, or when the snapshot
+/// exceeds the reply cap (`diff too large; narrow the workspace`).
 pub fn export_diff(root: &Path) -> Result<Vec<u8>, Rejection> {
     let mut entries = Vec::new();
     collect_regular_files(root, root, &mut entries)?;
@@ -130,6 +143,12 @@ fn collect_regular_files(
 /// Resolve one transfer entry path under `root`, refusing anything outside
 /// a plain relative path, `.git/hooks`, hidden components, or symlink
 /// components (including the leaf).
+///
+/// # Errors
+///
+/// Returns a `Rejection::Refused` describing the policy violation: a path
+/// that is not UTF-8, absolute, or with empty/`.`/`..` components, a
+/// `.git/hooks` shape, a hidden component, or a symlink component.
 pub fn safe_guest_path(root: &Path, raw: &[u8]) -> Result<PathBuf, Rejection> {
     let path = std::str::from_utf8(raw).map_err(|_| refuse("transfer path is not UTF-8"))?;
     let parts: Vec<&str> = path.split('/').collect();

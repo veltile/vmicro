@@ -12,11 +12,11 @@
 //!   back-to-back (the v1 console discipline: on a raw console there are no
 //!   connections, only sequential frames); EOF at a frame boundary is a
 //!   clean exit, so the agent stays alive as PID 1 across requests.
-//! - `--listen <path>` **AF_UNIX mode**: the same request loop per
+//! - `--listen <path>` **`AF_UNIX` mode**: the same request loop per
 //!   connection, one thread per connection (mirrors the relay's
 //!   `--listen`); CANCEL can therefore reach a group whose EXEC is still
 //!   being drained on another connection.
-//! - `--vsock [port]` **AF_VSOCK mode** (linux only): the same sequential
+//! - `--vsock [port]` **`AF_VSOCK` mode** (linux only): the same sequential
 //!   loop over one connection dialed to the host CID 2 (default port 1024,
 //!   the VZ helper bridge — see `vsock` and `docs/vz-helper.md`). The dial
 //!   retries every 250ms for up to 30s (the helper arms its listener after
@@ -30,7 +30,7 @@
 //!   (fail-closed — a single-stream mode exits the process when it is not
 //!   PID 1 and parks when it is, reading no further frames;
 //!   per-connection modes drop the connection).
-//! - `--vsock-listen [port]` **AF_VSOCK listen mode** (linux only): the
+//! - `--vsock-listen [port]` **`AF_VSOCK` listen mode** (linux only): the
 //!   same loop served to HOST-initiated connections on a bound guest vsock
 //!   port (default 1024, wildcard CID `VMADDR_CID_ANY` — see `vsock`) —
 //!   the Firecracker transport, whose host side dials the guest over the
@@ -137,16 +137,18 @@ pub const OP_FEATURES: u8 = OP_FEATURE_V2
         0
     };
 /// EXEC reply overhead (opcode byte + three u32 fields); child output and
-/// the EXPORT_DIFF snapshot reply are capped so one reply always fits a
+/// the `EXPORT_DIFF` snapshot reply are capped so one reply always fits a
 /// single frame (`cap + overhead <= MAX_FRAME_BYTES`).
 pub const OUTPUT_CAP_BYTES: usize = MAX_FRAME_BYTES - 13;
 /// Workspace root inside the guest. Tests override it via `--workspace`.
 pub const DEFAULT_WORKSPACE: &str = "/workspace";
 
-/// A request the agent refuses. `Refused` answers with one ERROR frame and
-/// keeps serving (frame alignment is intact); `Fatal` answers with one
-/// ERROR frame and then stops serving with a non-zero exit, because the
-/// frame boundary is no longer knowable.
+/// A request the agent refuses.
+///
+/// `Refused` answers with one ERROR frame and keeps serving (frame
+/// alignment is intact); `Fatal` answers with one ERROR frame and then
+/// stops serving with a non-zero exit, because the frame boundary is no
+/// longer knowable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejection {
     /// The request was refused while frame alignment remains usable.
@@ -201,8 +203,8 @@ fn flush_requires_the_workspace_after_the_root_and_propagates_failure() {
     assert_eq!(error.to_string(), "workspace could not be flushed");
 }
 
-/// The agent: the request handler plus the workspace root COPY_IN writes
-/// and EXPORT_DIFF reads. Immutable and shareable across connection threads.
+/// The agent: the request handler plus the workspace root `COPY_IN` writes
+/// and `EXPORT_DIFF` reads. Immutable and shareable across connection threads.
 #[derive(Debug, Clone)]
 pub struct Agent {
     workspace: PathBuf,
@@ -231,6 +233,12 @@ impl Agent {
 
     /// Handle one framed request payload (the v2 opcode set). Returns the
     /// reply payload, or a [`Rejection`] describing the ERROR frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Rejection::Refused` for a malformed or refused request
+    /// (frame alignment stays intact) and a `Rejection::Fatal` when the
+    /// stream's framing can no longer be trusted, so serving must stop.
     pub fn handle(&self, payload: &[u8]) -> Result<Vec<u8>, Rejection> {
         let Some(&opcode) = payload.first() else {
             return Err(Rejection::Refused("empty request payload".into()));
@@ -397,11 +405,18 @@ fn panic_message(panic: &Box<dyn Any + Send>) -> String {
     }
 }
 
-/// The sequential request loop: read one frame, write one reply. Returns
-/// the process exit code the stdio mode should use — 0 on a clean
+/// The sequential request loop: read one frame, write one reply.
+///
+/// Returns the process exit code the stdio mode should use — 0 on a clean
 /// frame-boundary EOF, non-zero after a fatal framing violation, a fatal
 /// request, or a failed console write. Never leaks a handler crash into
 /// the frame stream (panics become ERROR frames).
+///
+/// # Panics
+///
+/// Only on an impossible state: the fixed 4-byte frame prefix was read by
+/// the private `read_block` helper, so its conversion to the length array
+/// cannot fail — the `expect` marks that invariant.
 pub fn serve_stream<R: Read, W: Write>(agent: &Agent, reader: &mut R, writer: &mut W) -> i32 {
     loop {
         let prefix = match read_block(reader, 4) {

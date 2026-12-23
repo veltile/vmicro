@@ -1,9 +1,9 @@
-//! Linux Hyper-V socket client (hv_sock) used by Hyper-V guests.
+//! Linux Hyper-V socket client (`hv_sock`) used by Hyper-V guests.
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 use std::{io, os::unix::net::UnixStream, time::Duration};
 
-/// Linux AF_HYPERV address family number.
+/// Linux `AF_HYPERV` address family number.
 pub const AF_HYPERV: u16 = 43;
 /// Delay between failed Hyper-V socket connection attempts.
 pub const RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -22,6 +22,11 @@ pub struct IoBudget {
 }
 impl IoBudget {
     /// Reject zero or oversized operation limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static rejection label when a limit is zero or the frame
+    /// cap exceeds [`MAX_FRAME_BYTES`].
     pub fn validate(self) -> Result<Self, &'static str> {
         if self.max_frame_bytes == 0
             || self.max_frame_bytes > MAX_FRAME_BYTES
@@ -34,6 +39,11 @@ impl IoBudget {
 }
 
 /// Validate a complete frame against explicit bounds without performing I/O.
+///
+/// # Errors
+///
+/// Returns a static rejection label when the budget is invalid or the
+/// frame exceeds the budget's cap.
 pub fn decode_frame(frame: &[u8], budget: IoBudget) -> Result<&[u8], &'static str> {
     budget.validate()?;
     if frame.len() > budget.max_frame_bytes {
@@ -43,6 +53,12 @@ pub fn decode_frame(frame: &[u8], budget: IoBudget) -> Result<&[u8], &'static st
 }
 
 /// Parse a UUID-shaped or compact hexadecimal identifier into 16 bytes.
+///
+/// # Errors
+///
+/// Returns a description when the value does not carry exactly 16 bytes of
+/// hexadecimal (with or without UUID dashes) or contains non-hex
+/// characters.
 pub fn parse_hex_id(value: &str) -> Result<[u8; 16], String> {
     let compact = value.replace('-', "");
     if compact.len() != 32 {
@@ -58,7 +74,7 @@ pub fn parse_hex_id(value: &str) -> Result<[u8; 16], String> {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Linux guest ABI layout for an AF_HYPERV socket address.
+/// Linux guest ABI layout for an `AF_HYPERV` socket address.
 pub struct SockAddrHv {
     /// Address family, set to [`AF_HYPERV`].
     pub family: u16,
@@ -115,7 +131,11 @@ pub fn connect(vmid: [u8; 16], service: [u8; 16]) -> io::Result<UnixStream> {
 }
 
 #[cfg(not(target_os = "linux"))]
-/// Return an unsupported error because AF_HYPERV requires a Linux guest.
+/// Return an unsupported error because `AF_HYPERV` requires a Linux guest.
+///
+/// # Errors
+///
+/// Always returns `io::ErrorKind::Unsupported`.
 pub fn connect(_: [u8; 16], _: [u8; 16]) -> io::Result<UnixStream> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

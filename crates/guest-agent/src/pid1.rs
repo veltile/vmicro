@@ -1,6 +1,7 @@
 //! PID-1 hardening. The agent is exec'd by the kernel as PID 1
-//! (`init=/vmagent`) — there is no init script and no shell in the image —
-//! so it takes over the minimal runtime setup the retired `/init` script
+//! (`init=/vmagent`) — there is no init script and no shell in the image.
+//!
+//! It takes over the minimal runtime setup the retired `/init` script
 //! performed, plus process supervision duties:
 //!
 //! - SIGTERM: kill every registered child process group, then exit 0
@@ -140,15 +141,15 @@ fn format_log_line(args: fmt::Arguments<'_>) -> String {
     line
 }
 
-/// Write one diagnostic line with no possibility of panicking: the line
-/// goes to stderr ignoring every write error, and additionally to
-/// `/dev/kmsg` when that device can be opened for writing (Linux only,
+/// Write one diagnostic line with no possibility of panicking.
+///
+/// The line goes to stderr ignoring every write error, and additionally
+/// to `/dev/kmsg` when that device can be opened for writing (Linux only,
 /// best effort — the open is retried on every line until the first
 /// success, then the file is kept for the process lifetime). Unlike
-/// `eprintln!`, a lost or broken
-/// stderr only drops the message — `eprintln!` panics ("failed printing
-/// to stderr") exactly in the PID-1-without-a-console situation this
-/// logger exists for.
+/// `eprintln!`, a lost or broken stderr only drops the message —
+/// `eprintln!` panics ("failed printing to stderr") exactly in the
+/// PID-1-without-a-console situation this logger exists for.
 pub fn log_line(args: fmt::Arguments<'_>) {
     let line = format_log_line(args);
     let _ = std::io::stderr().write_all(line.as_bytes());
@@ -159,9 +160,11 @@ pub fn log_line(args: fmt::Arguments<'_>) {
 }
 
 /// Report one diagnostic from a transport path (a start failure or a
-/// main-thread serving diagnostic): as PID 1 through the panic-free
-/// [`log_line`] (the console may already be lost), in every other process
-/// the ordinary `eprintln!` behaviour, unchanged.
+/// main-thread serving diagnostic).
+///
+/// As PID 1 it goes through the panic-free [`log_line`] (the console may
+/// already be lost); in every other process the ordinary `eprintln!`
+/// behaviour, unchanged.
 pub fn log_start_failure(args: fmt::Arguments<'_>) {
     if is_pid1() {
         log_line(args);
@@ -189,8 +192,9 @@ pub enum TransportEnd {
 }
 
 /// The pure end-of-transport decision applied at every end of every
-/// serving mode: as PID 1 the agent parks whatever the transport reported;
-/// any other process propagates the serving code. See [`TransportEnd`],
+/// serving mode: as PID 1 the agent parks whatever the transport reported.
+///
+/// Any other process propagates the serving code. See [`TransportEnd`],
 /// [`park`], and the SIGTERM note there.
 pub fn transport_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
     if is_pid1 {
@@ -200,16 +204,17 @@ pub fn transport_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
     }
 }
 
-/// The pure end-of-usage decision: the ends of argument parsing (a usage
-/// error with its historical exit 2, or `-h`/`--help` with exit 0) follow
-/// the same rule as a transport end — as PID 1 the agent parks (the usage
-/// text was written through the panic-free [`log_line`], never
-/// `println!`: its own argument parsing must not end it any more than a
-/// transport may — a cmdline typo must not kill the VM), and every other
-/// process propagates the historical code unchanged. At parse time the
-/// PID-1 hardening is not installed yet, so this park is a plain sleep
-/// loop; the host stopping the VM reclaims it. See [`TransportEnd`] and
-/// [`transport_end_decision`].
+/// The pure end-of-usage decision: the ends of argument parsing follow the
+/// same rule as a transport end.
+///
+/// A usage error carries its historical exit 2, `-h`/`--help` its exit 0;
+/// as PID 1 the agent parks (the usage text was written through the
+/// panic-free [`log_line`], never `println!`: its own argument parsing
+/// must not end it any more than a transport may — a cmdline typo must not
+/// kill the VM), and every other process propagates the historical code
+/// unchanged. At parse time the PID-1 hardening is not installed yet, so
+/// this park is a plain sleep loop; the host stopping the VM reclaims it.
+/// See [`TransportEnd`] and [`transport_end_decision`].
 pub fn usage_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
     transport_end_decision(is_pid1, code)
 }
@@ -218,9 +223,10 @@ pub fn usage_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
 /// a signal between ticks still reaches the handlers immediately.
 const PARK_TICK: Duration = Duration::from_secs(1);
 
-/// Park the PID-1 agent forever: a sleep loop with one-second ticks. Never
-/// returns — a PID-1 agent only ends by its SIGTERM handler (which kills
-/// every tracked child process group and exits 0) — while the zombie
+/// Park the PID-1 agent forever: a sleep loop with one-second ticks.
+///
+/// Never returns — a PID-1 agent only ends by its SIGTERM handler (which
+/// kills every tracked child process group and exits 0) — while the zombie
 /// reaper thread keeps reaping in the background and the host decides the
 /// VM's fate (its readiness timeout, its stop request).
 pub fn park() -> ! {

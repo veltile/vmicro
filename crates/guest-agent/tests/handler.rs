@@ -1,7 +1,7 @@
 //! Handler-level tests: request handling is exercised directly against the
 //! library API (`Agent::handle`) and through the serve loop over an
 //! in-memory duplex — no sockets, no spawned agent process (the native
-//! binary end-to-end path lives in tests/stdio_native.rs and
+//! binary end-to-end path lives in `tests/stdio_native.rs` and
 //! tests/interop.rs).
 
 #![cfg(unix)]

@@ -2,7 +2,7 @@
 //! reference client of docs/protocol.md) driven against the NATIVE vmagent
 //! build in `--listen` mode — the same shape as the python-relay interop in
 //! crates/micro-rpc/tests/relay_v2.rs, with the python relay swapped for
-//! vmagent (which additionally allows COPY_IN/EXPORT_DIFF via a workspace
+//! vmagent (which additionally allows `COPY_IN/EXPORT_DIFF` via a workspace
 //! override the relay never had). The python-relay tests stay untouched;
 //! the relay remains a reference peer.
 

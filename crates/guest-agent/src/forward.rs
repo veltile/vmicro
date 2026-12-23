@@ -14,6 +14,12 @@ pub struct Forward {
 }
 
 /// Parse and validate a `<port>:<absolute-socket>` forwarding specification.
+///
+/// # Errors
+///
+/// Returns a usage message when the value has no `<port>:<socket>` shape,
+/// the port is not a decimal u16 in 1025-65535, or the socket is not an
+/// absolute path.
 pub fn parse(value: &str) -> Result<Forward, String> {
     let (port, socket) = value
         .split_once(':')
@@ -74,6 +80,16 @@ fn listener(_: u16) -> io::Result<UnixStream> {
 }
 
 /// Listen on the configured guest vsock port and bridge accepted connections.
+///
+/// # Errors
+///
+/// Returns the listener setup error when the vsock port cannot be bound.
+///
+/// # Panics
+///
+/// Panics if the connection-permit mutex is poisoned — a bridge thread
+/// panicked while holding the permit — which ends this forward listener
+/// (it runs on its own thread and cannot take the agent down).
 pub fn serve(forward: Forward) -> io::Result<()> {
     let listener = listener(forward.port)?;
     eprintln!(

@@ -1,7 +1,8 @@
 //! EXEC/EXEC2 child management: spawn argv directly (no shell), drain the
-//! child's pipes under the capture cap, enforce EXEC2 deadlines by killing
-//! the child process group, and the global process-group registry that
-//! backs CANCEL and the PID-1 SIGTERM handler.
+//! child's pipes under the capture cap, and enforce EXEC2 deadlines.
+//!
+//! The global process-group registry backs CANCEL and the PID-1 SIGTERM
+//! handler.
 //!
 //! Mirrors `run_exec`/`drain_output` in `guest/agent-linux-x86_64/
 //! serial_relay.py` (the reference peer): fixed minimal child environment,
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Read chunk for draining child output (mirrors the relay's READ_CHUNK).
+/// Read chunk for draining child output (mirrors the relay's `READ_CHUNK`).
 const READ_CHUNK: usize = 64 * 1024;
 /// Poll cadence for the exit/deadline wait loop.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -30,7 +31,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// after the child group should already be gone, before failing closed.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Fixed minimal child environment: deterministic; nothing from the agent
-/// session leaks into guests (mirrors the relay's CHILD_ENV exactly).
+/// session leaks into guests (mirrors the relay's `CHILD_ENV` exactly).
 const CHILD_ENV: [(&str, &str); 3] = [
     ("HOME", "/root"),
     (
@@ -137,6 +138,12 @@ fn kill_group(pgid: i32) -> Result<bool, Rejection> {
 /// CANCEL: kill the registered process group `group_id` and report whether
 /// it was killed (true) or absent (false) — the u8 status of the
 /// acknowledgement frame.
+///
+/// # Errors
+///
+/// Returns a `Rejection::Refused` when the kernel reports an unexpected
+/// error for the group kill — anything other than a group that is already
+/// gone or one this process may not signal.
 pub fn cancel(group_id: u32) -> Result<bool, Rejection> {
     let Ok(pgid) = i32::try_from(group_id) else {
         // Not a representable positive pgid; no registered group can match.
@@ -346,9 +353,16 @@ fn drain_and_wait(
 }
 
 /// Run one EXEC/EXEC2 request: spawn argv (execvp semantics — no shell)
-/// with the fixed child environment and a fresh process group, drain the
-/// pipes, enforce the absolute deadline when present, and build the reply
-/// payload (`reply_opcode` + u32 exit code + stdout + stderr).
+/// with the fixed child environment and a fresh process group.
+///
+/// Drain the pipes, enforce the absolute deadline when present, and build
+/// the reply payload (`reply_opcode` + u32 exit code + stdout + stderr).
+///
+/// # Errors
+///
+/// Returns a `Rejection::Refused` when the child cannot spawn, when the
+/// process-group registry is exhausted, when the EXEC2 deadline fires, or
+/// when the captured output overflowed the agent capture cap.
 pub fn run(
     argv: Vec<Vec<u8>>,
     stdin_bytes: Vec<u8>,
