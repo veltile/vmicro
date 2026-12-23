@@ -1,6 +1,14 @@
 //! Recognize generation-keyed retirement evidence without granting authority.
 //! The binary only uses this to explain an existing create refusal.
 
+//! Bin-crate note: this module's items are consumed across the crate-root
+//! boundary (`main.rs`, and the integration-test `#[path]` includes) in a
+//! tree where no module is exportable, so cross-module items keep
+//! `pub(super)`/`pub(crate)` visibility. `clippy::redundant_pub_crate` cannot
+//! model that consumption and is allowed at this module boundary, once, with
+//! this justification; item-level visibility stays as narrow as it can be.
+#![allow(clippy::redundant_pub_crate)]
+
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
@@ -12,14 +20,14 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) const SCHEMA: u8 = 2;
+pub(super) const SCHEMA: u8 = 2;
 #[cfg(any(target_os = "macos", test))]
 const MAX_JOURNAL_BYTES: u64 = 4096;
 
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PurgeBinding {
+pub(super) struct PurgeBinding {
     pub(crate) name: String,
     pub(crate) owner_run_id: String,
     pub(crate) generation: String,
@@ -53,7 +61,7 @@ fn canonical_hex(value: &str, min: usize, max: usize) -> bool {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DirectoryIdentity {
+pub(super) struct DirectoryIdentity {
     pub(crate) device: u64,
     pub(crate) inode: u64,
 }
@@ -82,7 +90,7 @@ impl DirectoryIdentity {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct JournalScope {
+pub(super) struct JournalScope {
     pub(crate) root: DirectoryIdentity,
     pub(crate) locks: DirectoryIdentity,
     pub(crate) guard: DirectoryIdentity,
@@ -93,7 +101,7 @@ pub(crate) struct JournalScope {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PurgeStamp {
+pub(super) struct PurgeStamp {
     pub(crate) binding: PurgeBinding,
     pub(crate) state_root: DirectoryIdentity,
     pub(crate) directory: DirectoryIdentity,
@@ -102,7 +110,7 @@ pub(crate) struct PurgeStamp {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PurgePhase {
+pub(super) enum PurgePhase {
     Prepared,
     Completed,
 }
@@ -124,7 +132,7 @@ impl PurgePhase {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct JournalRecord {
+pub(super) struct JournalRecord {
     pub(crate) schema: u8,
     pub(crate) phase: PurgePhase,
     pub(crate) context: JournalScope,
@@ -132,13 +140,13 @@ pub(crate) struct JournalRecord {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) struct OpenCheckpoint {
+pub(super) struct OpenCheckpoint {
     pub(crate) file: File,
     pub(crate) record: JournalRecord,
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) struct HistoryScope {
+pub(super) struct HistoryScope {
     pub(crate) _guard: File,
     pub(crate) name: CString,
     pub(crate) state_root: File,
@@ -152,7 +160,7 @@ pub(crate) struct HistoryScope {
 /// A held kernel lock for an existing macOS lifecycle slot. Private
 /// fields prevent creating this authority from an arbitrary descriptor.
 #[cfg(target_os = "macos")]
-pub(crate) struct ExistingExclusiveLifecycleGuard {
+pub(super) struct ExistingExclusiveLifecycleGuard {
     machine: CString,
     lock_name: CString,
     root: File,
@@ -216,7 +224,7 @@ impl ExistingExclusiveLifecycleGuard {
 
 /// A read-only view anchored to a typed, still-held existing lifecycle lock.
 #[cfg(target_os = "macos")]
-pub(crate) struct BorrowedHistoryScope<'guard> {
+pub(super) struct BorrowedHistoryScope<'guard> {
     guard: &'guard ExistingExclusiveLifecycleGuard,
     _receipts: File,
     _scope: File,
@@ -396,7 +404,7 @@ impl HistoryScope {
 /// either record has survived a crash. False/Err are deliberately equivalent
 /// for the already-refused caller.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn has_retained_retirement(
+pub(super) fn has_retained_retirement(
     state_root: &Path,
     name: &str,
     generation: &str,
@@ -418,7 +426,7 @@ pub(crate) fn has_retained_retirement(
 /// Read-only preflight before spawn or purge effects. Callers must
 /// recheck the final marker under the lifecycle lock before committing.
 /// This snapshot is not authority to launch or clean up.
-pub(crate) fn require_no_pending_purge(
+pub(super) fn require_no_pending_purge(
     state_root: &Path,
     name: &str,
     allow_missing_locks: bool,
@@ -448,7 +456,7 @@ pub(crate) fn require_no_pending_purge(
 
 /// Inspect the exact leaf using the caller's verified locks-directory
 /// descriptor. No second lock is acquired and the marker is never opened.
-pub(crate) fn require_no_pending_in_locks(locks: &File, name: &str) -> io::Result<()> {
+pub(super) fn require_no_pending_in_locks(locks: &File, name: &str) -> io::Result<()> {
     crate::validate_name(&name.to_ascii_lowercase()).map_err(invalid_journal)?;
     let marker = CString::new(format!("{name}.purge-pending")).map_err(io::Error::other)?;
     let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -476,7 +484,7 @@ pub(crate) fn require_no_pending_in_locks(locks: &File, name: &str) -> io::Resul
 #[cfg(test)]
 mod pending_tests;
 
-pub(crate) fn private_directory(file: &File) -> io::Result<DirectoryIdentity> {
+pub(super) fn private_directory(file: &File) -> io::Result<DirectoryIdentity> {
     let metadata = file.metadata()?;
     if !metadata.is_dir()
         || metadata.uid() != unsafe { libc::geteuid() }
@@ -490,7 +498,7 @@ pub(crate) fn private_directory(file: &File) -> io::Result<DirectoryIdentity> {
 // Legacy lock-directory creation uses create_dir_all and may produce 0755
 // under an otherwise private, held state root. It must still be owned and
 // only its owner may mutate the namespace.
-pub(crate) fn owned_lock_directory(file: &File) -> io::Result<DirectoryIdentity> {
+pub(super) fn owned_lock_directory(file: &File) -> io::Result<DirectoryIdentity> {
     let metadata = file.metadata()?;
     if !metadata.is_dir()
         || metadata.uid() != unsafe { libc::geteuid() }
@@ -504,7 +512,7 @@ pub(crate) fn owned_lock_directory(file: &File) -> io::Result<DirectoryIdentity>
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn private_file(file: &File) -> io::Result<DirectoryIdentity> {
+pub(super) fn private_file(file: &File) -> io::Result<DirectoryIdentity> {
     let metadata = file.metadata()?;
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
@@ -518,11 +526,11 @@ pub(crate) fn private_file(file: &File) -> io::Result<DirectoryIdentity> {
     DirectoryIdentity::from_metadata(&metadata)
 }
 
-pub(crate) fn open_directory_at(parent: &File, name: &CStr) -> io::Result<File> {
+pub(super) fn open_directory_at(parent: &File, name: &CStr) -> io::Result<File> {
     open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
 }
 
-pub(crate) fn open_at(
+pub(super) fn open_at(
     parent: &File,
     component: &CStr,
     flags: libc::c_int,
@@ -536,6 +544,6 @@ pub(crate) fn open_at(
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-pub(crate) fn invalid_journal(message: impl std::fmt::Display) -> io::Error {
+pub(super) fn invalid_journal(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }

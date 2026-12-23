@@ -5,7 +5,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum ReceiptArtifact {
+// Consumed across the crate-root boundary from a non-exportable bin-crate
+// module tree; `clippy::redundant_pub_crate` cannot model that use.
+#[allow(clippy::redundant_pub_crate)]
+pub(super) enum ReceiptArtifact {
     Stop,
     ResumeReference,
 }
@@ -31,7 +34,10 @@ enum Stage {
 }
 
 #[derive(Debug)]
-pub(crate) struct PublicationError {
+// Consumed across the crate-root boundary from a non-exportable bin-crate
+// module tree; `clippy::redundant_pub_crate` cannot model that use.
+#[allow(clippy::redundant_pub_crate)]
+pub(super) struct PublicationError {
     artifact: ReceiptArtifact,
     stage: Stage,
     path: PathBuf,
@@ -73,7 +79,10 @@ impl fmt::Display for PublicationError {
 /// Per-instance writers already hold the runner's lifecycle lock on Unix.
 /// Keep the handles needed to sync the namespace from the leaf up to the
 /// existing state root, including directories just created by this writer.
-pub(crate) struct ReceiptStore {
+// Consumed across the crate-root boundary from a non-exportable bin-crate
+// module tree; `clippy::redundant_pub_crate` cannot model that use.
+#[allow(clippy::redundant_pub_crate)]
+pub(super) struct ReceiptStore {
     #[cfg(unix)]
     directories: Vec<(PathBuf, File)>,
 }

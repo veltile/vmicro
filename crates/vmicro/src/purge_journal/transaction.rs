@@ -347,6 +347,9 @@ impl LockedPurgeJournal {
     }
 }
 
+// Re-exported by `purge_journal` toward the crate root; `pub(crate)` is the
+// narrowest visibility that spans that chain.
+#[allow(clippy::redundant_pub_crate)]
 pub(crate) fn execute(
     state_dir: &Path,
     binding: &PurgeBinding,
@@ -362,11 +365,17 @@ pub(crate) fn execute(
     journal.release_completed(state_dir, binding)
 }
 
+// Re-exported by `purge_journal` toward the crate root; `pub(crate)` is the
+// narrowest visibility that spans that chain.
+#[allow(clippy::redundant_pub_crate)]
 pub(crate) fn retry(state_dir: &Path, binding: &PurgeBinding, flushed: bool) -> io::Result<()> {
     LockedPurgeJournal::lock(state_dir, &binding.name)?
         .continue_pending(state_dir, binding, flushed)
 }
 
+// Re-exported by `purge_journal` toward the crate root; `pub(crate)` is the
+// narrowest visibility that spans that chain.
+#[allow(clippy::redundant_pub_crate)]
 pub(crate) fn acknowledge_completed(
     state_dir: &Path,
     binding: &PurgeBinding,
@@ -399,6 +408,9 @@ pub(crate) fn acknowledge_completed(
     Ok(true)
 }
 
+// Re-exported by `purge_journal` toward the crate root; `pub(crate)` is the
+// narrowest visibility that spans that chain.
+#[allow(clippy::redundant_pub_crate)]
 pub(crate) fn recreation_evidence(
     state_dir: &Path,
     name: &str,
@@ -446,6 +458,9 @@ pub(crate) fn recreation_evidence(
 /// only whether the pointer's chain is journaled as completed, not whether
 /// the (necessarily live, currently stopping) instance slot may be
 /// reused. Read-only: nothing is created, modified, or removed.
+// Re-exported by `purge_journal` toward the crate root; `pub(crate)` is the
+// narrowest visibility that spans that chain.
+#[allow(clippy::redundant_pub_crate)]
 pub(crate) fn retirement_record_under_held_lifecycle_lock(
     state_dir: &Path,
     name: &str,

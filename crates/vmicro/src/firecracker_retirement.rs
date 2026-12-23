@@ -11,6 +11,9 @@ use std::{fs, path::PathBuf};
 /// history refuses it fail-closed: the retirement lockout must not be
 /// bypassable by omitting the owner, and the retained disk is reachable
 /// only through `resume`. A scope-free name bootstraps either way.
+// Consumed across the crate-root boundary from a non-exportable bin-crate
+// module tree; `clippy::redundant_pub_crate` cannot model that use.
+#[allow(clippy::redundant_pub_crate)]
 pub(super) fn admit_create(
     name: &str,
     owner: Option<&str>,
@@ -38,6 +41,9 @@ pub(super) fn admit_create(
     Ok(())
 }
 
+// Consumed across the crate-root boundary from a non-exportable bin-crate
+// module tree; `clippy::redundant_pub_crate` cannot model that use.
+#[allow(clippy::redundant_pub_crate)]
 pub(super) struct Proof {
     pub receipt: StopReceipt,
     directory: PathBuf,
@@ -45,7 +51,7 @@ pub(super) struct Proof {
 }
 
 impl Proof {
-    pub fn current(name: &str, paths: &ResolvedPaths) -> Result<Self, String> {
+    pub(super) fn current(name: &str, paths: &ResolvedPaths) -> Result<Self, String> {
         let directory = receipt_scope(name, paths)?.ok_or("missing receipt scope")?;
         let receipt =
             read_resume_receipt_ref(name, &directory, paths)?.ok_or("missing resume reference")?;
@@ -100,7 +106,7 @@ impl Proof {
         )
     }
 
-    pub fn matches(&self, target: &super::purge_guard::PurgeTarget<'_>) -> bool {
+    pub(super) fn matches(&self, target: &super::purge_guard::PurgeTarget<'_>) -> bool {
         self.receipt.name == target.name
             && self.receipt.generation.as_deref() == Some(target.generation)
             && self.receipt.attempt_id.as_deref() == target.attempt
@@ -108,7 +114,7 @@ impl Proof {
             && self.receipt.disk_id.as_deref() == target.disk_id
     }
 
-    pub fn prepare(
+    pub(super) fn prepare(
         target: &super::purge_guard::PurgeTarget<'_>,
         paths: &ResolvedPaths,
     ) -> Result<Option<Self>, String> {
@@ -136,7 +142,7 @@ impl Proof {
         matches!(fs::symlink_metadata(paths.state_dir.join(self.workspace())),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
     }
 
-    pub fn publish(&self, paths: &ResolvedPaths) -> Result<(), String> {
+    pub(super) fn publish(&self, paths: &ResolvedPaths) -> Result<(), String> {
         if !self.workspace_gone(paths)
             || !matches!(fs::symlink_metadata(paths.state_dir.join(&self.receipt.name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
             || Self::current(&self.receipt.name, paths)?.bytes != self.bytes
@@ -154,7 +160,7 @@ impl Proof {
             .map_err(|e| e.to_string())
     }
 
-    pub fn verified(name: &str, paths: &ResolvedPaths) -> Result<Self, String> {
+    pub(super) fn verified(name: &str, paths: &ResolvedPaths) -> Result<Self, String> {
         let proof = Self::current(name, paths)?;
         if !proof.workspace_gone(paths)
             || evidence_bytes(&proof.marker())?.as_ref() != Some(&proof.bytes)

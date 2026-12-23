@@ -28,6 +28,13 @@
 //! the guest console is NOT captured. Only the jailer's own preflight
 //! stderr survives, as `jailer.log` in the attempt directory.
 
+//! Bin-crate note: this module's items are consumed across the crate-root
+//! boundary (`main.rs`, and the integration-test `#[path]` includes) in a
+//! tree where no module is exportable, so cross-module items keep
+//! `pub(super)`/`pub(crate)` visibility. `clippy::redundant_pub_crate` cannot
+//! model that consumption and is allowed at this module boundary, once, with
+//! this justification; item-level visibility stays as narrow as it can be.
+#![allow(clippy::redundant_pub_crate)]
 // The private provider also holds planning helpers and fixture models that
 // are not referenced by the native binary yet. Keep their existing lint scope.
 #![allow(dead_code)]
@@ -42,28 +49,28 @@ const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// The jail-relative kernel path the VMM is configured with. The jailer
 /// chroots to the attempt's `root` directory, so the path is resolved
 /// inside the jail, and the staged hard link carries the same name.
-pub const JAIL_KERNEL_PATH: &str = "./vmlinux";
+pub(super) const JAIL_KERNEL_PATH: &str = "./vmlinux";
 /// The jail-relative read-only rootfs path (see [`JAIL_KERNEL_PATH`]).
-pub const JAIL_ROOTFS_PATH: &str = "./rootfs.ext4";
+pub(super) const JAIL_ROOTFS_PATH: &str = "./rootfs.ext4";
 /// The jail-relative writable workspace path (see [`JAIL_KERNEL_PATH`]).
-pub const JAIL_WORKSPACE_PATH: &str = "./workspace.img";
+pub(super) const JAIL_WORKSPACE_PATH: &str = "./workspace.img";
 /// The API socket path the jailer passes to the VMM (`--api-sock` after
 /// `--`), inside the chroot; the host-side path is `<jail_root>/run/api.sock`.
-pub const JAIL_API_SOCK: &str = "/run/api.sock";
+const JAIL_API_SOCK: &str = "/run/api.sock";
 /// The `uds_path` of `PUT /vsock` (the host→guest endpoint), inside the
 /// chroot; the host-side path is `<jail_root>/run/vsock.sock`.
-pub const JAIL_VSOCK_UDS: &str = "/run/vsock.sock";
+pub(super) const JAIL_VSOCK_UDS: &str = "/run/vsock.sock";
 
 #[cfg(unix)]
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ApiResponse {
+pub(super) struct ApiResponse {
     pub status: u16,
     pub fault_message: Option<String>,
     pub body: serde_json::Value,
 }
 
 /// Parse upstream `--version` output or `/version` JSON without touching the host.
-pub fn parse_version_output(output: &str) -> Option<String> {
+pub(super) fn parse_version_output(output: &str) -> Option<String> {
     let trimmed = output.trim();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
         return value
@@ -87,7 +94,7 @@ pub fn parse_version_output(output: &str) -> Option<String> {
 /// a regular-file stand-in still answers the open) AND the real open for
 /// read and write must succeed — the same probe the spawn path's
 /// `kvm_available` uses. Pure and table-tested.
-pub fn kvm_accessible_from_probe(
+pub(super) fn kvm_accessible_from_probe(
     is_character_device: bool,
     read_write_open_succeeded: bool,
 ) -> bool {
@@ -195,7 +202,7 @@ fn api_call(
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub struct FirecrackerLayout {
+pub(super) struct FirecrackerLayout {
     /// `<state>/<exec>/<jail id>/`: the per-attempt jail directory. It is
     /// never reused: a spawn refuses when it already exists.
     pub attempt_dir: PathBuf,
@@ -217,7 +224,7 @@ pub struct FirecrackerLayout {
 /// name (normally installed as `firecracker`). A path without a usable
 /// final component is refused — it could never name the jailer's
 /// `<chroot-base-dir>/<exec file name>/` directory.
-pub fn exec_file_name(executable: &Path) -> Result<String, &'static str> {
+pub(super) fn exec_file_name(executable: &Path) -> Result<String, &'static str> {
     let name = executable.file_name().ok_or("invalid_firecracker_layout")?;
     valid_exec_file_name(name.to_str().ok_or("invalid_firecracker_layout")?).map(str::to_owned)
 }
@@ -235,7 +242,7 @@ fn valid_exec_file_name(name: &str) -> Result<&str, &'static str> {
 /// `--chroot-base-dir <base>`: exactly 16 LOWERCASE hex digits, derived by
 /// the caller from the whole 32-hex-digit attempt id (`jail_short_id` in
 /// the supervisor), so two attempt ids sharing a prefix never share a jail.
-pub fn firecracker_layout(
+pub(super) fn firecracker_layout(
     verified_base: &Path,
     resolved_executable_name: &str,
     jail_id: &str,
@@ -279,7 +286,7 @@ pub fn firecracker_layout(
 /// A jail directory is never reused: a spawn with an attempt id whose jail
 /// directory already exists refuses before any staging effect.
 #[cfg(unix)]
-pub fn refuse_existing_jail(attempt_dir: &Path) -> Result<(), String> {
+fn refuse_existing_jail(attempt_dir: &Path) -> Result<(), String> {
     if std::fs::symlink_metadata(attempt_dir).is_ok() {
         return Err(format!(
             "firecracker_jail_already_exists: {}",
@@ -297,7 +304,7 @@ pub fn refuse_existing_jail(attempt_dir: &Path) -> Result<(), String> {
 /// a `purge` — and a verified `resume` retiring its previous attempts —
 /// must remove beyond the generic instance files.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProviderArtifacts {
+pub(super) struct ProviderArtifacts {
     /// Every jail entry `<exec file name>/<jail id>` that may hold a
     /// live VMM for this instance, in manifest order.
     pub jails: Vec<String>,
@@ -332,7 +339,7 @@ fn parse_jail_entry(entry: &str, state: &Path) -> Result<PathBuf, String> {
 impl ProviderArtifacts {
     /// The jail DIRECTORIES under `state`, in manifest order — what a
     /// purge and a verified resume sweep and remove.
-    pub fn jail_dirs(&self, state: &Path) -> Vec<PathBuf> {
+    pub(super) fn jail_dirs(&self, state: &Path) -> Vec<PathBuf> {
         self.jails.iter().map(|jail| state.join(jail)).collect()
     }
 
@@ -344,7 +351,11 @@ impl ProviderArtifacts {
     /// exactly
     /// `workspace-<name>-<generation: up to 64 lowercase hex digits>.ext4`;
     /// unknown fields and trailing bytes are errors.
-    pub fn parse(bytes: &[u8], state: &Path, name: &str) -> Result<ProviderArtifacts, String> {
+    pub(super) fn parse(
+        bytes: &[u8],
+        state: &Path,
+        name: &str,
+    ) -> Result<ProviderArtifacts, String> {
         let text = std::str::from_utf8(bytes)
             .map_err(|error| format!("invalid provider.json: {error}"))?;
         let value: serde_json::Value = serde_json::from_str(text)
@@ -417,11 +428,7 @@ impl ProviderArtifacts {
 /// Every jail entry is validated with the same rule the parser applies,
 /// so a manifest this function wrote always parses.
 #[cfg(unix)]
-pub fn write_provider_manifest(
-    path: &Path,
-    jails: &[String],
-    workspace: &str,
-) -> Result<(), String> {
+fn write_provider_manifest(path: &Path, jails: &[String], workspace: &str) -> Result<(), String> {
     if jails.is_empty() {
         return Err("invalid provider.json: jails must be a non-empty list".into());
     }
@@ -443,7 +450,7 @@ pub fn write_provider_manifest(
 /// through the two-jail window, every jail that may hold a live VMM
 /// stays named. Pure and table-tested; the Linux spawn applies it
 /// verbatim.
-pub fn resume_manifest_entries(
+fn resume_manifest_entries(
     previous: Option<&ProviderArtifacts>,
     exec: &str,
     jail_id: &str,
@@ -462,7 +469,7 @@ pub fn resume_manifest_entries(
 /// complete (still live, or its removal failed) — a leftover stays
 /// named, so a later purge still sees it. Pure and table-tested; the
 /// Linux retire applies it verbatim.
-pub fn retired_manifest_entries(this_jail: String, unretired: Vec<String>) -> Vec<String> {
+fn retired_manifest_entries(this_jail: String, unretired: Vec<String>) -> Vec<String> {
     let mut entries = vec![this_jail];
     entries.extend(unretired);
     entries
@@ -479,7 +486,7 @@ pub fn retired_manifest_entries(this_jail: String, unretired: Vec<String>) -> Ve
 /// so nothing blocks here; the jail directory removal below still
 /// proves the footprint gone or fails.
 #[cfg(unix)]
-pub fn refuse_jail_in_use(jails: &[PathBuf]) -> Result<(), String> {
+pub(super) fn refuse_jail_in_use(jails: &[PathBuf]) -> Result<(), String> {
     // Without /proc (a non-Linux host) no Firecracker jail can be running,
     // so nothing can block here.
     #[cfg(not(target_os = "linux"))]
@@ -502,13 +509,13 @@ pub fn refuse_jail_in_use(jails: &[PathBuf]) -> Result<(), String> {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Eq, PartialEq)]
-pub struct WorkspaceIdentity {
+pub(super) struct WorkspaceIdentity {
     pub disk_id: String,
     pub digest: String,
 }
 
 /// Creates and formats a workspace exactly once, then publishes its identity.
-pub fn create_workspace_disk(
+pub(super) fn create_workspace_disk(
     path: &Path,
     metadata: &Path,
     identity: &WorkspaceIdentity,
@@ -539,7 +546,7 @@ pub fn create_workspace_disk(
 }
 
 /// Verifies identity before opening an existing disk, without modifying it.
-pub fn open_workspace_disk(
+pub(super) fn open_workspace_disk(
     path: &Path,
     metadata: &Path,
     expected: &WorkspaceIdentity,
@@ -559,13 +566,13 @@ pub fn open_workspace_disk(
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub enum Evidence<T> {
+pub(super) enum Evidence<T> {
     Known(T),
     Unknown(&'static str),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub struct HostReport {
+struct HostReport {
     pub kvm_accessible: Evidence<bool>,
     pub vmm_version: Evidence<String>,
     pub jailer_version: Evidence<String>,
@@ -573,7 +580,7 @@ pub struct HostReport {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub struct ProviderHandle {
+struct ProviderHandle {
     pub api_socket: PathBuf,
     pub jail_root: PathBuf,
     pub attempt_id: String,
@@ -581,13 +588,13 @@ pub struct ProviderHandle {
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-pub enum ProviderResult<T> {
+pub(super) enum ProviderResult<T> {
     Confirmed(T),
     Unknown(&'static str),
     Refused(&'static str),
 }
 
-pub fn preflight_report(
+fn preflight_report(
     kvm_accessible: Option<bool>,
     vmm_version: Option<String>,
     jailer_version: Option<String>,
@@ -625,7 +632,7 @@ pub fn preflight_report(
 
 /// Compares the observed API VMM version with the jailer version and optional
 /// release pin. Missing evidence is refused by callers before launch.
-pub fn compare_provider_versions(
+pub(super) fn compare_provider_versions(
     vmm: &str,
     jailer: &str,
     expected: Option<&str>,
@@ -645,7 +652,7 @@ pub fn compare_provider_versions(
     Ok(())
 }
 
-pub fn stop_provider(
+pub(super) fn stop_provider(
     binding: crate::lifecycle::Binding<'_>,
     runtime: crate::lifecycle::Runtime,
     receipt: crate::lifecycle::ReceiptState<'_>,
@@ -667,7 +674,7 @@ pub fn stop_provider(
 /// pid is proven with the API socket's peer credentials
 /// ([`identity_verdict`]), never guessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VmmIdentity {
+pub(super) struct VmmIdentity {
     pub pid: u32,
     pub proc_start: u64,
 }
@@ -680,7 +687,7 @@ pub struct VmmIdentity {
 /// in two different inode spaces. A filesystem `stat` cannot establish
 /// the identity of the socket peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PeerCred {
+pub(super) struct PeerCred {
     pub pid: u32,
     pub uid: u32,
     pub gid: u32,
@@ -695,7 +702,7 @@ pub struct PeerCred {
 /// fails in: identity first, then the /proc cross-checks. The typed
 /// error stays `firecracker-vmm-identity-unknown: <reason>` (the caller
 /// prefixes it); every branch fails closed. Pure and table-tested.
-pub fn identity_verdict(
+pub(super) fn identity_verdict(
     peer: std::io::Result<PeerCred>,
     start_ticks: Option<u64>,
     root: RootLinkClass,
@@ -734,7 +741,7 @@ pub fn identity_verdict(
 
 /// Observation of the per-attempt Firecracker API socket during teardown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApiProbe {
+pub(super) enum ApiProbe {
     /// Nothing answers: the socket file is gone or nothing listens behind it.
     Silent,
     /// The API socket still accepts connections — the VMM is still serving.
@@ -746,7 +753,7 @@ pub enum ApiProbe {
 /// Positive terminal evidence for a confirmed teardown of this provider:
 /// the recorded process is provably gone AND the per-attempt API socket
 /// provably no longer answers. Anything less is a refusal, never a stop.
-pub fn terminal_stop_evidence(pid_gone: bool, api: ApiProbe) -> Result<(), &'static str> {
+pub(super) fn terminal_stop_evidence(pid_gone: bool, api: ApiProbe) -> Result<(), &'static str> {
     if !pid_gone {
         return Err("vmm_process_still_alive");
     }
@@ -760,14 +767,14 @@ pub fn terminal_stop_evidence(pid_gone: bool, api: ApiProbe) -> Result<(), &'sta
 /// Field 22 of `/proc/<pid>/stat` (process start time in clock ticks),
 /// parsed after the comm field so a `)` inside the process name cannot
 /// shift the columns. Identical to `crate::process_start_token` on Linux.
-pub fn start_ticks_from_stat(stat: &str) -> Option<u64> {
+pub(super) fn start_ticks_from_stat(stat: &str) -> Option<u64> {
     let end = stat.rfind(')')?;
     stat[end + 2..].split_whitespace().nth(19)?.parse().ok()
 }
 
 /// The single-character process state (field 3 of `/proc/<pid>/stat`),
 /// parsed after the comm field for the same reason.
-pub fn process_state_from_stat(stat: &str) -> Option<char> {
+pub(super) fn process_state_from_stat(stat: &str) -> Option<char> {
     let end = stat.rfind(')')?;
     stat[end + 2..].chars().next()
 }
@@ -777,7 +784,7 @@ pub fn process_state_from_stat(stat: &str) -> Option<char> {
 /// directory name the spawn used (the configured binary's file name) and
 /// `jail_id` is the spawn's jail id (the supervisor re-derives it from the
 /// recorded attempt id with `jail_short_id`).
-pub fn api_socket_path(
+pub(super) fn api_socket_path(
     base: &Path,
     exec_file_name: &str,
     jail_id: &str,
@@ -808,7 +815,10 @@ mod proc_identity {
     /// socket file, or a socket file with no listener behind it, means
     /// nothing answers; an unexpected probe error is evidence absent.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn probe_api_socket(path: &Path) -> ApiProbe {
+    // Re-exported by `firecracker` toward the crate root; `pub(crate)` is
+    // the narrowest visibility that spans that chain.
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) fn probe_api_socket(path: &Path) -> ApiProbe {
         use std::os::unix::net::UnixStream;
         match UnixStream::connect(path) {
             Ok(_) => ApiProbe::Answering,
@@ -870,6 +880,9 @@ mod proc_identity {
     /// Every failure is the typed `firecracker-vmm-identity-unknown:
     /// <reason>`: spawn fails closed instead of recording a guess.
     #[cfg(target_os = "linux")]
+    // Re-exported by `firecracker` toward the crate root; `pub(crate)` is
+    // the narrowest visibility that spans that chain (Linux-only path).
+    #[allow(clippy::redundant_pub_crate)]
     pub fn resolve_vmm_identity(
         api_socket: &Path,
         jail_root: &Path,
@@ -925,6 +938,9 @@ mod proc_identity {
     /// zombie state) locally so this module also compiles inside the
     /// fixture-test crate, which has no binary-crate items.
     #[cfg(target_os = "linux")]
+    // Re-exported by `firecracker` toward the crate root; `pub(crate)` is
+    // the narrowest visibility that spans that chain (Linux-only path).
+    #[allow(clippy::redundant_pub_crate)]
     pub fn terminate_vmm(pid: u32) -> bool {
         fn confirmed_dead(pid: i32) -> bool {
             // SAFETY: kill takes a pid and a signal number.
@@ -951,12 +967,12 @@ mod proc_identity {
     }
 }
 #[cfg(any(target_os = "linux", test))]
-pub use proc_identity::probe_api_socket;
+pub(super) use proc_identity::probe_api_socket;
 #[cfg(target_os = "linux")]
-pub use proc_identity::{resolve_vmm_identity, terminate_vmm};
+pub(super) use proc_identity::{resolve_vmm_identity, terminate_vmm};
 
 #[allow(clippy::too_many_arguments)]
-pub fn config_json(
+pub(super) fn config_json(
     kernel: &Path,
     rootfs: &Path,
     workspace: &Path,
@@ -981,7 +997,7 @@ pub fn config_json(
 /// host-initiated vsock connections (`--vsock-listen`, default port 1024).
 /// `i8042.noaux` is an x86 parameter; the lab boot log shows no rejection
 /// on aarch64 and Linux ignores unknown parameters, so it stays on both.
-pub fn guest_boot_args(arch: &str) -> Result<&'static str, &'static str> {
+pub(super) fn guest_boot_args(arch: &str) -> Result<&'static str, &'static str> {
     match arch {
         "aarch64" => Ok(
             "console=ttyAMA0 reboot=k panic=1 pci=off i8042.noaux quiet init=/vmagent \
@@ -1000,7 +1016,7 @@ pub fn guest_boot_args(arch: &str) -> Result<&'static str, &'static str> {
 /// the staged `./vmlinux`, `./rootfs.ext4`, and `./workspace.img`, and the
 /// vsock endpoint `/run/vsock.sock` inside the jail.
 #[cfg(unix)]
-pub fn configure_and_start(
+pub(super) fn configure_and_start(
     api_socket: &Path,
     spec: &SpawnSpec,
     boot_args: &str,
@@ -1035,7 +1051,7 @@ pub fn configure_and_start(
 }
 
 #[cfg(unix)]
-pub fn stop_api(api_socket: &Path) -> Result<ApiResponse, String> {
+pub(super) fn stop_api(api_socket: &Path) -> Result<ApiResponse, String> {
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(api_socket)
         .map_err(|e| format!("cannot connect Firecracker API: {e}"))?;
@@ -1047,7 +1063,7 @@ pub fn stop_api(api_socket: &Path) -> Result<ApiResponse, String> {
 }
 
 #[cfg(unix)]
-pub fn api_get(api_socket: &Path, path: &str) -> Result<ApiResponse, String> {
+pub(super) fn api_get(api_socket: &Path, path: &str) -> Result<ApiResponse, String> {
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(api_socket)
         .map_err(|e| format!("cannot connect Firecracker API: {e}"))?;
@@ -1058,7 +1074,7 @@ pub fn api_get(api_socket: &Path, path: &str) -> Result<ApiResponse, String> {
 /// consumer. This is a plain byte relay; it does not speak Firecracker's
 /// host-initiated vsock packet protocol.
 #[cfg(unix)]
-pub fn relay_guest_connections(
+pub(super) fn relay_guest_connections(
     listener: std::os::unix::net::UnixListener,
     upstream: PathBuf,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1090,7 +1106,7 @@ pub fn relay_guest_connections(
 }
 
 #[derive(Debug, Clone)]
-pub struct SpawnSpec {
+pub(super) struct SpawnSpec {
     pub name: String,
     /// Isolates the working files (workspace disk, jail, vsock socket) of
     /// different generations of one instance name.
@@ -1123,7 +1139,7 @@ pub struct SpawnSpec {
 /// released jailer accepts it (v1.19.0, the newest release, exits on the
 /// argument), so the daemonize sends the VMM's own stdio to `/dev/null`
 /// and the guest console is NOT captured.
-pub fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> Vec<String> {
+fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> Vec<String> {
     vec![
         "--chroot-base-dir".into(),
         chroot.display().to_string(),
@@ -1149,27 +1165,27 @@ pub fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> 
 /// jailer's identity drop; `CAP_SYS_CHROOT` covers the jailer's
 /// `chroot(2)`. The jail's `dev/kvm` node needs no capability here: the
 /// jailer creates it inside the jail itself.
-pub const CAP_CHOWN: u32 = 0;
-pub const CAP_KILL: u32 = 5;
-pub const CAP_SETGID: u32 = 6;
-pub const CAP_SETUID: u32 = 7;
-pub const CAP_SYS_CHROOT: u32 = 18;
+const CAP_CHOWN: u32 = 0;
+const CAP_KILL: u32 = 5;
+const CAP_SETGID: u32 = 6;
+const CAP_SETUID: u32 = 7;
+const CAP_SYS_CHROOT: u32 = 18;
 
 /// Whether a caller may `chown`: root, or an explicit `CAP_CHOWN` in the
 /// effective set. An absent capability mask assumes nothing.
-pub fn can_chown(caller_euid: u32, effective_capabilities: Option<u64>) -> bool {
+fn can_chown(caller_euid: u32, effective_capabilities: Option<u64>) -> bool {
     caller_euid == 0 || capability_bit_set(effective_capabilities, CAP_CHOWN)
 }
 
 /// Whether `bit` is set in the effective capability mask (`None` means no
 /// mask was readable, so no capability is assumed).
-pub fn capability_bit_set(capabilities: Option<u64>, bit: u32) -> bool {
+fn capability_bit_set(capabilities: Option<u64>, bit: u32) -> bool {
     bit < 64 && capabilities.is_some_and(|caps| caps & (1u64 << bit) != 0)
 }
 
 /// The `CapEff:` hex mask from a `/proc/self/status` text. An absent or
 /// malformed line yields `None` — no capability is then assumed.
-pub fn parse_cap_eff(status: &str) -> Option<u64> {
+fn parse_cap_eff(status: &str) -> Option<u64> {
     status.lines().find_map(|line| {
         let value = line.strip_prefix("CapEff:")?.trim();
         u64::from_str_radix(value, 16).ok()
@@ -1181,12 +1197,12 @@ pub fn parse_cap_eff(status: &str) -> Option<u64> {
 /// jail identity; an unprivileged caller whose own uid already is the VMM
 /// uid needs nothing; anything else refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceOwnership {
+pub(super) enum WorkspaceOwnership {
     Chown,
     Unchanged,
 }
 
-pub fn workspace_ownership_decision(
+fn workspace_ownership_decision(
     caller_can_chown: bool,
     caller_uid: u32,
     fc_uid: u32,
@@ -1232,7 +1248,7 @@ fn required_jail_capabilities(caller_euid: u32, fc_uid: u32) -> Vec<(u32, &'stat
 /// anyone else needs the full capability set an unprivileged jailed spawn
 /// consumes. An absent or unreadable capability mask means no capability
 /// (fail closed). The refusal names what is missing.
-pub fn jail_privilege_decision(
+fn jail_privilege_decision(
     caller_euid: u32,
     effective_capabilities: Option<u64>,
     fc_uid: u32,
@@ -1264,13 +1280,13 @@ pub fn jail_privilege_decision(
 /// `(fc_uid, fc_gid)` — the jailer drops to that pair, and no
 /// supplementary group survives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccessCheck {
+enum AccessCheck {
     Read,
     Write,
     Execute,
 }
 
-pub fn access_as(
+fn access_as(
     uid: u32,
     gid: u32,
     file_uid: u32,
@@ -1312,7 +1328,7 @@ fn set_file_mode(path: &Path, mode: u32) -> Result<(), String> {
 /// goes through the failure guard instead of leaving the state root
 /// bricked with an attempt directory every retry refuses on.
 #[cfg(unix)]
-pub fn create_attempt_dir_exclusively(
+pub(super) fn create_attempt_dir_exclusively(
     layout: &FirecrackerLayout,
     created: &mut CreatedArtifacts,
 ) -> Result<(), String> {
@@ -1354,7 +1370,7 @@ pub fn create_attempt_dir_exclusively(
 /// [`create_attempt_dir_exclusively`], inside the guard: an error here
 /// cleans the attempt directory it finds recorded.
 #[cfg(unix)]
-pub fn prepare_jail_skeleton(layout: &FirecrackerLayout) -> Result<(), String> {
+pub(super) fn prepare_jail_skeleton(layout: &FirecrackerLayout) -> Result<(), String> {
     set_file_mode(&layout.attempt_dir, 0o755)?;
     for dir in [layout.jail_root.clone(), layout.jail_root.join("run")] {
         std::fs::create_dir_all(&dir)
@@ -1419,7 +1435,7 @@ fn bundle_readable_by(path: &Path, fc_uid: u32, fc_gid: u32, what: &str) -> Resu
 /// refused, never overwritten (the exclusive attempt directory makes this
 /// impossible in `spawn`, but the function itself must not overwrite).
 #[cfg(unix)]
-pub fn copy_verified(
+fn copy_verified(
     source: &Path,
     staged: &Path,
     file_digest: &dyn Fn(&Path) -> Result<String, String>,
@@ -1462,7 +1478,7 @@ pub fn copy_verified(
 /// `image add` publishes objects at 0644), and only the copy branch sets
 /// 0644 on its own new inode.
 #[cfg(unix)]
-pub fn stage_bundle_asset(
+pub(super) fn stage_bundle_asset(
     source: &Path,
     staged: &Path,
     file_digest: &dyn Fn(&Path) -> Result<String, String>,
@@ -1486,7 +1502,7 @@ pub fn stage_bundle_asset(
 /// workspace lives on the same filesystem by construction, so a failed
 /// link refuses the spawn instead of silently copying a live disk.
 #[cfg(unix)]
-pub fn stage_workspace_disk(workspace: &Path, staged: &Path) -> Result<(), String> {
+pub(super) fn stage_workspace_disk(workspace: &Path, staged: &Path) -> Result<(), String> {
     std::fs::hard_link(workspace, staged).map_err(|error| {
         format!(
             "cannot link workspace {} into the jail as {}: {error}",
@@ -1499,7 +1515,7 @@ pub fn stage_workspace_disk(workspace: &Path, staged: &Path) -> Result<(), Strin
 /// Apply the ownership decision to the workspace disk itself and set its
 /// staged mode 0600.
 #[cfg(unix)]
-pub fn apply_workspace_ownership(
+pub(super) fn apply_workspace_ownership(
     workspace: &Path,
     decision: WorkspaceOwnership,
     fc_uid: u32,
@@ -1518,7 +1534,7 @@ pub fn apply_workspace_ownership(
 
 /// The kvm minor number from a `/proc/misc` text (`<minor> kvm` lines).
 #[cfg(any(target_os = "linux", test))]
-pub fn kvm_minor_from_proc_misc(table: &str) -> Option<u32> {
+fn kvm_minor_from_proc_misc(table: &str) -> Option<u32> {
     table.lines().find_map(|line| {
         let (minor, name) = line.trim().split_once(' ')?;
         if name != "kvm" {
@@ -1532,7 +1548,7 @@ pub fn kvm_minor_from_proc_misc(table: &str) -> Option<u32> {
 /// [`jail_kvm_verdict`]. A symlink is carried as itself, never resolved —
 /// the verification refuses one outright.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JailKvmStat {
+struct JailKvmStat {
     pub character_device: bool,
     pub symbolic_link: bool,
     pub uid: u32,
@@ -1547,7 +1563,7 @@ pub struct JailKvmStat {
 /// finished, that the node is a character device (never a regular file,
 /// never a symlink) the VMM identity can read and write by mode bits
 /// ([`access_as`]). The refusal names what was found.
-pub fn jail_kvm_verdict(stat: Option<JailKvmStat>, fc_uid: u32, fc_gid: u32) -> Result<(), String> {
+fn jail_kvm_verdict(stat: Option<JailKvmStat>, fc_uid: u32, fc_gid: u32) -> Result<(), String> {
     let Some(stat) = stat else {
         return Err("nothing (no dev/kvm in the jail)".into());
     };
@@ -1639,7 +1655,7 @@ fn verify_access_as(
 /// and write the workspace. Anything else refuses the spawn before the
 /// jailer starts — the VMM would otherwise die mid-boot with no record.
 #[cfg(unix)]
-pub fn verify_stage_access(
+pub(super) fn verify_stage_access(
     layout: &FirecrackerLayout,
     fc_uid: u32,
     fc_gid: u32,
@@ -1698,16 +1714,16 @@ fn effective_capabilities() -> Option<u64> {
         .and_then(|status| parse_cap_eff(&status))
 }
 
-pub fn boot_json(kernel: &Path, boot_args: &str) -> serde_json::Value {
+pub(super) fn boot_json(kernel: &Path, boot_args: &str) -> serde_json::Value {
     serde_json::json!({"kernel_image_path":kernel,"boot_args":boot_args})
 }
-pub fn machine_json(cpu: u32, memory: u32) -> serde_json::Value {
+fn machine_json(cpu: u32, memory: u32) -> serde_json::Value {
     serde_json::json!({"vcpu_count":cpu,"mem_size_mib":memory})
 }
-pub fn drive_json(path: &Path, read_only: bool) -> serde_json::Value {
+pub(super) fn drive_json(path: &Path, read_only: bool) -> serde_json::Value {
     serde_json::json!({"drive_id":if read_only {"rootfs"} else {"workspace"},"path_on_host":path,"is_root_device":read_only,"is_read_only":read_only})
 }
-pub fn vsock_json(cid: u32, path: &Path) -> serde_json::Value {
+pub(super) fn vsock_json(cid: u32, path: &Path) -> serde_json::Value {
     serde_json::json!({"guest_cid":cid,"uds_path":path})
 }
 
@@ -1715,19 +1731,19 @@ pub fn vsock_json(cid: u32, path: &Path) -> serde_json::Value {
 /// dialed. Not an allocator: new CIDs come only from `allocate_cid`; this
 /// reservation keeps a new allocation from colliding with a still-running
 /// legacy VM.
-pub fn cid_for(name: &str) -> u32 {
+pub(super) fn cid_for(name: &str) -> u32 {
     3 + name.bytes().fold(2_166_136_261u32, |h, b| {
         (h ^ u32::from(b)).wrapping_mul(16_777_619)
     }) % 29
 }
 
 /// The lowest guest vsock CID; 0 is invalid and 2 is the host.
-pub const FIRST_GUEST_CID: u32 = 3;
+pub(super) const FIRST_GUEST_CID: u32 = 3;
 
 /// D6: the smallest guest vsock CID not in `used`. The supervisor calls
 /// this under the lifecycle lock and persists the value in the instance
 /// record; the dialer reads it back from the record.
-pub fn allocate_cid(used: impl IntoIterator<Item = u32>) -> u32 {
+pub(super) fn allocate_cid(used: impl IntoIterator<Item = u32>) -> u32 {
     let used: std::collections::BTreeSet<u32> = used.into_iter().collect();
     // The guest CID space cannot be exhausted by real state (each record
     // costs far more than one byte), so the fallback is unreachable.
@@ -1742,7 +1758,9 @@ pub fn allocate_cid(used: impl IntoIterator<Item = u32>) -> u32 {
 /// still-running legacy VM. An unreadable or invalid record refuses the
 /// scan — a hidden collision is never acceptable.
 #[cfg(any(target_os = "linux", test))]
-pub fn scan_used_vsock_cids(state: &Path) -> Result<std::collections::BTreeSet<u32>, String> {
+pub(super) fn scan_used_vsock_cids(
+    state: &Path,
+) -> Result<std::collections::BTreeSet<u32>, String> {
     let mut used = std::collections::BTreeSet::new();
     let entries = std::fs::read_dir(state).map_err(|e| format!("cannot scan state root: {e}"))?;
     for entry in entries.flatten() {
@@ -1796,14 +1814,14 @@ pub fn resolve_executable(path: &Path, label: &str) -> Result<PathBuf, String> {
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone)]
-pub struct LaunchTools {
+pub(super) struct LaunchTools {
     pub firecracker: PathBuf,
     pub jailer: PathBuf,
     pub mkfs: PathBuf,
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub fn resolve_launch_tools(
+pub(super) fn resolve_launch_tools(
     firecracker: &Path,
     jailer: &Path,
     mkfs: &Path,
@@ -1822,7 +1840,7 @@ pub fn resolve_launch_tools(
 /// the attempt when a LATER supervisor step — the instance directory,
 /// the record write, the identity re-verification — fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpawnedVmm {
+struct SpawnedVmm {
     pub pid: u32,
     pub proc_start: u64,
     pub vsock_socket: PathBuf,
@@ -1840,7 +1858,7 @@ pub struct SpawnedVmm {
 /// exactly these artifacts — never anything the caller, an operator, or
 /// another attempt owned.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct CreatedArtifacts {
+pub(super) struct CreatedArtifacts {
     /// The per-attempt jail directory (created exclusively by this spawn).
     pub attempt_dir: Option<PathBuf>,
     /// The generation-suffixed workspace disk (`create` only: `resume`
@@ -1862,7 +1880,7 @@ pub struct CreatedArtifacts {
 /// and is removed recursively). A `resume` plans ONLY the attempt
 /// directory: its workspace, disk identity, and instance directory
 /// existed before the spawn and are never removed on failure.
-pub fn failed_spawn_cleanup_plan(intent: &str, created: &CreatedArtifacts) -> Vec<PathBuf> {
+fn failed_spawn_cleanup_plan(intent: &str, created: &CreatedArtifacts) -> Vec<PathBuf> {
     let mut plan = Vec::new();
     if intent == "create" {
         for path in [
@@ -1892,7 +1910,7 @@ pub fn failed_spawn_cleanup_plan(intent: &str, created: &CreatedArtifacts) -> Ve
 /// readlink string, which renders `/` for a jailer-launched VMM on
 /// this lab's kernel while the VMM's root directory IS the jail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RootLinkClass {
+pub(super) enum RootLinkClass {
     InJail,
     Outside,
     Gone,
@@ -1908,7 +1926,7 @@ pub enum RootLinkClass {
 /// inode 646 == 646), so the identity checks compare these ids and
 /// never path strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DirectoryId {
+struct DirectoryId {
     pub dev: u64,
     pub ino: u64,
 }
@@ -1946,7 +1964,7 @@ fn proc_root_id(pid: u32) -> std::io::Result<DirectoryId> {
 /// directory IS the jail (r3l4 boots 2/2b/2c): a string comparison
 /// could never hold there, while a plain chroot's full-path rendering
 /// proves nothing about a re-rooted VMM.
-pub fn classify_root(
+fn classify_root(
     stat_of_proc_root: std::io::Result<DirectoryId>,
     jail: DirectoryId,
 ) -> RootLinkClass {
@@ -1963,7 +1981,7 @@ pub fn classify_root(
 /// sweep could not decide (a process that cannot be read, or a jail root
 /// that cannot be resolved).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SweepVerdict {
+enum SweepVerdict {
     Empty,
     Occupied {
         pid: Option<u32>,
@@ -1979,20 +1997,20 @@ pub enum SweepVerdict {
 /// non-root caller whose /proc listing may hide other users' processes
 /// entirely (a `hidepid` mount — invisible, not unreadable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeepReason {
+pub(super) enum KeepReason {
     Unreadable,
     Invisible,
 }
 
 /// The reason a non-root sweep cannot prove a jail empty (J4), rendered
 /// verbatim in the kept-jail texts.
-pub const INVISIBLE_PROCESSES_REASON: &str =
+pub(super) const INVISIBLE_PROCESSES_REASON: &str =
     "the caller is not root; other users' processes may be invisible";
 
 /// Whether a failed spawn removes its artifacts (the retry property) or
 /// keeps the jail and names what could not be provably stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GuardDecision {
+pub(super) enum GuardDecision {
     Remove,
     Keep {
         pid: Option<u32>,
@@ -2006,7 +2024,7 @@ pub enum GuardDecision {
 /// proves the jail empty. Anything else keeps the jail (fail closed) and
 /// names the pid when one is known; a missing sweep verdict after the
 /// jailer started proves nothing and keeps the jail.
-pub fn guard_verdict(jailer_started: bool, sweep: Option<SweepVerdict>) -> GuardDecision {
+fn guard_verdict(jailer_started: bool, sweep: Option<SweepVerdict>) -> GuardDecision {
     match (jailer_started, sweep) {
         (false, _) => GuardDecision::Remove,
         (true, Some(SweepVerdict::Empty)) => GuardDecision::Remove,
@@ -2027,7 +2045,7 @@ pub fn guard_verdict(jailer_started: bool, sweep: Option<SweepVerdict>) -> Guard
 /// The subject a kept-jail message names: the pid that could not be
 /// provably stopped, "an unreadable process" when the sweep could not
 /// name one, or the non-root visibility reason ([`KeepReason::Invisible`]).
-pub fn kept_jail_reason_text(pid: Option<u32>, reason: KeepReason) -> String {
+fn kept_jail_reason_text(pid: Option<u32>, reason: KeepReason) -> String {
     match (pid, reason) {
         (Some(pid), _) => format!("{pid} could not be provably stopped"),
         (None, KeepReason::Unreadable) => {
@@ -2040,7 +2058,7 @@ pub fn kept_jail_reason_text(pid: Option<u32>, reason: KeepReason) -> String {
 /// The text a kept-jail error ends with: the pid that could not be
 /// provably stopped, "an unreadable process" when the sweep could not
 /// name one, or the non-root visibility reason.
-pub fn kept_jail_text(jail: &Path, pid: Option<u32>, reason: KeepReason) -> String {
+fn kept_jail_text(jail: &Path, pid: Option<u32>, reason: KeepReason) -> String {
     format!(
         "; the jail {} was kept: {}",
         jail.display(),
@@ -2062,7 +2080,7 @@ const INSTANCE_REGISTRY_FILE: &str = "instance.conf";
 /// named, as before.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InstanceDirLeftover {
+enum InstanceDirLeftover {
     KeepSilently,
     Name,
 }
@@ -2078,7 +2096,7 @@ pub enum InstanceDirLeftover {
 /// file (a symlink or directory under that name) — is named, as before.
 /// Pure and table-tested.
 #[cfg(unix)]
-pub fn instance_dir_leftover_verdict(entries: &[std::ffi::OsString]) -> InstanceDirLeftover {
+fn instance_dir_leftover_verdict(entries: &[std::ffi::OsString]) -> InstanceDirLeftover {
     if entries.is_empty() {
         InstanceDirLeftover::KeepSilently
     } else {
@@ -2126,7 +2144,7 @@ fn unaccepted_instance_dir_leftovers(dir: &Path) -> Vec<std::ffi::OsString> {
 /// counts as removed. Every other failure is NAMED in the returned list
 /// so the guard's error can report it — nothing here is fatal.
 #[cfg(unix)]
-pub fn remove_created_artifacts(plan: &[PathBuf], attempt_dir: Option<&Path>) -> Vec<String> {
+fn remove_created_artifacts(plan: &[PathBuf], attempt_dir: Option<&Path>) -> Vec<String> {
     let mut failures = Vec::new();
     for path in plan {
         let exists = match std::fs::symlink_metadata(path) {
@@ -2218,9 +2236,7 @@ fn pids_chrooted_into(jail_root_canonical: &Path) -> std::io::Result<Vec<u32>> {
 /// proven, so nothing may be removed. Callers read the resolved
 /// directory's [`DirectoryId`] once next to this call (the
 /// canonicalization stays for this fail-closed "cannot resolve" case).
-pub fn canonical_jail_root(
-    canonicalized: std::io::Result<PathBuf>,
-) -> Result<PathBuf, SweepVerdict> {
+fn canonical_jail_root(canonicalized: std::io::Result<PathBuf>) -> Result<PathBuf, SweepVerdict> {
     canonicalized.map_err(|_| SweepVerdict::Undetermined {
         pid: None,
         reason: KeepReason::Unreadable,
@@ -2231,10 +2247,7 @@ pub fn canonical_jail_root(
 /// the pass closed ([`SweepVerdict::Undetermined`], the pid named); no
 /// proven resident and nothing unreadable proves the jail empty; a
 /// proven resident returns None so the sweep kills and re-reads.
-pub fn sweep_pass_verdict(
-    residents: &[u32],
-    first_unreadable: Option<u32>,
-) -> Option<SweepVerdict> {
+fn sweep_pass_verdict(residents: &[u32], first_unreadable: Option<u32>) -> Option<SweepVerdict> {
     if let Some(pid) = first_unreadable {
         return Some(SweepVerdict::Undetermined {
             pid: Some(pid),
@@ -2257,7 +2270,7 @@ pub fn sweep_pass_verdict(
 /// supervisor guard and the resume retirement all fail closed the same
 /// way; availability cost for a non-root caller whose VMM runs as its
 /// own uid is accepted (a conservative keep).
-pub fn sweep_final_verdict(euid: u32, pass: SweepVerdict) -> SweepVerdict {
+fn sweep_final_verdict(euid: u32, pass: SweepVerdict) -> SweepVerdict {
     if euid == 0 {
         return pass;
     }
@@ -2478,7 +2491,7 @@ fn failed_spawn_guard(
 /// provably stopped, or with the non-root visibility reason
 /// ([`KeepReason::Invisible`]). Pure: the wording is table-tested on
 /// every host.
-pub fn supervisor_failure_message(what: &str, decision: GuardDecision) -> String {
+pub(super) fn supervisor_failure_message(what: &str, decision: GuardDecision) -> String {
     match decision {
         GuardDecision::Remove => format!(
             "{what}; the started VMM was stopped and its jail was removed; \
@@ -2549,7 +2562,7 @@ pub fn supervisor_spawn_failure(spawned: &SpawnedVmm, intent: &str, what: String
 /// daemonizing jailer hands off at once) or a jailer still running keeps
 /// the spawn on the normal socket wait; the child is never killed nor
 /// waited on here.
-pub fn jailer_exit_verdict(
+fn jailer_exit_verdict(
     status: Option<std::process::ExitStatus>,
     log_head: &str,
 ) -> Result<(), String> {
@@ -2952,12 +2965,12 @@ pub fn spawn(
 // missing listener or the kill timer just closes the stream (EOF). Older
 // Firecracker releases that expected binary vsock packets are NOT supported
 // by this dialer.
-pub struct VsockDialer {
+pub(super) struct VsockDialer {
     path: PathBuf,
     port: u32,
 }
 impl VsockDialer {
-    pub fn new(path: PathBuf, port: u32) -> Self {
+    pub(super) fn new(path: PathBuf, port: u32) -> Self {
         Self { path, port }
     }
 
@@ -3037,7 +3050,7 @@ impl VsockDialer {
         Ok(VsockStream { socket: s })
     }
 }
-pub struct VsockStream {
+pub(super) struct VsockStream {
     socket: std::os::unix::net::UnixStream,
 }
 impl std::io::Read for VsockStream {
@@ -5443,7 +5456,7 @@ mod fc_w1a_r4_model_tests {
     /// The expected attempt under the existing ID contract: strict
     /// case-exact ASCII, 32 hex characters.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct ExpectedAttempt(String);
+    pub(super) struct ExpectedAttempt(String);
 
     impl ExpectedAttempt {
         pub(crate) fn parse(value: &str) -> Option<Self> {
@@ -5457,7 +5470,7 @@ mod fc_w1a_r4_model_tests {
     /// typed cross-comparison against the expected attempt is the exact,
     /// case-sensitive seam the reducer uses.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct ObservedAttempt(String);
+    pub(super) struct ObservedAttempt(String);
 
     impl PartialEq<ExpectedAttempt> for ObservedAttempt {
         fn eq(&self, other: &ExpectedAttempt) -> bool {
@@ -5479,7 +5492,7 @@ mod fc_w1a_r4_model_tests {
 
     /// Four-state evidence wrapper, one instance per evidence slot.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) enum Evidence<T> {
+    pub(super) enum Evidence<T> {
         /// Positively confirmed absent.
         VerifiedMissing,
         /// Not looked at (or not reported): ambiguity, never a fact.
@@ -5503,7 +5516,7 @@ mod fc_w1a_r4_model_tests {
 
     /// The stored binding is a PAIR of (pid, birth).
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct StoredPidBinding {
+    pub(super) struct StoredPidBinding {
         pub(crate) pid: u32,
         pub(crate) birth: u64,
     }
@@ -5534,7 +5547,7 @@ mod fc_w1a_r4_model_tests {
 
     /// The trusted jail PID file binding (PID + birth).
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct CandidatePidBinding {
+    pub(super) struct CandidatePidBinding {
         pub(crate) pid: u32,
         pub(crate) birth: u64,
     }
@@ -5561,7 +5574,7 @@ mod fc_w1a_r4_model_tests {
     /// Confirmed scope for one attempt. The first two variants imply a
     /// PROVEN canonical layout; the last two are facts or ambiguity.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum ScopeEvidence {
+    pub(super) enum ScopeEvidence {
         VerifiedEmptyFirecracker,
         DurableStartingFirecracker,
         ExplicitOtherProvider,
@@ -5570,7 +5583,7 @@ mod fc_w1a_r4_model_tests {
 
     /// The whole evidence set for one Starting attempt.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) struct StartingEvidence {
+    pub(super) struct StartingEvidence {
         pub(crate) scope: ScopeEvidence,
         pub(crate) stored: Evidence<StoredPidBinding>,
         pub(crate) candidate: Evidence<CandidatePidBinding>,
@@ -5581,7 +5594,7 @@ mod fc_w1a_r4_model_tests {
 
     /// The Starting-identity verdict. Exact carries the attempt ID.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(crate) enum StartingIdentity {
+    pub(super) enum StartingIdentity {
         /// `VerifiedEmptyFirecracker` with ALL five evidence slots positively
         /// `VerifiedMissing`. Not a CLI-absent claim; authorizes nothing.
         Fresh,
@@ -5607,7 +5620,7 @@ mod fc_w1a_r4_model_tests {
     /// an invalid observed attempt, or an `UnverifiedOrConflicting` scope is
     /// Unknown FIRST; the expected-vs-observed attempt mismatch is a known
     /// negation checked before the scope verdicts; then per-scope rules.
-    pub(crate) fn attribute_starting(
+    pub(super) fn attribute_starting(
         evidence: &StartingEvidence,
         expected: &ExpectedAttempt,
     ) -> StartingIdentity {
