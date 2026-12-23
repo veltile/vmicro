@@ -220,7 +220,7 @@ counts as no capability, and the refusal
 (`firecracker_jail_privilege_required`, naming what is missing) happens
 before the state directory, the workspace or the jail exist. The capability
 path follows from what the jailer and the provider do — `chroot(2)`, the
-uid/gid drop, and stopping a failed VMM that may run as another uid.
+uid/gid drop, and stopping a failed VMM that may run as another UID.
 
 **Jails and ids.** The attempt id is 32 hex digits (generated as 32
 lowercase hex digits of the minting timestamp when omitted); the jail id is
@@ -243,7 +243,7 @@ more, naming the offending path and its length.
 **Refusals before effects** (in order): the tools and image files exist and
 both images open for reading; the layout; an existing jail; a positive
 vsock port; the privilege decision; the workspace ownership decision; KVM —
-`/proc/misc` lists kvm and THIS caller can open `/dev/kvm` for read and
+`/proc/misc` lists `kvm` and THIS caller can open `/dev/kvm` for read and
 write (`firecracker_kvm_unavailable`); the VMM identity's mode-bit read
 access to the kernel and rootfs (`firecracker_jail_access_refused: fc_uid
 <n> cannot read <path> (uid <u> gid <g> mode <octal>); make the bundle
@@ -293,7 +293,7 @@ terminated first; then `/proc` is swept for processes whose
 `/proc/<pid>/root`, stat-ed through the magic link, has the same
 `(st_dev, st_ino)` as the jail root directory — directory identity, never
 the link's path string, which renders `/` for a jailer-launched VMM on the
-laboratory kernel — and what is found is SIGKILLed, with a bounded (2 s)
+laboratory kernel — and what is found receives SIGKILL, with a bounded (2 s)
 re-read. A process id may in theory be reused between the sweep's scan and
 its `SIGKILL` (root-only path, directory-id equality against the canonical
 jail root, sub-millisecond window) — a residual risk this design narrows
@@ -357,26 +357,26 @@ when scoped history exists. Retained evidence without a matching completion
 (including earlier builds or interrupted publication) blocks reuse. Preserve
 that state for reconciliation. Never delete the receipts to force a retry.
 
-**Stop.** The record carries the long-lived VMM's pid (the process that
+**Stop.** The record carries the long-lived VMM's PID (the process that
 binds the per-attempt API socket, never the short-lived daemonized
 launcher) and its `/proc/<pid>/stat` start-time token, re-verified right
 after the record is written. The stop decision goes through the provider
-planning path and then signals exactly that held pid and waits for its
+planning path and then signals exactly that held PID and waits for its
 confirmed exit within a bounded deadline before escalating. Terminal stop
-evidence is that pid provably gone AND the per-attempt API socket provably
+evidence is that PID provably gone AND the per-attempt API socket provably
 silent; anything less refuses and keeps every file. An identity mismatch, a
 process still alive at the deadline, or an undecidable outcome refuses with
 a nonzero exit and keeps every file, reporting an unknown/uncertain state.
 An instance record whose `proc_start` cannot be re-derived (the
 pre-identity record format) is reported `process_unknown` and its stop is
-refused for manual reconciliation — a gone pid alone is never terminal
+refused for manual reconciliation — a gone PID alone is never terminal
 proof for such records. **VMM identity.** After connecting to the API
 socket, SO_PEERCRED names the process that called listen() on it — the VMM
-(pid, uid, gid) — cross-checked with the recorded `/proc/<pid>/stat` start
+(`pid`, `uid`, `gid`) — cross-checked with the recorded `/proc/<pid>/stat` start
 token and with `/proc/<pid>/root` stat-ed through the magic link to the
 directory itself having the same `(st_dev, st_ino)` as the canonical jail
 root directory. The link's string is never read or compared: on kernels
-where a jailer-launched VMM's `/proc/<pid>/root` readlink renders `/`
+where `readlink` on a jailer-launched VMM's `/proc/<pid>/root` renders `/`
 (observed three times in the laboratory, stat showing the same device and
 inode on both sides), a string comparison could never hold.
 This replaces the socket-inode resolver, which always failed on Linux:
@@ -500,16 +500,16 @@ before mounting the `/dev/vdb` workspace disk.
 The registry root is `$VMICRO_STATE_DIR` when set, otherwise `/tmp/vmicro`.
 The VZ helper claims the name at `<root>/reservations/<name>.json` before disk
 or socket setup. Schema 2 stores a unique `claim_id` and a nested binding
-containing name, generation, owner_run_id, attempt_id and disk_id where
-applicable. Create allocates its disk_id before cloning; resume reserves the
-expected disk_id and the attached disk must match it. Claim inspection, marker
+containing name, generation, `owner_run_id`, `attempt_id` and `disk_id` where
+applicable. Create allocates its `disk_id` before cloning; resume reserves the
+expected `disk_id` and the attached disk must match it. Claim inspection, marker
 publication and claim release use the shared per-name lifecycle lock. Only
 the creator's exact claim can be released; an interrupted or uncertain create
 retains its evidence. Flat generation-only claims are not upgraded or
 released by the VZ helper. Linux/Windows provider reservation adoption is
 separate work.
 
-The VZ instance marker records the disk and the spawn_claim_id independently
+The VZ instance marker records the disk and the `spawn_claim_id` independently
 from the caller; a bound stop checks the committed marker, disk and process
 birth before acting. A schema-v2 status can include observed `attempt_id` and
 `disk_id` after rechecking the same process and marker. Missing fields never
