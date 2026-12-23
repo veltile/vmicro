@@ -60,6 +60,11 @@ fn memory(contents: &str, name: &str) -> Option<u64> {
     kib.checked_mul(1024)
 }
 
+// The only caller is lib.rs, the parent module of this private one.
+// `redundant_pub_crate` suggests a plain `pub`, which rustc's
+// `unreachable_pub` rejects instead — the restricted visibility is
+// deliberate, so the nursery lint is allowed here.
+#[allow(clippy::redundant_pub_crate)]
 #[cfg(target_os = "linux")]
 pub(crate) fn collect() -> GuestStats {
     // Read only the aggregate CPU line; a large CPU count must not exhaust the budget.

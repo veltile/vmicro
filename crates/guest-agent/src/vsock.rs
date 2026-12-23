@@ -244,21 +244,25 @@ pub fn connect(cid: u32, port: u32) -> io::Result<UnixStream> {
     }
 }
 
-/// One dial attempt, capped at [`ATTEMPT_TIMEOUT`].
+/// Open the socket of one dial attempt: a non-blocking `AF_VSOCK` stream
+/// socket with close-on-exec set — guest EXEC children must never inherit
+/// the control fd (an inherited fd would keep the bridge connection alive
+/// after the agent's side closed it), and a wedged dial is bounded by the
+/// poll in [`finish_attempt`] instead of hanging PID 1 forever. On any
+/// failure the socket is closed and the OS error returned.
+///
+/// # Errors
+///
+/// Returns the OS error when `socket` or a descriptor-flag call fails.
 #[cfg(target_os = "linux")]
-fn connect_once(cid: u32, port: u32) -> io::Result<UnixStream> {
-    /// Per-attempt cap for the non-blocking connect: a wedged dial cannot
-    /// outlive the overall budget (AF_VSOCK normally refuses instantly).
-    const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
-
-    use std::os::unix::io::FromRawFd;
-    use std::ptr;
-
+fn open_attempt_socket() -> io::Result<FdGuard> {
+    // SAFETY: `socket` takes no pointers and yields a fresh descriptor the
+    // guard owns until it is closed or handed to `UnixStream`.
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut guard = FdGuard(fd);
+    let guard = FdGuard(fd);
     unsafe {
         // Close-on-exec: guest EXEC children must never inherit the
         // control fd (an inherited fd would keep the bridge connection
@@ -266,21 +270,44 @@ fn connect_once(cid: u32, port: u32) -> io::Result<UnixStream> {
         if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
             return Err(io::Error::last_os_error());
         }
-        // Non-blocking connect so a wedged dial is bounded by the poll
-        // below instead of hanging PID 1 forever.
+        // Non-blocking connect so a wedged dial is bounded by the poll in
+        // finish_attempt instead of hanging PID 1 forever.
         let flags = libc::fcntl(fd, libc::F_GETFL, 0);
         if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
             return Err(io::Error::last_os_error());
         }
     }
+    Ok(guard)
+}
+
+/// Complete one non-blocking dial on an [`open_attempt_socket`] fd:
+/// connect to `cid:port`, wait for writability within the attempt cap,
+/// then fetch the real result via `SO_ERROR` (a refused dial arrives as
+/// `POLLERR` with `ECONNREFUSED`; an established one as `POLLOUT` with
+/// `SO_ERROR` == 0), and restore blocking I/O for the serve loop
+/// (`CLOEXEC` is unaffected by `F_SETFL`).
+///
+/// # Errors
+///
+/// Returns the OS error of the connect or its result fetch, and a
+/// [`io::ErrorKind::TimedOut`] error when the attempt cap expires before
+/// the socket is writable.
+#[cfg(target_os = "linux")]
+fn finish_attempt(fd: libc::c_int, cid: u32, port: u32) -> io::Result<()> {
+    /// Per-attempt cap for the non-blocking connect: a wedged dial cannot
+    /// outlive the overall budget (`AF_VSOCK` normally refuses instantly).
+    const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+
+    use std::ptr;
+
     let addr = sockaddr_vm(cid, port);
-    let rc = unsafe {
-        libc::connect(
-            fd,
-            ptr::addr_of!(addr).cast::<libc::sockaddr>(),
-            size_of_val(&addr) as libc::socklen_t,
-        )
-    };
+    // The `sockaddr_vm` UAPI layout is a fixed 16-byte struct, far below
+    // `socklen_t::MAX`: the announced length cannot truncate.
+    #[allow(clippy::cast_possible_truncation)]
+    let addr_len = size_of_val(&addr) as libc::socklen_t;
+    // SAFETY: `addr` is a valid `sockaddr_vm` and `addr_len` its size for
+    // the duration of the connect call.
+    let rc = unsafe { libc::connect(fd, ptr::addr_of!(addr).cast::<libc::sockaddr>(), addr_len) };
     if rc != 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::EINPROGRESS) {
@@ -289,15 +316,19 @@ fn connect_once(cid: u32, port: u32) -> io::Result<UnixStream> {
             return Err(error);
         }
     }
-    // Wait for writability within the attempt cap, then fetch the real
-    // result via SO_ERROR (a refused dial arrives as POLLERR with
-    // ECONNREFUSED; an established one as POLLOUT with SO_ERROR == 0).
     let mut poll_fd = libc::pollfd {
         fd,
         events: libc::POLLOUT,
         revents: 0,
     };
-    let ready = unsafe { libc::poll(&mut poll_fd, 1, ATTEMPT_TIMEOUT.as_millis() as libc::c_int) };
+    // The attempt cap is the one-second `ATTEMPT_TIMEOUT` constant: its
+    // milliseconds are far below `i32::MAX`, so the poll timeout cast is
+    // exact.
+    #[allow(clippy::cast_possible_truncation)]
+    let timeout_ms = ATTEMPT_TIMEOUT.as_millis() as libc::c_int;
+    // SAFETY: `poll_fd` is a local whose raw pointer is valid for the
+    // duration of the poll call.
+    let ready = unsafe { libc::poll(ptr::addr_of_mut!(poll_fd), 1, timeout_ms) };
     if ready < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -308,14 +339,19 @@ fn connect_once(cid: u32, port: u32) -> io::Result<UnixStream> {
         ));
     }
     let mut so_error: libc::c_int = 0;
+    // `size_of::<libc::c_int>()` is the fixed 4-byte C `int` size, far
+    // below `socklen_t::MAX`: the announced length cannot truncate.
+    #[allow(clippy::cast_possible_truncation)]
     let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `so_error` and `length` are locals whose raw pointers are
+    // valid for the duration of the getsockopt call.
     if unsafe {
         libc::getsockopt(
             fd,
             libc::SOL_SOCKET,
             libc::SO_ERROR,
             ptr::addr_of_mut!(so_error).cast(),
-            &mut length,
+            ptr::addr_of_mut!(length),
         )
     } < 0
     {
@@ -332,6 +368,18 @@ fn connect_once(cid: u32, port: u32) -> io::Result<UnixStream> {
             return Err(io::Error::last_os_error());
         }
     }
+    Ok(())
+}
+
+/// One dial attempt ([`open_attempt_socket`] + [`finish_attempt`]): hand
+/// the connected fd to `UnixStream`, whose close-on-exec and blocking
+/// flags the attempt already set.
+#[cfg(target_os = "linux")]
+fn connect_once(cid: u32, port: u32) -> io::Result<UnixStream> {
+    use std::os::unix::io::FromRawFd;
+
+    let mut guard = open_attempt_socket()?;
+    finish_attempt(guard.0, cid, port)?;
     let fd = guard.take();
     // SAFETY: `fd` is an open, connected socket just released by the
     // guard; `UnixStream` takes ownership and closes it on drop. The fd
@@ -357,7 +405,7 @@ impl Drop for FdGuard {
 
 #[cfg(target_os = "linux")]
 impl FdGuard {
-    fn take(&mut self) -> libc::c_int {
+    const fn take(&mut self) -> libc::c_int {
         let fd = self.0;
         self.0 = -1;
         fd
@@ -375,11 +423,13 @@ fn connect_once(_cid: u32, _port: u32) -> io::Result<UnixStream> {
     ))
 }
 
-/// A bound, listening AF_VSOCK socket: `accept` yields one connected
-/// stream per host-initiated connection. Only linux can construct one
-/// ([`listen_host`]); the type exists on every host so the listen API
-/// compiles (and its fallbacks are unit-tested) everywhere, exactly like
-/// the dial API over std's `UnixStream`.
+/// A bound, listening `AF_VSOCK` socket.
+///
+/// `accept` yields one connected stream per host-initiated connection.
+/// Only linux can construct one ([`listen_host`]); the type exists on
+/// every host so the listen API compiles (and its fallbacks are
+/// unit-tested) everywhere, exactly like the dial API over std's
+/// `UnixStream`.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct Listener {
@@ -400,6 +450,11 @@ impl Listener {
     /// never inherit a control connection — the same guarantee the dial
     /// mode gives its dialed fd (`F_SETFD FD_CLOEXEC`). Blocks until the
     /// host dials.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error of a failed `accept4` call; the caller logs
+    /// it and keeps accepting (a transport problem never ends the agent).
     #[cfg(target_os = "linux")]
     pub fn accept(&self) -> io::Result<UnixStream> {
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -438,37 +493,47 @@ impl Listener {
     }
 }
 
-/// Bind the guest vsock control port for host-initiated connections: the
-/// guest half of the Firecracker transport, whose HOST side dials the
-/// guest. Binds [`VMADDR_CID_ANY`] so a dial matches whichever guest CID
-/// was allocated, with a small backlog (the mode serves one connection at
-/// a time; a few pending dials ride out a request burst). The listening
-/// socket is created close-on-exec and every accepted connection inherits
-/// the discipline (`accept4(SOCK_CLOEXEC)`): a guest EXEC child must
-/// never inherit a control fd — the dial mode closes inherited fds for
-/// the same reason.
+/// Bind the guest vsock control port for host-initiated connections.
+///
+/// This is the guest half of the Firecracker transport, whose HOST side
+/// dials the guest. Binds [`VMADDR_CID_ANY`] so a dial matches whichever
+/// guest CID was allocated, with a small backlog (the mode serves one
+/// connection at a time; a few pending dials ride out a request burst).
+/// The listening socket is created close-on-exec and every accepted
+/// connection inherits the discipline (`accept4(SOCK_CLOEXEC)`): a guest
+/// EXEC child must never inherit a control fd — the dial mode closes
+/// inherited fds for the same reason.
+///
+/// # Errors
+///
+/// Returns the port-validation error before any syscall, or the OS error
+/// of a failed `socket`, `bind`, or `listen` call; the caller falls back
+/// to console serving, never to an exit.
 #[cfg(target_os = "linux")]
 pub fn listen_host(port: u32) -> io::Result<Listener> {
     use std::os::fd::FromRawFd;
     use std::ptr;
 
     validate_listen_port(port)?;
+    // SAFETY: `socket` takes no pointers and yields a fresh descriptor the
+    // guard owns until it is closed or handed to `Listener`.
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     let mut guard = FdGuard(fd);
     let addr = sockaddr_vm(VMADDR_CID_ANY, port);
-    let rc = unsafe {
-        libc::bind(
-            fd,
-            ptr::addr_of!(addr).cast::<libc::sockaddr>(),
-            size_of_val(&addr) as libc::socklen_t,
-        )
-    };
+    // The `sockaddr_vm` UAPI layout is a fixed 16-byte struct, far below
+    // `socklen_t::MAX`: the announced length cannot truncate.
+    #[allow(clippy::cast_possible_truncation)]
+    let addr_len = size_of_val(&addr) as libc::socklen_t;
+    // SAFETY: `addr` is a valid `sockaddr_vm` and `addr_len` its size for
+    // the duration of the bind call.
+    let rc = unsafe { libc::bind(fd, ptr::addr_of!(addr).cast::<libc::sockaddr>(), addr_len) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `listen` takes only the descriptor the guard owns.
     if unsafe { libc::listen(fd, 8) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -600,7 +665,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_layout_matches_libc_sockaddr_vm() {
-        assert_eq!(AF_VSOCK as libc::c_int, libc::AF_VSOCK);
+        assert_eq!(i32::from(AF_VSOCK), libc::AF_VSOCK);
         assert_eq!(VMADDR_CID_HOST as libc::c_uint, libc::VMADDR_CID_HOST);
         assert_eq!(size_of::<libc::sockaddr_vm>(), 16);
         let ours = sockaddr_vm(1, 2);
@@ -672,7 +737,7 @@ mod tests {
     }
 
     /// The kernel-facing half of the listen mode, exercised end to end on a
-    /// host that actually has AF_VSOCK (a linux guest or a CI runner with
+    /// host that actually has `AF_VSOCK` (a linux guest or a CI runner with
     /// the vsock kernel module): listen on a free port (the test sweeps a
     /// few high candidate ports and retries on `EADDRINUSE`), dial it over
     /// the local loopback transport (`VMADDR_CID_LOCAL` = 1 reaches a
@@ -683,6 +748,13 @@ mod tests {
     /// prints one SKIP line and returns. Every cross-thread step is bounded
     /// by a deadline (`recv_timeout`, `poll`, a socket read timeout), so it
     /// cannot hang.
+    // Test fixture: the whole loopback scenario is one end-to-end sequence
+    // (listen, dial, accept, serve, second dial) whose phases depend on the
+    // previous phase's connection state, so the test stays whole; a fixture
+    // failure must fail the test loudly (the `panic!`), and the SKIP line
+    // is the test's evidence that this kernel lacks `AF_VSOCK` (stdout is
+    // captured by the test harness).
+    #[allow(clippy::too_many_lines, clippy::panic, clippy::print_stdout)]
     #[cfg(target_os = "linux")]
     #[test]
     fn listen_host_serves_loopback_dials_with_cloexec_fds() {
@@ -690,7 +762,7 @@ mod tests {
         use std::os::fd::AsRawFd as _;
         use std::sync::mpsc;
 
-        /// `VMADDR_CID_LOCAL` in linux/vm_sockets.h: the loopback transport
+        /// `VMADDR_CID_LOCAL` in `linux/vm_sockets.h`: the loopback transport
         /// delivers dials for CID 1 to listeners on the same host.
         const VMADDR_CID_LOCAL: u32 = 1;
         /// The first candidate port of the sweep: high, service-free vsock
@@ -708,7 +780,7 @@ mod tests {
         fn no_vsock(error: &io::Error) -> bool {
             matches!(
                 error.raw_os_error(),
-                Some(libc::EAFNOSUPPORT) | Some(libc::EPROTONOSUPPORT) | Some(libc::ENOENT)
+                Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::ENOENT)
             )
         }
 
@@ -726,7 +798,7 @@ mod tests {
                     println!("skip: AF_VSOCK is not available in this kernel ({error})");
                     return;
                 }
-                Err(error) if error.raw_os_error() == Some(libc::EADDRINUSE) => continue,
+                Err(error) if error.raw_os_error() == Some(libc::EADDRINUSE) => {}
                 Err(error) => panic!("listen_host({candidate}) failed: {error}"),
             }
         }
@@ -757,9 +829,11 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: `poll_fd` borrows the listener's raw fd for the duration
-        // of the poll call only.
-        let ready = unsafe { libc::poll(&mut poll_fd, 1, DEADLINE.as_millis() as libc::c_int) };
+        let timeout_ms = libc::c_int::try_from(DEADLINE.as_millis())
+            .expect("the deadline milliseconds fit an i32 poll timeout");
+        // SAFETY: `poll_fd` is a local whose raw pointer is valid for the
+        // duration of the poll call only.
+        let ready = unsafe { libc::poll(std::ptr::addr_of_mut!(poll_fd), 1, timeout_ms) };
         assert_eq!(
             ready, 1,
             "the accepted connection must be queued within the deadline"
@@ -820,9 +894,11 @@ mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: `poll_fd` borrows the listener's raw fd for the duration
-        // of the poll call only.
-        let ready = unsafe { libc::poll(&mut poll_fd, 1, DEADLINE.as_millis() as libc::c_int) };
+        let timeout_ms = libc::c_int::try_from(DEADLINE.as_millis())
+            .expect("the deadline milliseconds fit an i32 poll timeout");
+        // SAFETY: `poll_fd` is a local whose raw pointer is valid for the
+        // duration of the poll call only.
+        let ready = unsafe { libc::poll(std::ptr::addr_of_mut!(poll_fd), 1, timeout_ms) };
         assert_eq!(
             ready, 1,
             "the accept loop must be ready for the second connection"

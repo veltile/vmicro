@@ -99,27 +99,38 @@ pub const fn sockaddr_hv(vmid: [u8; 16], service: [u8; 16]) -> SockAddrHv {
 
 #[cfg(target_os = "linux")]
 /// Connect to the target Hyper-V socket, retrying within [`CONNECT_BUDGET`].
+///
+/// # Errors
+///
+/// Returns the OS error of a failed `socket` call, or the last connect
+/// error wrapped with the retry-budget note once [`CONNECT_BUDGET`] is
+/// exhausted.
 pub fn connect(vmid: [u8; 16], service: [u8; 16]) -> io::Result<UnixStream> {
     use std::os::fd::FromRawFd;
+    use std::ptr;
     let deadline = Instant::now() + CONNECT_BUDGET;
     let mut last;
     loop {
-        let fd = unsafe { libc::socket(AF_HYPERV as i32, libc::SOCK_STREAM, 0) };
+        // SAFETY: `socket` takes no pointers and yields a fresh descriptor
+        // this loop owns until it is closed or handed to `UnixStream`.
+        let fd = unsafe { libc::socket(i32::from(AF_HYPERV), libc::SOCK_STREAM, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         let addr = sockaddr_hv(vmid, service);
-        let rc = unsafe {
-            libc::connect(
-                fd,
-                (&addr as *const SockAddrHv).cast(),
-                size_of_val(&addr) as libc::socklen_t,
-            )
-        };
+        // The `SockAddrHv` guest ABI layout is a fixed 36-byte struct, far
+        // below `socklen_t::MAX`: the announced length cannot truncate.
+        #[allow(clippy::cast_possible_truncation)]
+        let addr_len = size_of_val(&addr) as libc::socklen_t;
+        // SAFETY: `addr` is a valid `SockAddrHv` and `addr_len` its size
+        // for the duration of the connect call.
+        let rc = unsafe { libc::connect(fd, ptr::addr_of!(addr).cast(), addr_len) };
         if rc == 0 {
             return Ok(unsafe { UnixStream::from_raw_fd(fd) });
         }
         last = io::Error::last_os_error();
+        // SAFETY: closing the descriptor this loop owns after the failed
+        // connect.
         unsafe { libc::close(fd) };
         if Instant::now() >= deadline {
             return Err(io::Error::new(
