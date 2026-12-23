@@ -194,7 +194,7 @@ fn vmagent_v2_client_interop() {
         .unwrap();
     assert_eq!(out.exit_code, 0);
     assert_eq!(out.stdout, input);
-    let out = rpc.exec(&[bin("true").into()], None, limits()).unwrap();
+    let out = rpc.exec(&[bin("true").into()], None, &limits()).unwrap();
     assert_eq!(out.exit_code, 0);
 
     // EXEC2 deadline: the guest-side kill surfaces as an ERROR.

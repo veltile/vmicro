@@ -4954,7 +4954,7 @@ fn exec_client<D: micro_rpc::ByteStreamDialer>(
             max_stderr_bytes: micro_rpc::MAX_FRAME_BYTES,
         };
         client
-            .exec(argv, Some(input), limits)
+            .exec(argv, Some(input), &limits)
             .map_err(|error| error.to_string())
     }
 }

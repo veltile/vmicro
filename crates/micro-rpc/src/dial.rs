@@ -77,6 +77,10 @@ impl DialerKind {
     /// On Windows hosts, returns the underlying dialer error as a string
     /// when the pipe path is unusable. On every other host, refuses the
     /// call unconditionally.
+    // The windows arm moves the path into the dialer; every other platform
+    // refuses by contract and cannot consume it, so the pass-by-value
+    // signature stays only there.
+    #[cfg_attr(not(windows), allow(clippy::needless_pass_by_value))]
     pub fn named_pipe(path: impl Into<std::path::PathBuf>) -> Result<Self, String> {
         #[cfg(windows)]
         {
