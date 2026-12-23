@@ -58,7 +58,7 @@ impl<'a> PeerCheckpoint<'a> {
 
     // The future FLUSH exchange must use this borrowed stream and require the
     // checkpoint again after its private ACK, before forming any eligibility.
-    fn stream(&self) -> &'a UnixStream {
+    const fn stream(&self) -> &'a UnixStream {
         self.stream
     }
 
@@ -138,6 +138,8 @@ fn verify_with(
 
 fn read_live_process(pid: libc::pid_t) -> io::Result<HelperIdentity> {
     let mut buffer = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    // The BSD info struct is a fixed, small FFI buffer; its size fits c_int.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let got = unsafe {
         libc::proc_pidinfo(
@@ -162,6 +164,8 @@ fn read_live_process(pid: libc::pid_t) -> io::Result<HelperIdentity> {
         })
         .filter(|value| *value != 0 && info.pbi_start_tvusec < 1_000_000)
         .ok_or_else(|| denied("VZ helper process start is unknown"))?;
+    // Process ids are positive, so the widening cast never loses the sign.
+    #[allow(clippy::cast_sign_loss)]
     if info.pbi_pid != pid as u32 || info.pbi_status == 0 || info.pbi_status == libc::SZOMB {
         return Err(denied("cannot confirm the named VZ helper is live"));
     }
@@ -174,28 +178,43 @@ fn read_live_process(pid: libc::pid_t) -> io::Result<HelperIdentity> {
 
 fn kernel_peer(stream: &UnixStream) -> io::Result<PeerCredentials> {
     let pid = local_peer_pid(stream)?;
-    let mut euid = 0;
-    let mut egid = 0;
-    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) } != 0 {
+    let mut peer_uid = 0;
+    let mut peer_group = 0;
+    // SAFETY: both out-parameters live and are writable for their u32 length.
+    if unsafe {
+        libc::getpeereid(
+            stream.as_raw_fd(),
+            std::ptr::from_mut(&mut peer_uid),
+            std::ptr::from_mut(&mut peer_group),
+        )
+    } != 0
+    {
         return Err(io::Error::last_os_error());
     }
     if local_peer_pid(stream)? != pid {
         return Err(denied("Unix peer changed during credential observation"));
     }
-    Ok(PeerCredentials { pid, euid })
+    Ok(PeerCredentials {
+        pid,
+        euid: peer_uid,
+    })
 }
 
 fn local_peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
     let mut pid: libc::pid_t = 0;
+    // A pid_t's fixed size (4) always fits socklen_t.
+    #[allow(clippy::cast_possible_truncation)]
     let expected_len = size_of::<libc::pid_t>() as libc::socklen_t;
     let mut len = expected_len;
+    // SAFETY: `pid` is writable for exactly `len` bytes and `len` is
+    // initialized to that size before the call.
     let result = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
             libc::SOL_LOCAL,
             libc::LOCAL_PEERPID,
-            (&mut pid as *mut libc::pid_t).cast(),
-            &mut len,
+            std::ptr::from_mut(&mut pid).cast(),
+            std::ptr::from_mut(&mut len),
         )
     };
     if result != 0 {

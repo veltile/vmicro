@@ -147,6 +147,9 @@ pub(super) struct OpenCheckpoint {
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) struct HistoryScope {
+    // The held lifecycle lock file is re-verified on the macOS purge paths;
+    // Linux consumes the scope without reading it back.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) held_lock: File,
     pub(crate) name: CString,
     pub(crate) state_root: File,

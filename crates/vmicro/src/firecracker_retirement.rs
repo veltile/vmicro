@@ -13,6 +13,8 @@ use std::{fs, path::PathBuf};
 /// only through `resume`. A scope-free name bootstraps either way.
 // Consumed across the crate-root boundary from a non-exportable bin-crate
 // module tree; `clippy::redundant_pub_crate` cannot model that use.
+// Structural debt (r11-s3 inventory): the helper signature mirrors the scenario table; reshaping deferred to a dedicated brief.
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::redundant_pub_crate)]
 pub(super) fn admit_create(
     name: &str,
@@ -99,11 +101,11 @@ impl Proof {
     }
 
     fn workspace(&self) -> String {
-        format!(
-            "workspace-{}-{}.ext4",
-            self.receipt.name,
-            self.receipt.generation.as_deref().unwrap()
-        )
+        // Invariant: `Proof::current` admits only receipts carrying a valid
+        // generation, so this projection can never see a `None` there.
+        #[allow(clippy::unwrap_used)]
+        let generation = self.receipt.generation.as_deref().unwrap();
+        format!("workspace-{}-{generation}.ext4", self.receipt.name)
     }
 
     pub(super) fn matches(&self, target: &super::purge_guard::PurgeTarget<'_>) -> bool {
@@ -215,14 +217,16 @@ mod tests {
         assert!(admit_create("demo", Some("owner"), "abcd", "cccc", "dddd", &paths).is_err());
         fs::remove_dir_all(state).unwrap();
     }
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn retirement_requires_exact_receipt_and_completed_cleanup() {
+        use std::os::unix::fs::PermissionsExt;
         let state = PathBuf::from("/tmp").join(format!(
             "fc-retire-{}-{}",
             std::process::id(),
             super::super::fresh_generation()
         ));
-        use std::os::unix::fs::PermissionsExt;
         fs::create_dir(&state).unwrap();
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let paths = ResolvedPaths {
@@ -295,7 +299,7 @@ mod tests {
                 disk_id: Some(disk.into()),
                 flush_guest: false,
             };
-            assert_eq!(crate::run_resolved(cmd, resolved()), 0);
+            assert_eq!(crate::run_resolved(cmd, &resolved()), 0);
             assert_eq!(crate::status("demo", &paths), 129);
         }
         #[cfg(not(target_os = "linux"))]

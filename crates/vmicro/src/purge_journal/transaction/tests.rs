@@ -523,6 +523,8 @@ fn completion_sync_faults_never_acknowledge_and_leave_fence() {
     }
 }
 
+// Structural debt (r11-s3 inventory): nested setup/teardown block in a test fixture; extraction deferred to a dedicated brief.
+#[allow(clippy::excessive_nesting)]
 #[test]
 fn exact_absence_and_receipt_pointer_are_rechecked_before_publication() {
     use super::cleanup::CompletionSync;

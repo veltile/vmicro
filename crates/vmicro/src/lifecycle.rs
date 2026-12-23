@@ -273,6 +273,8 @@ mod tests {
         flush: Flush::Confirmed,
     };
 
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn stop_decision_table_covers_runtime_flush_and_foreign_binding() {
         for (runtime, flush, expected) in [

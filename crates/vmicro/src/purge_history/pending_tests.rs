@@ -32,6 +32,8 @@ impl Fixture {
 }
 
 impl Drop for Fixture {
+    // Structural debt (r11-s3 inventory): nested setup/teardown block in a test fixture; extraction deferred to a dedicated brief.
+    #[allow(clippy::excessive_nesting)]
     fn drop(&mut self) {
         for leaf in [
             "locks/demo.purge-pending",

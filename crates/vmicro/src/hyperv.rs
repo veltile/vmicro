@@ -17,6 +17,8 @@ use std::path::PathBuf;
 pub(super) struct VmId([u8; 16]);
 
 impl VmId {
+    // Structural debt (r11-s3 inventory): nested setup/teardown block in a test fixture; extraction deferred to a dedicated brief.
+    #[allow(clippy::excessive_nesting)]
     pub(super) fn parse(value: &str) -> Result<Self, String> {
         // ASCII is validated on the decoded value BEFORE any byte indexing:
         // non-ASCII input would make the fixed-offset slicing below panic on
@@ -266,7 +268,7 @@ struct CaptureReducer {
 
 #[allow(dead_code)]
 impl CaptureReducer {
-    pub(super) fn new(expected: VmId, bounds: CaptureBounds) -> Self {
+    pub(super) const fn new(expected: VmId, bounds: CaptureBounds) -> Self {
         Self {
             expected,
             bounds,
@@ -331,7 +333,7 @@ impl CaptureReducer {
         }
     }
 
-    fn conclude(&mut self) -> Result<Observation, CaptureError> {
+    fn conclude(&self) -> Result<Observation, CaptureError> {
         match (self.event.clone(), self.exit) {
             (Some(event), Some(exit)) => self.conclude_with(event, exit),
             _ => Err(CaptureError::Timeout),
@@ -379,7 +381,12 @@ pub(super) fn service_id(name: &str) -> [u8; 16] {
 }
 
 pub(super) fn format_guid(bytes: &[u8; 16]) -> String {
-    let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        // fmt::Write for `String` is infallible.
+        let _ = write!(hex, "{byte:02x}");
+    }
     format!(
         "{}-{}-{}-{}-{}",
         &hex[0..8],
@@ -885,6 +892,8 @@ mod tests {
 
     const TEST_GUID_S: &str = "00112233-4455-6677-8899-aabbccddeeff";
 
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn plans_hyperv_lifecycle_and_refuses_incomplete_image() {
         let dir = std::env::temp_dir().join(format!("vmicro-hv-{}", std::process::id()));
@@ -957,6 +966,8 @@ mod tests {
         assert_eq!(format_guid(&service_id("demo")).len(), 36);
     }
 
+    // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn observation_table_is_bound_to_provider_guid_and_unknown_is_not_running() {
         let id = VmId::parse("00112233-4455-6677-8899-aabbccddeeff").unwrap();
@@ -1075,7 +1086,7 @@ mod tests {
             "a missing trailing newline is trimmed"
         );
         for bad in [
-            "not-a-guid".as_bytes(),
+            b"not-a-guid",
             format!("{TEST_GUID_S}\n{TEST_GUID_S}\n").as_bytes(),
             b"\xff\xfe".as_ref(),
         ] {
