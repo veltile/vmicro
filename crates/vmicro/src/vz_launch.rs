@@ -32,6 +32,8 @@ struct HelperSpawnSpec<'a> {
 // Consumed across the crate-root boundary from a non-exportable bin-crate
 // module tree; `clippy::redundant_pub_crate` cannot model that use.
 // CLI console contract: this function writes the pinned stderr protocol lines.
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 #[allow(clippy::print_stderr)]
 #[allow(clippy::redundant_pub_crate)]
 pub(super) fn spawn(paths: &ResolvedPaths) -> u8 {

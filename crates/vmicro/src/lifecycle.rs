@@ -18,7 +18,7 @@ pub(super) struct RunProof<'a> {
     pub disk_id: Option<&'a str>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProofVerdict {
     Valid,
     Missing,
@@ -68,7 +68,11 @@ pub(super) fn validate_run_proof(
         }
         return ProofVerdict::Valid;
     }
-    let receipt = receipt.expect("checked above");
+    // The `record.is_none() && receipt.is_none()` guard returned above, so a
+    // `None` receipt cannot reach here; the arm mirrors that same outcome.
+    let Some(receipt) = receipt else {
+        return ProofVerdict::Missing;
+    };
     if receipt.schema != 1 || receipt.stopped_unix == 0 {
         return ProofVerdict::Unknown("invalid receipt metadata");
     }
@@ -94,7 +98,7 @@ pub(super) fn validate_run_proof(
     ProofVerdict::Valid
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(super) enum LifecycleAction {
     Create,
@@ -109,7 +113,7 @@ pub(super) enum LifecycleDecision {
     Unknown(&'static str),
 }
 
-pub(super) fn classify_lifecycle(
+pub(super) const fn classify_lifecycle(
     action: LifecycleAction,
     record: bool,
     receipt: bool,
@@ -227,7 +231,7 @@ pub(super) fn plan_stop(
     if runtime == Runtime::Unknown {
         return StopAction::Refuse("runtime_unknown");
     }
-    if let ReceiptState::Invalid = receipt {
+    if receipt == ReceiptState::Invalid {
         return StopAction::Refuse("receipt_invalid");
     }
     let receipt = match receipt {

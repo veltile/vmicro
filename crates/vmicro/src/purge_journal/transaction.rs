@@ -1,10 +1,19 @@
 //! Transactional preparation and cleanup under the existing lifecycle lock.
 
-use super::*;
+use super::{
+    DirectoryIdentity, HistoryScope, JournalRecord, LockedPurgeJournal, NEXT_STAGE, PurgeBinding,
+    PurgePhase, PurgeStamp, SCHEMA, invalid_journal, open_at, open_directory_at,
+};
 use crate::{purge_guard, purge_history};
+use std::ffi::CString;
+use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Read;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::atomic::Ordering;
 
 const MAX_BYTES: usize = 65_536;
 
@@ -32,7 +41,7 @@ struct PendingFence {
 }
 
 struct PreparedPurge<'guard> {
-    _guard: &'guard LockedPurgeJournal,
+    journal: &'guard LockedPurgeJournal,
     slot: Option<File>,
     pending: File,
     prepared: File,
@@ -65,6 +74,10 @@ impl LockedPurgeJournal {
         self.prepare_transaction_with_flush(state_dir, binding, before, true, sync)
     }
 
+    // Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
+    #[allow(clippy::too_many_arguments)]
+    // Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+    #[allow(clippy::too_many_lines)]
     fn prepare_transaction_with_flush<'guard>(
         &'guard self,
         state_dir: &Path,
@@ -76,8 +89,13 @@ impl LockedPurgeJournal {
         let scope = &self.0;
         let name = scope.name.to_str().map_err(io::Error::other)?;
         binding.validate(name, &binding.generation)?;
-        let slot_id =
-            purge_guard::verified_scoped_slot(state_dir, binding, before, &scope._guard, flushed)?;
+        let slot_id = purge_guard::verified_scoped_slot(
+            state_dir,
+            binding,
+            before,
+            &scope.held_lock,
+            flushed,
+        )?;
         let slot = open_directory_at(&scope.state_root, &scope.name)?;
         let context = scope.context;
         if purge_history::private_directory(&slot)? != slot_id
@@ -157,7 +175,7 @@ impl LockedPurgeJournal {
         }
 
         Ok(PreparedPurge {
-            _guard: self,
+            journal: self,
             slot: Some(slot),
             pending,
             prepared,
@@ -205,6 +223,8 @@ impl LockedPurgeJournal {
         Ok((file, fence, bytes))
     }
 
+    // Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+    #[allow(clippy::too_many_lines)]
     fn continue_pending(
         &self,
         state_dir: &Path,
@@ -262,7 +282,7 @@ impl LockedPurgeJournal {
             state_dir,
             binding,
             &fence.before,
-            &scope._guard,
+            &scope.held_lock,
             expected_slot,
             fence.flushed,
             |locks| verify_named(locks, &pending_name, &pending, &pending_bytes),
@@ -297,7 +317,7 @@ impl LockedPurgeJournal {
             }
         };
         let proof = PreparedPurge {
-            _guard: self,
+            journal: self,
             slot,
             pending,
             prepared,
@@ -334,7 +354,7 @@ impl LockedPurgeJournal {
             state_dir,
             binding,
             &fence.before,
-            &scope._guard,
+            &scope.held_lock,
             purge_guard::ExpectedPurgeSlot::Absent,
             fence.flushed,
             |locks| verify_named(locks, &pending_name, &pending, &pending_bytes),
@@ -399,7 +419,12 @@ pub(crate) fn acknowledge_completed(
             "completed purge differs from requested binding",
         ));
     }
-    purge_guard::verify_completed_slot(state_dir, &completed.record.stamp, &scope._guard, flushed)?;
+    purge_guard::verify_completed_slot(
+        state_dir,
+        &completed.record.stamp,
+        &scope.held_lock,
+        flushed,
+    )?;
     prepared.file.sync_all()?;
     completed.file.sync_all()?;
     scope.scope.sync_all()?;
@@ -436,7 +461,7 @@ pub(crate) fn recreation_evidence(
     purge_guard::verify_recreation_slot(
         state_dir,
         &completed,
-        &scope._guard,
+        &scope.held_lock,
         false,
         new_binding.is_some(),
     )?;
@@ -517,7 +542,7 @@ pub(crate) fn retirement_record_under_held_lifecycle_lock(
         ));
     }
     let scope = HistoryScope {
-        _guard: guard,
+        held_lock: guard,
         name: machine,
         state_root,
         receipts,

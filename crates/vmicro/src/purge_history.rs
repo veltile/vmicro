@@ -147,7 +147,7 @@ pub(super) struct OpenCheckpoint {
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) struct HistoryScope {
-    pub(crate) _guard: File,
+    pub(crate) held_lock: File,
     pub(crate) name: CString,
     pub(crate) state_root: File,
     pub(crate) receipts: File,
@@ -247,7 +247,7 @@ impl BorrowedHistoryScope<'_> {
     // Only the existing verifier uses this borrowed descriptor for the
     // named-lock recheck. Constructing this view itself requires the typed
     // kernel-backed authority, not a caller-supplied File.
-    pub(crate) fn lock_file(&self) -> &File {
+    pub(crate) const fn lock_file(&self) -> &File {
         &self.guard.guard
     }
 }
@@ -342,7 +342,7 @@ impl HistoryScope {
             ));
         }
         Ok(Self {
-            _guard: guard,
+            held_lock: guard,
             name: machine,
             state_root,
             receipts,

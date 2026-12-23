@@ -39,6 +39,13 @@ pub(super) struct PurgeStopSnapshot {
     disk: Option<Record>,
 }
 
+// The purge journal persists records containing these identities, and the
+// byte-exact round-trip check (`bounded_json`) requires serde on them. A
+// deserialized identity is only a claim: every consumer re-probes the live
+// filesystem (ownership, dev/ino) through `recheck_owned_purge_stop` before
+// acting, so deserialization never bypasses the unsafe euid check for
+// authorization.
+#[allow(clippy::unsafe_derive_deserialize)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Identity(u64, u64);
 
@@ -285,6 +292,8 @@ pub(super) enum ExpectedPurgeSlot {
     Absent,
 }
 
+// Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
+#[allow(clippy::too_many_arguments)]
 #[cfg(target_os = "macos")]
 pub(super) fn recheck_owned_purge_stop(
     state_dir: &Path,
@@ -331,6 +340,8 @@ pub(super) fn recheck_owned_purge_stop(
     Ok(())
 }
 
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 fn read_snapshot_with(
     state_dir: &Path,
     target: &PurgeTarget<'_>,

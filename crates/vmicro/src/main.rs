@@ -90,17 +90,27 @@ struct ResolvedPaths {
     state_dir: PathBuf,
 }
 
+/// The config file location: `VMICRO_CONFIG`, then
+/// `$XDG_CONFIG_HOME/vmicro/config.toml`, then `~/.config/vmicro/config.toml`.
+fn config_path_from_env() -> PathBuf {
+    std::env::var_os("VMICRO_CONFIG").map_or_else(
+        || {
+            std::env::var_os("XDG_CONFIG_HOME").map_or_else(
+                || {
+                    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                        .join(".config/vmicro/config.toml")
+                },
+                |path| PathBuf::from(path).join("vmicro/config.toml"),
+            )
+        },
+        PathBuf::from,
+    )
+}
+
 // CLI console contract: this function writes the pinned stderr protocol lines.
 #[allow(clippy::print_stderr)]
 fn resolve_paths(write_log: bool) -> Result<ResolvedPaths, String> {
-    let config_path = if let Some(path) = std::env::var_os("VMICRO_CONFIG") {
-        PathBuf::from(path)
-    } else if let Some(path) = std::env::var_os("XDG_CONFIG_HOME") {
-        PathBuf::from(path).join("vmicro/config.toml")
-    } else {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(".config/vmicro/config.toml")
-    };
+    let config_path = config_path_from_env();
     let (config, config_loaded) = if config_path.exists() {
         let contents = std::fs::read_to_string(&config_path)
             .map_err(|e| format!("cannot read config {}: {e}", config_path.display()))?;
@@ -365,16 +375,22 @@ enum ImageCommand {
     },
 }
 
-fn version_line() -> String {
-    let digest = sha256_hex(
-        &std::fs::read(std::env::current_exe().expect("current executable path"))
-            .expect("read current executable for version checksum"),
-    );
-    format!("vmicro {} sha256-{digest}", env!("CARGO_PKG_VERSION"))
+fn version_line() -> Result<String, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot resolve the current executable path: {e}"))?;
+    let bytes = std::fs::read(&exe)
+        .map_err(|e| format!("cannot read the current executable for version checksum: {e}"))?;
+    let digest = sha256_hex(&bytes);
+    Ok(format!(
+        "vmicro {} sha256-{digest}",
+        env!("CARGO_PKG_VERSION")
+    ))
 }
 
-// CLI console contract: this function writes the pinned stdout protocol lines.
+// CLI console contract: this function writes the pinned stdout/stderr
+// protocol lines.
 #[allow(clippy::print_stdout)]
+#[allow(clippy::print_stderr)]
 fn main() -> ExitCode {
     #[cfg(windows)]
     if let Some(args) = std::env::args_os()
@@ -415,7 +431,13 @@ fn main() -> ExitCode {
         args.take_while(|arg| arg != "--").any(is_version)
     };
     if show_version {
-        println!("{}", version_line());
+        match version_line() {
+            Ok(line) => println!("{line}"),
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        }
         return ExitCode::SUCCESS;
     }
     let cli = Cli::parse();
@@ -512,18 +534,32 @@ fn process_start_token(pid: u32) -> Option<u64> {
     // expose kinfo_proc for macOS, so the BSD struct comes through
     // proc_bsdinfo instead. Token units are nanos since the epoch at
     // process start, identical to the Swift side.
+    // The BSD info struct is a fixed, small FFI buffer; its size fits c_int.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    const BSDINFO_BUFLEN: libc::c_int = size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    // pid_t is a signed int on this host and process ids are bounded far
+    // below i32::MAX; the identity of the value is preserved by the cast.
+    #[allow(clippy::cast_possible_wrap)]
+    let pid_cast = pid as libc::c_int;
+    // SAFETY: `info` lives and is writable for exactly the buffer length
+    // passed; proc_pidinfo writes at most `size_of::<proc_bsdinfo>()` bytes.
     let bytes = unsafe {
         libc::proc_pidinfo(
-            pid as libc::c_int,
+            pid_cast,
             libc::PROC_PIDTBSDINFO,
             0,
-            &mut info as *mut libc::proc_bsdinfo as *mut libc::c_void,
-            size_of::<libc::proc_bsdinfo>() as libc::c_int,
+            std::ptr::from_mut(&mut info).cast::<libc::c_void>(),
+            BSDINFO_BUFLEN,
         )
     };
-    if (bytes as usize) < size_of::<libc::proc_bsdinfo>() {
-        return None;
+    // proc_pidinfo reports errors with a negative count; the wrapped usize
+    // comparison below keeps that path identical to before.
+    #[allow(clippy::cast_sign_loss)]
+    {
+        if (bytes as usize) < size_of::<libc::proc_bsdinfo>() {
+            return None;
+        }
     }
     Some(info.pbi_start_tvsec * 1_000_000_000 + info.pbi_start_tvusec * 1_000)
 }
@@ -602,16 +638,25 @@ fn fresh_generation() -> String {
         if let Ok(mut urandom) = std::fs::File::open("/dev/urandom")
             && Read::read_exact(&mut urandom, &mut bytes).is_ok()
         {
-            return bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let mut hex = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                use std::fmt::Write as _;
+                // fmt::Write for `String` is infallible.
+                let _ = write!(hex, "{byte:02x}");
+            }
+            return hex;
         }
     }
+    // Nanoseconds since the epoch fit u64 until the year 2262; the clock
+    // cannot reach the truncation bound on any real system.
+    #[allow(clippy::cast_possible_truncation)]
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64;
     format!(
         "{:012x}",
-        nanos.rotate_left(17) ^ ((std::process::id() as u64) << 32)
+        nanos.rotate_left(17) ^ (u64::from(std::process::id()) << 32)
     )
 }
 /// The caller's generation when valid, a fresh one otherwise. An invalid
@@ -638,6 +683,14 @@ fn validate_name(name: &str) -> Result<(), String> {
     }
     Ok(())
 }
+/// `pid` values above `i32::MAX` are refused at admission
+/// ([`read_instance`]), so the narrowing cast preserves the value.
+#[cfg(unix)]
+#[allow(clippy::cast_possible_wrap)]
+const fn pid_to_pidt(pid: u32) -> libc::pid_t {
+    pid as libc::pid_t
+}
+
 fn read_instance(name: &str, paths: &ResolvedPaths) -> Result<(PathBuf, Instance), String> {
     let dir = instance_dir(name, &paths.state_dir)?;
     let path = dir.join("instance.json");
@@ -679,21 +732,27 @@ fn run(command: Command) -> u8 {
             return 2;
         }
     };
-    run_resolved(command, paths)
+    run_resolved(command, &paths)
 }
 
 // CLI console contract: this function writes the pinned stdout/stderr protocol lines.
+// Structural debt (r11-s3 inventory): complex CLI dispatch logic; extraction deferred to a dedicated brief.
+#[allow(clippy::cognitive_complexity)]
+// Structural debt (r11-s3 inventory): nested dispatch/teardown block; extraction deferred to a dedicated brief.
+#[allow(clippy::excessive_nesting)]
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 #[allow(clippy::print_stdout)]
 #[allow(clippy::print_stderr)]
-fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
+fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
     match command {
         Command::Capabilities => {
-            let helpers = capabilities_helpers(&paths);
+            let helpers = capabilities_helpers(paths);
             println!(
                 "{}",
                 serde_json::json!({
-                    "schema_version": 1, "delegated_spawn": supports_delegated_spawn(&paths),
-                    "project_flush": supports_project_flush(&paths),
+                    "schema_version": 1, "delegated_spawn": supports_delegated_spawn(paths),
+                    "project_flush": supports_project_flush(paths),
                     "helpers": helpers
                 })
             );
@@ -710,15 +769,15 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
             owner.as_deref(),
             attempt.as_deref(),
             timeout_ms,
-            argv,
-            &paths,
+            &argv,
+            paths,
         ),
-        Command::Status { name, .. } => status(&name, &paths),
+        Command::Status { name, .. } => status(&name, paths),
         Command::Stats {
             name,
             owner,
             attempt,
-        } => stats(&name, owner.as_deref(), attempt.as_deref(), &paths),
+        } => stats(&name, owner.as_deref(), attempt.as_deref(), paths),
         Command::Stop {
             name,
             generation,
@@ -731,7 +790,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                 return 2;
             }
             if let Some(attempt) = attempt.as_deref()
-                && matches!(read_instance(&name, &paths), Err(error) if error.starts_with("unknown instance:"))
+                && matches!(read_instance(&name, paths), Err(error) if error.starts_with("unknown instance:"))
             {
                 return stop_absent_attempt(
                     &name,
@@ -740,7 +799,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                     owner.as_deref(),
                     flush_guest,
                     true,
-                    &paths,
+                    paths,
                 );
             }
             let flushed = if flush_guest {
@@ -749,7 +808,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                     generation.as_deref(),
                     attempt.as_deref(),
                     owner.as_deref(),
-                    &paths,
+                    paths,
                 ) {
                     eprintln!("guest flush refused for {name}: {error}");
                     return 1;
@@ -765,7 +824,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                 owner.as_deref(),
                 flushed,
                 false,
-                &paths,
+                paths,
             )
         }
         Command::Purge {
@@ -820,7 +879,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                     };
                 }
                 if matches!(std::fs::symlink_metadata(paths.state_dir.join(&name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-                    && matches!(receipt_scope(&name, &paths), Ok(Some(_)))
+                    && matches!(receipt_scope(&name, paths), Ok(Some(_)))
                 {
                     match purge_journal::acknowledge_completed(
                         &paths.state_dir,
@@ -843,19 +902,21 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                 eprintln!("purge refused before stop or flush: {error}");
                 return 1;
             }
-            let receipt_present = match attempt.as_deref() {
-                Some(attempt) => read_exact_receipt(&name, attempt, &paths).map(|r| r.is_some()),
-                None => receipt_scope(&name, &paths).and_then(|dir| {
-                    if dir.is_some()
-                        || read_instance(&name, &paths)
-                            .is_ok_and(|(_, record)| record.attempt_id.is_some())
-                    {
-                        return Err("attempt-bound proof requires --attempt".into());
-                    }
-                    let path = evidence_path(&paths.state_dir, "receipts", &name, None)?;
-                    evidence_bytes(&path).map(|bytes| bytes.is_some())
-                }),
-            };
+            let receipt_present = attempt.as_deref().map_or_else(
+                || {
+                    receipt_scope(&name, paths).and_then(|dir| {
+                        if dir.is_some()
+                            || read_instance(&name, paths)
+                                .is_ok_and(|(_, record)| record.attempt_id.is_some())
+                        {
+                            return Err("attempt-bound proof requires --attempt".into());
+                        }
+                        let path = evidence_path(&paths.state_dir, "receipts", &name, None)?;
+                        evidence_bytes(&path).map(|bytes| bytes.is_some())
+                    })
+                },
+                |attempt| read_exact_receipt(&name, attempt, paths).map(|r| r.is_some()),
+            );
             match receipt_present {
                 Ok(true)
                     if !stop_receipt_matches(
@@ -863,7 +924,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                         &generation,
                         attempt.as_deref(),
                         owner.as_deref(),
-                        &paths,
+                        paths,
                     ) =>
                 {
                     eprintln!("stop receipt unreadable or identity mismatch; purge refused");
@@ -885,7 +946,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                     owner_run_id: owner.as_deref(),
                     disk_id: disk_id.as_deref(),
                 },
-                &paths,
+                paths,
             ) {
                 eprintln!(
                     "{}; purge refused",
@@ -897,7 +958,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                             owner_run_id: owner.as_deref(),
                             disk_id: disk_id.as_deref()
                         },
-                        &paths
+                        paths
                     )
                 );
                 return 1;
@@ -919,7 +980,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                     Some(&generation),
                     attempt.as_deref(),
                     owner.as_deref(),
-                    &paths,
+                    paths,
                 ) {
                     eprintln!("guest flush refused for {name}: {error}");
                     return 1;
@@ -935,7 +996,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                 owner.as_deref(),
                 flushed,
                 true,
-                &paths,
+                paths,
             );
             if result != 0 {
                 return result;
@@ -952,7 +1013,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                 &generation,
                 attempt.as_deref(),
                 owner.as_deref(),
-                &paths,
+                paths,
             ) {
                 eprintln!("stop receipt mismatch; purge refused");
                 return 1;
@@ -977,7 +1038,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
             };
             #[cfg(target_os = "macos")]
             if let Some(binding) = &modern_binding
-                && matches!(receipt_scope(&name, &paths), Ok(Some(_)))
+                && matches!(receipt_scope(&name, paths), Ok(Some(_)))
             {
                 return match purge_journal::execute(&paths.state_dir, binding, &purge_stop, flushed)
                 {
@@ -1008,7 +1069,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                     owner_run_id: owner.as_deref(),
                     disk_id: disk_id.as_deref(),
                 },
-                &paths,
+                paths,
             ) {
                 eprintln!(
                     "{}; purge refused",
@@ -1020,7 +1081,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                             owner_run_id: owner.as_deref(),
                             disk_id: disk_id.as_deref()
                         },
-                        &paths
+                        paths
                     )
                 );
                 return 1;
@@ -1032,7 +1093,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                     &generation,
                     attempt.as_deref(),
                     owner.as_deref(),
-                    &paths,
+                    paths,
                 ) {
                     eprintln!("stop receipt changed under lifecycle lock; purge refused");
                     return 1;
@@ -1045,7 +1106,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
                 }
             }
             #[cfg(target_os = "linux")]
-            let retirement = match firecracker_retirement::Proof::prepare(&purge_target, &paths) {
+            let retirement = match firecracker_retirement::Proof::prepare(&purge_target, paths) {
                 Ok(value) => value,
                 Err(e) => {
                     eprintln!("purge refused: {e}");
@@ -1063,7 +1124,7 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
             if let Err(error) = remove_provider_artifacts(
                 &paths.state_dir,
                 &name,
-                stop_receipt_attempt_id(&name, attempt.as_deref(), &paths).as_deref(),
+                stop_receipt_attempt_id(&name, attempt.as_deref(), paths).as_deref(),
             ) {
                 eprintln!("purge refused or failed: {error}");
                 return 1;
@@ -1074,20 +1135,20 @@ fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
             }
             #[cfg(target_os = "linux")]
             if let Some(proof) = retirement
-                && let Err(e) = proof.publish(&paths)
+                && let Err(e) = proof.publish(paths)
             {
                 eprintln!("purged but retirement evidence incomplete: {e}");
                 return 1;
             }
-            release_reservation(&name, Some(&generation), &paths);
+            release_reservation(&name, Some(&generation), paths);
             0
         }
-        Command::CopyIn { name, src, dst } => copy(&name, &src, &dst, &paths),
-        Command::ExportDiff { name, out } => export(&name, &out, &paths),
-        Command::Spawn => spawn(&paths),
+        Command::CopyIn { name, src, dst } => copy(&name, &src, &dst, paths),
+        Command::ExportDiff { name, out } => export(&name, &out, paths),
+        Command::Spawn => spawn(paths),
         Command::Image { command } => match command {
-            ImageCommand::Add { path, digest } => image_add(&path, digest.as_deref(), &paths),
-            ImageCommand::Resolve { digest } => image_resolve(&digest, &paths),
+            ImageCommand::Add { path, digest } => image_add(&path, digest.as_deref(), paths),
+            ImageCommand::Resolve { digest } => image_resolve(&digest, paths),
         },
     }
 }
@@ -1128,8 +1189,7 @@ fn remove_provider_artifacts(
             .jails
             .last()
             .and_then(|entry| entry.split_once('/'))
-            .map(|(exec, _)| exec)
-            .unwrap_or("");
+            .map_or("", |(exec, _)| exec);
         if !manifest_matches_attempt(&artifacts.jails, last_exec, attempt_id) {
             return Err("provider manifest does not match the stop receipt".into());
         }
@@ -1220,6 +1280,8 @@ fn purge_instance_directory(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::remove_dir(dir)
 }
 
+// Structural debt (r11-s3 inventory): nested dispatch/teardown block; extraction deferred to a dedicated brief.
+#[allow(clippy::excessive_nesting)]
 fn validate_instance_directory(dir: &std::path::Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     #[cfg(unix)]
@@ -1527,13 +1589,13 @@ fn publish_bundle(
         // A legacy record points at an arbitrary user path: canonicalize it
         // to the store object — the bytes are digest-identical by
         // construction, so this replaces ambiguity, not content.
-        record.path = object.clone();
+        record.path = object;
         write_manifest(paths, &manifest)?;
         return Ok(digest);
     }
     manifest.images.push(ImageRecord {
         digest: digest.clone(),
-        path: object.clone(),
+        path: object,
         added_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1628,6 +1690,8 @@ const IMAGE_CHUNK_BYTES: usize = 64 * 1024;
 /// hashed input. The declared length comes from the file metadata and is
 /// hashed ahead of the bytes; a stream that does not match the declared
 /// count (the file changed mid-read) aborts.
+// Structural debt (r11-s3 inventory): nested dispatch/teardown block; extraction deferred to a dedicated brief.
+#[allow(clippy::excessive_nesting)]
 fn hash_bundle(dir: &std::path::Path, copy_to: Option<&std::path::Path>) -> Result<String, String> {
     let mut hash = Sha256State::new();
     hash.update(b"vmicro-image-v1");
@@ -1715,6 +1779,8 @@ fn default_spawn_intent() -> String {
     "create".into()
 }
 
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 fn resolve_spawn_spec(mut spec: SpawnInput) -> Result<(PathBuf, PathBuf, SpawnInput), String> {
     validate_name(&spec.name)?;
     if !matches!(spec.intent.as_str(), "create" | "resume") {
@@ -1771,10 +1837,11 @@ fn resolve_spawn_spec(mut spec: SpawnInput) -> Result<(PathBuf, PathBuf, SpawnIn
             let rootfs = image.join("rootfs.ext4");
             for path in [&kernel, &rootfs] {
                 if !path.is_file() {
-                    return Err(format!(
-                        "image missing required file: {}",
-                        path.file_name().unwrap().to_string_lossy()
-                    ));
+                    // Invariant: an existing regular file's path always names
+                    // a file component; `is_file` cannot hold otherwise.
+                    #[allow(clippy::unwrap_used)]
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    return Err(format!("image missing required file: {name}"));
                 }
             }
             if let Some(expected) = &spec.image_digest {
@@ -1849,21 +1916,22 @@ fn validate_forwards(forwards: &[ForwardSpec]) -> Result<(), String> {
 }
 
 fn forwarded_cmdline(forwards: &[ForwardSpec]) -> Result<String, String> {
+    use std::fmt::Write as _;
     const MAX: usize = 2048;
     // The same per-architecture command line the Firecracker boot-source
     // uses — one builder, no drift (the non-unix fallback only feeds the
     // length validation; this provider has no non-unix spawn path).
     #[cfg(unix)]
-    let mut line = String::from(
-        firecracker::guest_boot_args(std::env::consts::ARCH).map_err(|error| error.to_string())?,
-    );
+    let mut line =
+        String::from(firecracker::guest_boot_args(std::env::consts::ARCH).map_err(str::to_string)?);
     #[cfg(not(unix))]
     let mut line = String::from(
         "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux quiet init=/vmagent \
          --vsock-listen",
     );
     for f in forwards {
-        line.push_str(&format!(" --forward {}:{}", f.port, f.guest_socket));
+        // fmt::Write for `String` is infallible.
+        let _ = write!(line, " --forward {}:{}", f.port, f.guest_socket);
     }
     if line.len() > MAX {
         return Err(format!(
@@ -2452,7 +2520,7 @@ fn supports_project_flush(paths: &ResolvedPaths) -> bool {
                     && payload["owner_generation"].as_bool() == Some(true);
             }
             Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20))
+                std::thread::sleep(Duration::from_millis(20));
             }
             _ => {
                 let _ = child.kill();
@@ -2723,6 +2791,12 @@ fn observe_pending_spawn(
 }
 
 // CLI console contract: this function writes the pinned stdout/stderr protocol lines.
+// Structural debt (r11-s3 inventory): complex CLI dispatch logic; extraction deferred to a dedicated brief.
+#[allow(clippy::cognitive_complexity)]
+// Structural debt (r11-s3 inventory): nested dispatch/teardown block; extraction deferred to a dedicated brief.
+#[allow(clippy::excessive_nesting)]
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 #[allow(clippy::print_stdout)]
 #[allow(clippy::print_stderr)]
 fn status(name: &str, paths: &ResolvedPaths) -> u8 {
@@ -2975,7 +3049,7 @@ fn guest_stats_for_instance(
 /// Return None only for a PID that exists (including a permission denial).
 #[cfg(unix)]
 fn non_running_process_state(pid: u32) -> Option<&'static str> {
-    if unsafe { libc::kill(pid as i32, 0) } == 0 {
+    if unsafe { libc::kill(pid_to_pidt(pid), 0) } == 0 {
         return None;
     }
     match std::io::Error::last_os_error().raw_os_error() {
@@ -3042,7 +3116,7 @@ fn admit_flush(
         .map_err(|error| format!("cannot lock the instance for flush: {error}"))?;
     let (_, record) = read_instance(name, paths)?;
     validate_committed_vz_record(name, &record, paths)?;
-    if !verify_process_identity(name, record.pid as i32, &record)
+    if !verify_process_identity(name, pid_to_pidt(record.pid), &record)
         .map_err(|error| error.to_string())?
     {
         return Err("guest process is no longer running".into());
@@ -3098,6 +3172,10 @@ fn flush_bound_guest(
 /// A process owned by an external parent may remain as a zombie until that
 /// parent reaps it; vmicro cannot observe or act on that residual state.
 // CLI console contract: this function writes the pinned stderr protocol lines.
+// Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
+#[allow(clippy::too_many_arguments)]
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 #[allow(clippy::print_stderr)]
 fn stop(
     name: &str,
@@ -3209,6 +3287,8 @@ fn reservation_provably_absent(name: &str, paths: &ResolvedPaths) -> bool {
 }
 
 // CLI console contract: this function writes the pinned stderr protocol lines.
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 #[allow(clippy::print_stderr)]
 fn stop_absent_reservation(
     name: &str,
@@ -3239,12 +3319,9 @@ fn stop_absent_reservation(
         eprintln!("no matching stop receipt for absent instance {name}; preserving reservation");
         return 1;
     };
-    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            eprintln!("stop receipt unreadable; preserving reservation");
-            return 1;
-        }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        eprintln!("stop receipt unreadable; preserving reservation");
+        return 1;
     };
     if value["name"].as_str() != Some(name)
         || value["generation"].as_str() != Some(generation)
@@ -3267,12 +3344,9 @@ fn stop_absent_reservation(
             return 1;
         }
     };
-    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(v) => v,
-        Err(_) => {
-            eprintln!("reservation for {name} is unreadable; refusing to stop");
-            return 1;
-        }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        eprintln!("reservation for {name} is unreadable; refusing to stop");
+        return 1;
     };
     if value.get("schema").is_some() || value["generation"].as_str() != Some(generation) {
         eprintln!("reservation generation mismatch for {name}; preserving reservation");
@@ -3292,6 +3366,8 @@ fn stop_absent_reservation(
 }
 
 // CLI console contract: this function writes the pinned stderr protocol lines.
+// Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::print_stderr)]
 fn stop_absent_attempt(
     name: &str,
@@ -3550,6 +3626,8 @@ struct OwnershipExpected<'a> {
     owner_run_id: Option<&'a str>,
     disk_id: Option<&'a str>,
 }
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 fn verify_ownership(name: &str, e: &OwnershipExpected<'_>, p: &ResolvedPaths) -> bool {
     let dir = p.state_dir.join(name);
     if dir.exists() && e.disk_id.is_some() {
@@ -3858,6 +3936,8 @@ fn provider_disk_id(name: &str, paths: &ResolvedPaths) -> Option<String> {
         })
 }
 
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 fn write_stop_receipt(
     name: &str,
     instance: &Instance,
@@ -4272,6 +4352,14 @@ struct UnixStopMode<'a> {
 }
 
 // CLI console contract: this function writes the pinned stderr protocol lines.
+// Structural debt (r11-s3 inventory): complex CLI dispatch logic; extraction deferred to a dedicated brief.
+#[allow(clippy::cognitive_complexity)]
+// Structural debt (r11-s3 inventory): nested dispatch/teardown block; extraction deferred to a dedicated brief.
+#[allow(clippy::excessive_nesting)]
+// Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
+#[allow(clippy::too_many_arguments)]
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 #[allow(clippy::print_stderr)]
 #[cfg(unix)]
 fn stop_unix(
@@ -4286,7 +4374,7 @@ fn stop_unix(
     retain_reservation: bool,
     paths: &ResolvedPaths,
 ) -> u8 {
-    let pid = instance.pid as i32;
+    let pid = pid_to_pidt(instance.pid);
     let signal = |target, sig| unsafe { libc::kill(target, sig) };
     let expected = generation.or(instance.generation.as_deref());
     let matches_instance = |current: &Instance| {
@@ -4300,7 +4388,7 @@ fn stop_unix(
             && current.spawn_claim_id == instance.spawn_claim_id
     };
     {
-        let _lock = match lock_instance_lifecycle(&paths.state_dir, name) {
+        let lock = match lock_instance_lifecycle(&paths.state_dir, name) {
             Ok(lock) => lock,
             Err(error) => {
                 eprintln!("cannot lock instance {name}: {error}");
@@ -4330,7 +4418,7 @@ fn stop_unix(
                             flush,
                             retain_reservation,
                             paths,
-                            &_lock,
+                            &lock,
                         );
                     }
                     Err(msg) => {
@@ -4457,7 +4545,7 @@ fn stop_unix(
         );
         return 1;
     }
-    let _lock = match lock_instance_lifecycle(&paths.state_dir, name) {
+    let lock = match lock_instance_lifecycle(&paths.state_dir, name) {
         Ok(lock) => lock,
         Err(error) => {
             eprintln!("cannot lock instance {name}: {error}");
@@ -4484,7 +4572,7 @@ fn stop_unix(
                     flush,
                     retain_reservation,
                     paths,
-                    &_lock,
+                    &lock,
                 ),
                 Err(msg) => {
                     eprintln!("{msg} (final teardown identity check)");
@@ -4495,15 +4583,7 @@ fn stop_unix(
         Err(error) if error.starts_with("unknown instance:") => {
             // The helper may have completed cleanup. The process identity was
             // checked before signaling and death is now confirmed.
-            finish_confirmed_dead(
-                name,
-                dir,
-                instance,
-                flush,
-                retain_reservation,
-                paths,
-                &_lock,
-            )
+            finish_confirmed_dead(name, dir, instance, flush, retain_reservation, paths, &lock)
         }
         _ => {
             eprintln!("instance identity changed for {name}; cleanup refused");
@@ -4548,9 +4628,9 @@ fn managed_vz_stop_policy(
         .spawn_claim_id
         .as_deref()
         .is_some_and(is_valid_attempt_id)
-        || !generation.is_some_and(is_valid_generation)
-        || !attempt.is_some_and(is_valid_attempt_id)
-        || !owner.is_some_and(|value| !value.trim().is_empty())
+        || generation.is_none_or(|value| !is_valid_generation(value))
+        || attempt.is_none_or(|value| !is_valid_attempt_id(value))
+        || owner.is_none_or(|value| value.trim().is_empty())
         || generation != instance.generation.as_deref()
         || attempt != instance.attempt_id.as_deref()
         || owner != instance.owner_run_id.as_deref()
@@ -4663,6 +4743,9 @@ fn verify_process_identity<'a>(
     let Some(expected) = instance.proc_start else {
         return Err(StopIdentityError::NoBirthToken { name });
     };
+    // Admission ([`read_instance`]) bounds every pid to 2..=i32::MAX, so
+    // the widening cast never loses the sign.
+    #[allow(clippy::cast_sign_loss)]
     match process_start_token(pid as u32) {
         None => Err(StopIdentityError::Unavailable { name }),
         Some(actual) if actual != expected => Err(StopIdentityError::Changed),
@@ -4738,6 +4821,10 @@ fn require_vz_stop_proofs(
 }
 
 // CLI console contract: this function writes the pinned stderr protocol lines.
+// Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
+#[allow(clippy::too_many_arguments)]
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 #[allow(clippy::print_stderr)]
 #[cfg(unix)]
 fn finish_confirmed_dead(
@@ -4786,13 +4873,14 @@ fn finish_confirmed_dead(
         eprintln!("instance {name}: stop checkpoint not committed: {error}; no runner cleanup");
         return 1;
     }
-    let receipt = if let Some(attempt) = instance.attempt_id.as_deref() {
-        read_exact_receipt(name, attempt, paths)
-    } else {
-        evidence_path(&paths.state_dir, "receipts", name, None)
-            .and_then(|path| evidence_bytes(&path))
-            .and_then(|bytes| bytes.map(|bytes| decode_receipt(&bytes)).transpose())
-    };
+    let receipt = instance.attempt_id.as_deref().map_or_else(
+        || {
+            evidence_path(&paths.state_dir, "receipts", name, None)
+                .and_then(|path| evidence_bytes(&path))
+                .and_then(|bytes| bytes.map(|bytes| decode_receipt(&bytes)).transpose())
+        },
+        |attempt| read_exact_receipt(name, attempt, paths),
+    );
     let Ok(Some(receipt)) = receipt else {
         eprintln!("stop receipt missing after write; preserving marker and reservation");
         return 1;
@@ -4913,7 +5001,7 @@ impl Read for DeadlineStdin {
         // This process is the sole consumer of its input; do not modify
         // stdin fd flags or mix raw reads with a std buffered stdin reader.
         // SAFETY: pollfd and buf both live and are writable for their lengths.
-        let ready = unsafe { libc::poll(&mut pollfd, 1, poll_ms) };
+        let ready = unsafe { libc::poll(std::ptr::from_mut(&mut pollfd), 1, poll_ms) };
         if ready < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -4938,13 +5026,16 @@ impl Read for DeadlineStdin {
                 Err(error)
             };
         }
+        // The error branch above handles every negative read result, so n
+        // is a non-negative byte count here.
+        #[allow(clippy::cast_sign_loss)]
         Ok(n as usize)
     }
 }
 
 // CLI console contract: this function writes the pinned stderr protocol lines.
 #[allow(clippy::print_stderr)]
-fn stdin_exit(error: std::io::Error) -> u8 {
+fn stdin_exit(error: &std::io::Error) -> u8 {
     eprintln!("stdin: {error}");
     if error.kind() == std::io::ErrorKind::TimedOut {
         128
@@ -4958,7 +5049,7 @@ fn exec_timeout_error(message: &str) -> bool {
 }
 
 fn exec_client<D: micro_rpc::ByteStreamDialer>(
-    client: SerialRpcClient<D>,
+    client: &SerialRpcClient<D>,
     argv: &[std::ffi::OsString],
     input: &[u8],
     timeout: Option<Duration>,
@@ -4966,9 +5057,7 @@ fn exec_client<D: micro_rpc::ByteStreamDialer>(
 ) -> Result<micro_rpc::ExecOutcome, String> {
     let started = std::time::Instant::now();
     let budget = timeout.unwrap_or(Duration::from_secs(5));
-    let probe_budget = timeout
-        .map(|remaining| remaining.min(Duration::from_secs(5)))
-        .unwrap_or(budget);
+    let probe_budget = timeout.map_or(budget, |remaining| remaining.min(Duration::from_secs(5)));
     let negotiation = client
         .negotiate(probe_budget)
         .map_err(|error| format!("connect to agent negotiation failed: {error:?}"))?;
@@ -5033,7 +5122,7 @@ fn exec(
     owner: Option<&str>,
     attempt: Option<&str>,
     timeout_ms: u64,
-    argv: Vec<std::ffi::OsString>,
+    argv: &[std::ffi::OsString],
     paths: &ResolvedPaths,
 ) -> u8 {
     let (_, instance) = match read_instance(name, paths) {
@@ -5053,7 +5142,7 @@ fn exec(
     }
     let (input, timeout) = match exec_input(timeout_ms) {
         Ok(result) => result,
-        Err(error) => return stdin_exit(error),
+        Err(error) => return stdin_exit(&error),
     };
     let _guard = match begin_bound_guest_operation(name, &instance, owner, attempt, paths) {
         Ok(guard) => guard,
@@ -5072,6 +5161,10 @@ fn exec(
     exec_with_client(client, timeout, argv, &input, owner.is_some())
 }
 // CLI console contract: this function writes the pinned stderr protocol lines.
+// Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
+#[allow(clippy::too_many_arguments)]
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 #[allow(clippy::print_stderr)]
 #[cfg(not(target_os = "linux"))]
 fn exec(
@@ -5079,7 +5172,7 @@ fn exec(
     owner: Option<&str>,
     attempt: Option<&str>,
     timeout_ms: u64,
-    argv: Vec<std::ffi::OsString>,
+    argv: &[std::ffi::OsString],
     paths: &ResolvedPaths,
 ) -> u8 {
     let (_, instance) = match read_instance(name, paths) {
@@ -5109,7 +5202,7 @@ fn exec(
     let client = SerialRpcClient::new(dialer);
     let (input, timeout) = match exec_input(timeout_ms) {
         Ok(result) => result,
-        Err(error) => return stdin_exit(error),
+        Err(error) => return stdin_exit(&error),
     };
     let _guard = match begin_bound_guest_operation(name, &instance, owner, attempt, paths) {
         Ok(guard) => guard,
@@ -5118,14 +5211,14 @@ fn exec(
             return 126;
         }
     };
-    match exec_client(client, &argv, &input, timeout, owner.is_some()) {
+    match exec_client(&client, argv, &input, timeout, owner.is_some()) {
         Ok(out) => {
             let _ = std::io::stdout().write_all(&out.stdout);
             let _ = std::io::stderr().write_all(&out.stderr);
             out.exit_code.min(125)
         }
         Err(e) => {
-            let message = e.to_string();
+            let message = e;
             eprintln!("exec: {message}");
             if exec_timeout_error(&message) {
                 128
@@ -5228,7 +5321,7 @@ fn exec_with_client<D: micro_rpc::ByteStreamDialer>(
     input: &[u8],
     require_exec2: bool,
 ) -> u8 {
-    match exec_client(client, &argv, input, timeout, require_exec2) {
+    match exec_client(&client, &argv, input, timeout, require_exec2) {
         Ok(out) => {
             let _ = std::io::stdout().write_all(&out.stdout);
             let _ = std::io::stderr().write_all(&out.stderr);
@@ -5257,7 +5350,7 @@ struct Sha256State {
 }
 
 impl Sha256State {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             h: [
                 0x6a09_e667u32,
@@ -5314,10 +5407,21 @@ impl Sha256State {
         for chunk in block[..i].as_chunks::<64>().0 {
             sha256_compress(&mut self.h, chunk);
         }
-        self.h.iter().map(|word| format!("{word:08x}")).collect()
+        let mut hex = String::with_capacity(self.h.len() * 8);
+        for word in self.h {
+            use std::fmt::Write as _;
+            // fmt::Write for `String` is infallible.
+            let _ = write!(hex, "{word:08x}");
+        }
+        hex
     }
 }
 
+// The working variables a..h follow the SHA-256 specification's own
+// single-letter naming (FIPS 180-4 section 6.2.2).
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::many_single_char_names)]
 fn sha256_compress(h: &mut [u32; 8], block: &[u8; 64]) {
     const K: [u32; 64] = [
         0x428a_2f98,
@@ -6113,7 +6217,7 @@ mod tests {
 
     #[test]
     fn version_has_package_version_and_sha256() {
-        let version = version_line();
+        let version = version_line().unwrap();
         let fields: Vec<_> = version.split_whitespace().collect();
         assert_eq!(fields.len(), 3);
         assert_eq!(fields[0], "vmicro");
@@ -6447,14 +6551,14 @@ mod tests {
         };
         let what = "state directory: No space left on device";
         assert_eq!(
-            supervisor_failure_message(what, GuardDecision::Remove),
+            supervisor_failure_message(what, &GuardDecision::Remove),
             "state directory: No space left on device; the started VMM was stopped and \
              its jail was removed; no instance record was kept"
         );
         assert_eq!(
             supervisor_failure_message(
                 what,
-                GuardDecision::Keep {
+                &GuardDecision::Keep {
                     pid: Some(4242),
                     reason: KeepReason::Unreadable
                 }
@@ -6465,7 +6569,7 @@ mod tests {
         assert_eq!(
             supervisor_failure_message(
                 what,
-                GuardDecision::Keep {
+                &GuardDecision::Keep {
                     pid: None,
                     reason: KeepReason::Unreadable
                 }
@@ -6476,7 +6580,7 @@ mod tests {
         assert_eq!(
             supervisor_failure_message(
                 what,
-                GuardDecision::Keep {
+                &GuardDecision::Keep {
                     pid: None,
                     reason: KeepReason::Invisible
                 }
