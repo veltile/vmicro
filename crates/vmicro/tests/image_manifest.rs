@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// Fixture helpers outside #[test] bodies (clippy's test exemption does not
+// apply): setup failures must abort the test loudly.
+#[allow(clippy::unwrap_used)]
 fn temp_root(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -21,6 +24,8 @@ fn temp_root(label: &str) -> PathBuf {
     root
 }
 
+// Fixture helper: bundle creation failures must abort the test loudly.
+#[allow(clippy::unwrap_used)]
 fn write_bundle(root: &Path, name: &str, kernel: &[u8], rootfs: &[u8]) -> PathBuf {
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -110,7 +115,7 @@ fn image_add_rejects_mismatched_digest_before_publish() {
         .output()
         .unwrap();
     assert_eq!(mismatch.status.code(), Some(2));
-    assert!(mismatch.stdout.is_empty());
+    assert_eq!(mismatch.stdout, b"");
     assert!(
         String::from_utf8_lossy(&mismatch.stderr).contains("digest mismatch"),
         "{}",
@@ -128,14 +133,14 @@ fn image_add_rejects_mismatched_digest_before_publish() {
         .output()
         .unwrap();
     assert_eq!(miss.status.code(), Some(1));
-    assert!(miss.stdout.is_empty());
+    assert_eq!(miss.stdout, b"");
 
     // The failed import left no staging directory behind.
     let images = state.join("images");
     let leftovers: Vec<_> = std::fs::read_dir(&images)
         .into_iter()
         .flatten()
-        .filter_map(|entry| entry.ok())
+        .filter_map(Result::ok)
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("staging-"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
@@ -224,7 +229,7 @@ fn image_add_refuses_to_reimport_a_corrupted_published_object() {
         .unwrap();
 
     assert_eq!(refused.status.code(), Some(2));
-    assert!(refused.stdout.is_empty());
+    assert_eq!(refused.stdout, b"");
     assert!(
         String::from_utf8_lossy(&refused.stderr).contains("re-import refused"),
         "{}",
@@ -238,7 +243,7 @@ fn image_add_refuses_to_reimport_a_corrupted_published_object() {
     let leftovers: Vec<_> = std::fs::read_dir(state.join("images"))
         .into_iter()
         .flatten()
-        .filter_map(|entry| entry.ok())
+        .filter_map(Result::ok)
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("staging-"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
@@ -263,16 +268,16 @@ fn image_resolve_refuses_an_object_whose_bytes_changed() {
 
     let object = store_object(&state, &digest);
     std::fs::write(object.join("rootfs.ext4"), b"TAMPERED").unwrap();
-    let stale = vmicro(&state)
+    let tampered = vmicro(&state)
         .args(["image", "resolve", "--digest", &digest])
         .output()
         .unwrap();
-    assert_eq!(stale.status.code(), Some(1));
-    assert!(stale.stdout.is_empty());
+    assert_eq!(tampered.status.code(), Some(1));
+    assert_eq!(tampered.stdout, b"");
     assert!(
-        String::from_utf8_lossy(&stale.stderr).contains("no longer holds"),
+        String::from_utf8_lossy(&tampered.stderr).contains("no longer holds"),
         "{}",
-        String::from_utf8_lossy(&stale.stderr)
+        String::from_utf8_lossy(&tampered.stderr)
     );
 
     std::fs::remove_dir_all(&root).unwrap();
@@ -302,7 +307,7 @@ fn image_resolve_refuses_a_legacy_user_path_record() {
         .output()
         .unwrap();
     assert_eq!(legacy.status.code(), Some(1));
-    assert!(legacy.stdout.is_empty());
+    assert_eq!(legacy.stdout, b"");
     assert!(
         String::from_utf8_lossy(&legacy.stderr).contains("re-register"),
         "{}",
@@ -344,12 +349,12 @@ fn image_resolve_refuses_a_stale_bundle_and_bad_input() {
     // A store object that lost a file must not resolve silently.
     let object = store_object(&state, &digest);
     std::fs::remove_file(object.join("rootfs.ext4")).unwrap();
-    let stale = vmicro(&state)
+    let resolve_missing = vmicro(&state)
         .args(["image", "resolve", "--digest", &digest])
         .output()
         .unwrap();
-    assert_eq!(stale.status.code(), Some(1));
-    assert!(stale.stdout.is_empty());
+    assert_eq!(resolve_missing.status.code(), Some(1));
+    assert_eq!(resolve_missing.stdout, b"");
 
     let bad = vmicro(&state)
         .args(["image", "resolve", "--digest", "latest"])
@@ -415,8 +420,6 @@ fn concurrent_image_adds_do_not_lose_records() {
     let (added_a, added_b) = {
         let state_a = state.clone();
         let state_b = state.clone();
-        let first = first.clone();
-        let second = second.clone();
         std::thread::scope(|scope| {
             let a = scope.spawn(move || {
                 vmicro(&state_a)
