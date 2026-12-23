@@ -8,8 +8,8 @@
 
 #![cfg(unix)]
 
-use micro_rpc::{ExecLimits, SerialRpcClient, UnixSocketDialer};
-use std::io::ErrorKind;
+use micro_rpc::{ExecLimits, SerialRpcClient, TransferEntry, UnixSocketDialer};
+use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +24,10 @@ struct VmAgent {
 }
 
 impl VmAgent {
+    // Test fixture setup: a failure here must fail the test loudly, and the
+    // readiness panics below are the deliberate test-failure signal (the
+    // agent must be serving before the scenario proceeds).
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     fn start() -> Self {
         // Keep the whole socket path well under the 104-byte sun_path limit
         // on macOS (an over-long path makes bind fail silently to a nulled
@@ -106,6 +110,9 @@ impl VmAgent {
         self.root.join("vmagent.sock")
     }
 
+    // Test fixture: the dialer is constructed from a fixed socket path, so
+    // a construction failure must fail the test.
+    #[allow(clippy::unwrap_used)]
     fn client(&self) -> SerialRpcClient<UnixSocketDialer> {
         SerialRpcClient::new(UnixSocketDialer::new(self.socket()).unwrap())
     }
@@ -128,7 +135,7 @@ fn bin(name: &str) -> String {
     format!("/usr/bin/{name}")
 }
 
-fn limits() -> ExecLimits {
+const fn limits() -> ExecLimits {
     ExecLimits {
         timeout: Duration::from_secs(4),
         max_stdin_bytes: 1024 * 1024,
@@ -152,6 +159,10 @@ fn first_child_pid(parent: u32) -> Option<u32> {
         .ok()
 }
 
+// One linear end-to-end protocol scenario: PING, stats, EXEC, EXEC2,
+// transfers, STREAM, and CANCEL share one agent and a fixed server-side
+// state sequence, so the test stays whole.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[test]
 fn vmagent_v2_client_interop() {
     let agent = VmAgent::start();
@@ -209,7 +220,6 @@ fn vmagent_v2_client_interop() {
     assert!(error.contains("deadline exceeded"), "{error}");
 
     // COPY_IN + EXPORT_DIFF round trip against the same client.
-    use micro_rpc::TransferEntry;
     let entries = vec![
         TransferEntry {
             path: b"one.txt".to_vec(),
@@ -262,7 +272,6 @@ fn vmagent_v2_client_interop() {
 
     // STREAM fails closed on the raw socket.
     let mut socket = std::os::unix::net::UnixStream::connect(agent.socket()).unwrap();
-    use std::io::{Read, Write};
     let request = [0, 0, 0, 9, b'S', 0, 0, 0, 1, 0, 0, 0, 2];
     socket.write_all(&request).unwrap();
     let mut prefix = [0; 4];
