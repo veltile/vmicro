@@ -1,6 +1,10 @@
-//! Feature negotiation checks over real AF_UNIX sockets.
+//! Feature negotiation checks over real `AF_UNIX` sockets.
 
 #![cfg(unix)]
+// Fixture helpers are test assertions, not production code: `#[test]`
+// bodies already unwrap under clippy.toml's allow-unwrap-in-tests, and
+// these helpers sit just outside that scope.
+#![allow(clippy::unwrap_used)]
 
 use micro_rpc::{
     GuestReadiness, NegotiationOutcome, OP_FEATURE_EXEC2, OP_FEATURE_FLUSH_ROOT, OP_FEATURE_V2,
@@ -30,7 +34,7 @@ fn serve_once(path: PathBuf, reply: Vec<u8>) -> std::thread::JoinHandle<()> {
         stream.read_exact(&mut header).unwrap();
         let mut request = vec![0; u32::from_be_bytes(header) as usize];
         stream.read_exact(&mut request).unwrap();
-        let mut frame = (reply.len() as u32).to_be_bytes().to_vec();
+        let mut frame = (u32::try_from(reply.len()).unwrap()).to_be_bytes().to_vec();
         frame.extend_from_slice(&reply);
         stream.write_all(&frame).unwrap();
         drop(listener);

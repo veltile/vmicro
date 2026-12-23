@@ -3,6 +3,10 @@
 //! share the client's code.
 
 #![cfg(unix)]
+// Fixture helpers are test assertions, not production code: `#[test]`
+// bodies already unwrap under clippy.toml's allow-unwrap-in-tests, and
+// these helpers sit just outside that scope.
+#![allow(clippy::unwrap_used)]
 
 use micro_rpc::{ExecLimits, SerialRpcClient, UnixSocketDialer};
 use std::io::Write;
@@ -24,12 +28,10 @@ fn unique_root(tag: &str) -> PathBuf {
     root
 }
 
-/// Protocol opcode bytes, mirrored from the documented v1 framing.
-mod wire {
-    pub const OP_PING: u8 = b'P';
-    pub const OP_EXEC: u8 = b'E';
-    pub const OP_ERROR: u8 = b'!';
-}
+// Protocol opcode bytes, mirrored from the documented v1 framing.
+const WIRE_OP_PING: u8 = b'P';
+const WIRE_OP_EXEC: u8 = b'E';
+const WIRE_OP_ERROR: u8 = b'!';
 
 /// What the fake relay answers for the next inbound connection.
 enum Reply {
@@ -79,20 +81,9 @@ impl FakeRpc {
         let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
         let worker = std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
-            loop {
-                if worker_stop.load(Ordering::Acquire) {
-                    return;
-                }
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let reply = script.lock().unwrap().pop_front().unwrap_or(Reply::Silence);
-                        handle_connection(stream, reply, &worker_requests, &worker_stop);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => return,
-                }
+            while let Some(stream) = accept_one(&listener, &worker_stop) {
+                let reply = script.lock().unwrap().pop_front().unwrap_or(Reply::Silence);
+                handle_connection(stream, reply, &worker_requests, &worker_stop);
             }
         });
         Self {
@@ -118,6 +109,25 @@ impl Drop for FakeRpc {
     }
 }
 
+/// Poll for one inbound connection until it arrives or the stop flag flips.
+fn accept_one(
+    listener: &UnixListener,
+    stop: &AtomicBool,
+) -> Option<std::os::unix::net::UnixStream> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => return Some(stream),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 fn handle_connection(
     mut stream: std::os::unix::net::UnixStream,
     reply: Reply,
@@ -130,12 +140,14 @@ fn handle_connection(
     };
     requests.lock().unwrap().push(request.clone());
     let mut write_reply = |payload: &[u8]| {
-        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        let mut frame = (u32::try_from(payload.len()).unwrap())
+            .to_be_bytes()
+            .to_vec();
         frame.extend_from_slice(payload);
         let _ = stream.write_all(&frame);
     };
     match reply {
-        Reply::Ping => write_reply(&[wire::OP_PING]),
+        Reply::Ping => write_reply(&[WIRE_OP_PING]),
         Reply::Echo => write_reply(&exec_reply_payload(0, &request.stdin, b"")),
         Reply::Exec {
             code,
@@ -143,8 +155,8 @@ fn handle_connection(
             stderr,
         } => write_reply(&exec_reply_payload(code, &stdout, &stderr)),
         Reply::Error(message) => {
-            let mut payload = vec![wire::OP_ERROR];
-            payload.extend_from_slice(&(message.len() as u32).to_be_bytes());
+            let mut payload = vec![WIRE_OP_ERROR];
+            payload.extend_from_slice(&(u32::try_from(message.len()).unwrap()).to_be_bytes());
             payload.extend_from_slice(message.as_bytes());
             write_reply(&payload);
         }
@@ -181,7 +193,7 @@ fn read_request(stream: &mut std::os::unix::net::UnixStream) -> Option<RequestRe
         argv: Vec::new(),
         stdin: Vec::new(),
     };
-    if opcode == wire::OP_EXEC {
+    if opcode == WIRE_OP_EXEC {
         let mut cursor = 1usize;
         let argc = take_u32(&payload, &mut cursor)?;
         for _ in 0..argc {
@@ -207,11 +219,11 @@ fn take_u32(payload: &[u8], cursor: &mut usize) -> Option<u32> {
 }
 
 fn exec_reply_payload(code: u32, stdout: &[u8], stderr: &[u8]) -> Vec<u8> {
-    let mut payload = vec![wire::OP_EXEC, 0, 0, 0, 0];
+    let mut payload = vec![WIRE_OP_EXEC, 0, 0, 0, 0];
     payload[1..5].copy_from_slice(&code.to_be_bytes());
-    payload.extend_from_slice(&(stdout.len() as u32).to_be_bytes());
+    payload.extend_from_slice(&(u32::try_from(stdout.len()).unwrap()).to_be_bytes());
     payload.extend_from_slice(stdout);
-    payload.extend_from_slice(&(stderr.len() as u32).to_be_bytes());
+    payload.extend_from_slice(&(u32::try_from(stderr.len()).unwrap()).to_be_bytes());
     payload.extend_from_slice(stderr);
     payload
 }
@@ -224,7 +236,7 @@ fn serial_rpc(root: &std::path::Path) -> SerialRpcClient<UnixSocketDialer> {
     SerialRpcClient::new(UnixSocketDialer::new(root.join("rpc.sock")).unwrap())
 }
 
-fn exec_limits() -> ExecLimits {
+const fn exec_limits() -> ExecLimits {
     ExecLimits {
         timeout: Duration::from_secs(5),
         max_stdin_bytes: 128 * 1024,
@@ -271,7 +283,7 @@ fn serial_rpc_probe_answers_ping_and_fails_closed_without_a_relay() {
     live.probe(Duration::from_secs(2)).unwrap();
     let requests = fake.requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].opcode, wire::OP_PING);
+    assert_eq!(requests[0].opcode, WIRE_OP_PING);
     drop(fake);
     let error = live.probe(Duration::from_secs(1)).unwrap_err().to_string();
     assert!(error.contains("cannot stat"), "{error}");
@@ -291,14 +303,14 @@ fn serial_rpc_exec_round_trips_argv_and_binary_stdin() {
                 std::ffi::OsString::from("two words"),
             ],
             Some(&binary),
-            exec_limits(),
+            &exec_limits(),
         )
         .unwrap();
     assert_eq!(output.exit_code, 0);
     assert_eq!(output.stdout, binary);
     let requests = fake.requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].opcode, wire::OP_EXEC);
+    assert_eq!(requests[0].opcode, WIRE_OP_EXEC);
     assert_eq!(
         requests[0].argv,
         vec![b"relay".to_vec(), b"two words".to_vec()]
@@ -321,7 +333,11 @@ fn serial_rpc_exec_reports_the_relay_exit_code_and_bounded_output() {
     );
     let rpc = serial_rpc(&root);
     let output = rpc
-        .exec(&[std::ffi::OsString::from("anything")], None, exec_limits())
+        .exec(
+            &[std::ffi::OsString::from("anything")],
+            None,
+            &exec_limits(),
+        )
         .unwrap();
     assert_eq!(output.exit_code, 7);
     assert_eq!(output.stdout, b"relay-out");
@@ -346,7 +362,7 @@ fn serial_rpc_exec_enforces_the_bounded_output_limits() {
         .exec(
             &[std::ffi::OsString::from("x")],
             None,
-            ExecLimits {
+            &ExecLimits {
                 timeout: Duration::from_secs(5),
                 max_stdin_bytes: 1024,
                 max_stdout_bytes: 1024,
@@ -373,7 +389,7 @@ fn serial_rpc_exec_enforces_the_stdin_limit_before_dialing() {
         .exec(
             &[std::ffi::OsString::from("x")],
             Some(&oversized),
-            ExecLimits {
+            &ExecLimits {
                 timeout: Duration::from_secs(5),
                 max_stdin_bytes: 1024,
                 max_stdout_bytes: 1024,
@@ -396,7 +412,7 @@ fn serial_rpc_exec_rejects_an_empty_argv_before_dialing() {
     let root = unique_root("serial");
     let fake = start_fake(&root, vec![Reply::Echo]);
     let rpc = serial_rpc(&root);
-    let error = rpc.exec(&[], None, exec_limits()).unwrap_err().to_string();
+    let error = rpc.exec(&[], None, &exec_limits()).unwrap_err().to_string();
     assert!(error.contains("argv must not be empty"), "{error}");
     assert!(fake.requests().is_empty());
     drop(fake);
@@ -411,7 +427,7 @@ fn serial_rpc_fails_closed_on_hostile_or_dead_replies() {
     // protocol-violating opcode
     let fake = start_fake(&root, vec![Reply::Garbage(b"XY")]);
     let error = serial_rpc(&root)
-        .exec(&argv, None, exec_limits())
+        .exec(&argv, None, &exec_limits())
         .unwrap_err()
         .to_string();
     assert!(
@@ -423,7 +439,7 @@ fn serial_rpc_fails_closed_on_hostile_or_dead_replies() {
     // truncated reply (server closes right after the request)
     let fake = start_fake(&root, vec![Reply::Close]);
     let error = serial_rpc(&root)
-        .exec(&argv, None, exec_limits())
+        .exec(&argv, None, &exec_limits())
         .unwrap_err()
         .to_string();
     assert!(
@@ -435,7 +451,7 @@ fn serial_rpc_fails_closed_on_hostile_or_dead_replies() {
     // oversized announced frame: rejected before any body is read
     let fake = start_fake(&root, vec![Reply::Oversize(u32::MAX)]);
     let error = serial_rpc(&root)
-        .exec(&argv, None, exec_limits())
+        .exec(&argv, None, &exec_limits())
         .unwrap_err()
         .to_string();
     assert!(error.contains("protocol cap"), "{error}");
@@ -444,7 +460,7 @@ fn serial_rpc_fails_closed_on_hostile_or_dead_replies() {
     // protocol ERROR reply carries the relay's message
     let fake = start_fake(&root, vec![Reply::Error("relay offline")]);
     let error = serial_rpc(&root)
-        .exec(&argv, None, exec_limits())
+        .exec(&argv, None, &exec_limits())
         .unwrap_err()
         .to_string();
     assert!(error.contains("relay reported an error"), "{error}");
@@ -469,7 +485,7 @@ fn serial_rpc_exchanges_are_bounded_when_the_relay_never_replies() {
         .exec(
             &[std::ffi::OsString::from("x")],
             None,
-            ExecLimits {
+            &ExecLimits {
                 timeout: Duration::from_millis(250),
                 max_stdin_bytes: 1024,
                 max_stdout_bytes: 1024,

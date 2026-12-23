@@ -1,7 +1,13 @@
 #![cfg(unix)]
 //! Interoperability checks between the Rust client and the v2 reference relay.
 
+// Fixture helpers are test assertions, not production code: `#[test]`
+// bodies already unwrap under clippy.toml's allow-unwrap-in-tests, and
+// these helpers sit just outside that scope.
+#![allow(clippy::unwrap_used)]
+
 use micro_rpc::{ExecLimits, SerialRpcClient, UnixSocketDialer};
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -19,6 +25,8 @@ impl Relay {
                 .unwrap_or_else(|e| format!("<unreadable: {e}>"))
         )
     }
+    // A relay that never serves aborts the test with its captured stderr.
+    #[allow(clippy::panic)]
     fn start() -> Self {
         let root = std::env::temp_dir().join(format!(
             "relay-v2-{}-{}",
@@ -93,13 +101,27 @@ fn bin(name: &str) -> String {
     format!("/usr/bin/{name}")
 }
 
-fn limits() -> ExecLimits {
+const fn limits() -> ExecLimits {
     ExecLimits {
         timeout: Duration::from_secs(4),
         max_stdin_bytes: 1024 * 1024,
         max_stdout_bytes: 1024 * 1024,
         max_stderr_bytes: 4096,
     }
+}
+
+/// The raw `STREAM` opcode stays relay-side: the relay must refuse it.
+fn stream_probe_is_refused(relay: &Relay) {
+    let mut socket =
+        std::os::unix::net::UnixStream::connect(relay.root.join("relay.sock")).unwrap();
+    let request = [0, 0, 0, 9, b'S', 0, 0, 0, 1, 0, 0, 0, 2];
+    socket.write_all(&request).unwrap();
+    let mut prefix = [0; 4];
+    socket.read_exact(&mut prefix).unwrap();
+    let mut body = vec![0; u32::from_be_bytes(prefix) as usize];
+    socket.read_exact(&mut body).unwrap();
+    assert_eq!(body[0], b'!');
+    assert!(String::from_utf8_lossy(&body).contains("stream op not supported"));
 }
 
 #[test]
@@ -127,19 +149,9 @@ fn python_relay_v2_client_interop() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("deadline exceeded"), "{error}");
-    let error = rpc.exec(&[bin("true").into()], None, limits()).unwrap();
+    let error = rpc.exec(&[bin("true").into()], None, &limits()).unwrap();
     assert_eq!(error.exit_code, 0);
-    let mut socket =
-        std::os::unix::net::UnixStream::connect(relay.root.join("relay.sock")).unwrap();
-    use std::io::{Read, Write};
-    let request = [0, 0, 0, 9, b'S', 0, 0, 0, 1, 0, 0, 0, 2];
-    socket.write_all(&request).unwrap();
-    let mut prefix = [0; 4];
-    socket.read_exact(&mut prefix).unwrap();
-    let mut body = vec![0; u32::from_be_bytes(prefix) as usize];
-    socket.read_exact(&mut body).unwrap();
-    assert_eq!(body[0], b'!');
-    assert!(String::from_utf8_lossy(&body).contains("stream op not supported"));
+    stream_probe_is_refused(&relay);
 
     #[cfg(target_os = "linux")]
     {

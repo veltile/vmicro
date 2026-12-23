@@ -1,4 +1,8 @@
 //! Deterministic STATS wire transcripts. Keep protocol bytes independent of client code.
+// Fixture helpers are test assertions, not production code: `#[test]`
+// bodies already unwrap under clippy.toml's allow-unwrap-in-tests, and
+// these helpers sit just outside that scope.
+#![allow(clippy::unwrap_used)]
 
 use micro_rpc::{ByteStream, ByteStreamDialer, SerialRpcClient};
 use std::io::{self, Cursor, Read, Write};
@@ -37,11 +41,13 @@ impl ByteStreamDialer for Wire {
     type Stream = FixtureStream;
 
     fn dial(&self, deadline: Instant) -> io::Result<Self::Stream> {
-        let mut record = self.transcript.lock().unwrap();
-        record.dials += 1;
-        record.deadlines.push(deadline);
-        if record.dials != 1 {
-            return Err(io::Error::other("test peer only allowed one connection"));
+        {
+            let mut record = self.transcript.lock().unwrap();
+            record.dials += 1;
+            record.deadlines.push(deadline);
+            if record.dials != 1 {
+                return Err(io::Error::other("test peer only allowed one connection"));
+            }
         }
         Ok(FixtureStream {
             reply: Cursor::new(self.reply.clone()),
@@ -112,6 +118,7 @@ fn stats_remains_on_the_negotiated_connection() {
             .iter()
             .all(|observed| *observed == record.deadlines[0])
     );
+    drop(record);
 }
 
 #[test]
