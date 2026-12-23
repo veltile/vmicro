@@ -30,6 +30,8 @@ repository) is the orchestrator; it consumes a pinned `vmicro` binary.
 
 ## Conventions
 
+Read [Architecture rules](ARCHITECTURE_RULES.md) before changing Rust modules.
+
 - Fail closed. Protocol v1/v2 opcodes reject unknown input.
 - Transfer chunks are at most 6 MiB; see `docs/contract.md`.
 - Guest workload exit codes are 0–125. Codes 126–130 are reserved as
@@ -42,10 +44,18 @@ repository) is the orchestrator; it consumes a pinned `vmicro` binary.
 Run the Rust gate and both target checks:
 
 ```sh
-set -o pipefail; cargo fmt --all -- --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+./scripts/check.sh --baseline
 cargo check --locked --target aarch64-unknown-linux-musl --tests
 cargo check --locked --target x86_64-unknown-linux-gnu --tests
 ```
+
+`scripts/check.sh` is the canonical root-relative gate: `--baseline` is the
+green gate, the default run adds the blocking strict lint audit, and
+`--lint-audit` is the strict audit whose pre-existing findings are reported
+separately, never hidden (the staged contract is described in
+[ARCHITECTURE_RULES.md](ARCHITECTURE_RULES.md)). For the Swift helper, the
+macOS-only admission check is `scripts/check-vz-helper.sh` against the built,
+signed binary.
 
 For Swift changes, run `swift build -c release` in `helpers/vz-micro`; full
 `swift test` is not a reliable check on the development Mac — before
