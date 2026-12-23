@@ -8,6 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 struct Fixture(PathBuf);
 
 impl Fixture {
+    // Fixture helper outside a #[test] body (clippy's test exemption does
+    // not apply): setup failures must abort the test loudly.
+    #[allow(clippy::unwrap_used)]
     fn new() -> Self {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -26,6 +29,9 @@ impl Fixture {
         Self(root)
     }
 
+    // Fixture helper outside a #[test] body (clippy's test exemption does
+    // not apply): a failed invocation must abort the test loudly.
+    #[allow(clippy::unwrap_used)]
     fn cli(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_vmicro"))
             .args(args)
@@ -54,7 +60,7 @@ fn stop_version_requires_standalone_version_or_errors_on_mixed_operands() {
         let standalone = f.cli(&["stop", flag]);
         assert_eq!(standalone.status.code(), Some(0), "{standalone:?}");
         assert_eq!(standalone.stdout, host.stdout);
-        assert!(standalone.stderr.is_empty());
+        assert_eq!(standalone.stderr, b"");
 
         for args in [
             &["stop", "--checked=true", "--name", "worker", flag][..],
@@ -64,7 +70,7 @@ fn stop_version_requires_standalone_version_or_errors_on_mixed_operands() {
         ] {
             let invalid = f.cli(args);
             assert_eq!(invalid.status.code(), Some(2), "{args:?}: {invalid:?}");
-            assert!(invalid.stdout.is_empty());
+            assert_eq!(invalid.stdout, b"");
             assert!(String::from_utf8_lossy(&invalid.stderr).contains("error:"));
         }
     }
