@@ -50,7 +50,7 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 #[cfg(any(target_os = "linux", test))]
 const AGENT_CGROUP: &str = "/sys/fs/cgroup/agent";
 #[cfg(test)]
-fn pids_setup_plan() -> [&'static str; 5] {
+const fn pids_setup_plan() -> [&'static str; 5] {
     [
         "mount-cgroup2",
         "create-agent-cgroup",
@@ -128,6 +128,7 @@ fn kmsg_sink() -> Option<&'static std::fs::File> {
 /// Whether this process was exec'd by the kernel as init (PID 1): the gate
 /// for every PID-1-only behaviour ([`install`], the panic-free [`log_line`]
 /// sink, the transport-end park decision).
+#[must_use]
 pub fn is_pid1() -> bool {
     std::process::id() == 1
 }
@@ -165,6 +166,10 @@ pub fn log_line(args: fmt::Arguments<'_>) {
 /// As PID 1 it goes through the panic-free [`log_line`] (the console may
 /// already be lost); in every other process the ordinary `eprintln!`
 /// behaviour, unchanged.
+// The non-PID-1 diagnostic contract is that ordinary `eprintln!`
+// behaviour (see the module documentation): the narrow allow keeps the
+// historical console path.
+#[allow(clippy::print_stderr)]
 pub fn log_start_failure(args: fmt::Arguments<'_>) {
     if is_pid1() {
         log_line(args);
@@ -196,7 +201,8 @@ pub enum TransportEnd {
 ///
 /// Any other process propagates the serving code. See [`TransportEnd`],
 /// [`park`], and the SIGTERM note there.
-pub fn transport_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
+#[must_use]
+pub const fn transport_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
     if is_pid1 {
         TransportEnd::Park
     } else {
@@ -215,7 +221,8 @@ pub fn transport_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
 /// unchanged. At parse time the PID-1 hardening is not installed yet, so
 /// this park is a plain sleep loop; the host stopping the VM reclaims it.
 /// See [`TransportEnd`] and [`transport_end_decision`].
-pub fn usage_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
+#[must_use]
+pub const fn usage_end_decision(is_pid1: bool, code: i32) -> TransportEnd {
     transport_end_decision(is_pid1, code)
 }
 
@@ -250,7 +257,12 @@ fn install_sigterm_handler() {
         libc::sigemptyset(std::ptr::addr_of_mut!(action.sa_mask));
         action.sa_sigaction = on_sigterm as extern "C" fn(libc::c_int) as usize;
         action.sa_flags = 0;
-        if libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) != 0 {
+        if libc::sigaction(
+            libc::SIGTERM,
+            std::ptr::addr_of!(action),
+            std::ptr::null_mut(),
+        ) != 0
+        {
             log_line(format_args!(
                 "vmagent: cannot install the SIGTERM handler: {} (continuing)",
                 std::io::Error::last_os_error()
@@ -271,7 +283,8 @@ fn spawn_reaper() {
         .spawn(|| {
             loop {
                 let mut status: libc::c_int = 0;
-                let rc = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                let rc =
+                    unsafe { libc::waitpid(-1, std::ptr::addr_of_mut!(status), libc::WNOHANG) };
                 if rc > 0 {
                     exec::store_if_tracked(rc, status);
                 }
@@ -291,15 +304,15 @@ fn set_console_raw() {
     }
     unsafe {
         let mut termios: libc::termios = std::mem::zeroed();
-        if libc::tcgetattr(0, &mut termios) != 0 {
+        if libc::tcgetattr(0, std::ptr::addr_of_mut!(termios)) != 0 {
             log_line(format_args!(
                 "vmagent: cannot read console attributes: {} (continuing)",
                 std::io::Error::last_os_error()
             ));
             return;
         }
-        libc::cfmakeraw(&mut termios);
-        if libc::tcsetattr(0, libc::TCSANOW, &termios) != 0 {
+        libc::cfmakeraw(std::ptr::addr_of_mut!(termios));
+        if libc::tcsetattr(0, libc::TCSANOW, std::ptr::addr_of!(termios)) != 0 {
             log_line(format_args!(
                 "vmagent: cannot set raw console mode: {} (continuing)",
                 std::io::Error::last_os_error()
@@ -493,7 +506,7 @@ fn clamp_pids() {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn clamp_pids() {}
+const fn clamp_pids() {}
 
 #[cfg(test)]
 mod tests {

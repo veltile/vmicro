@@ -70,176 +70,35 @@ enum Transport {
     Listen(PathBuf),
 }
 
+/// The parsed agent configuration: transport selection plus overrides.
+struct Options {
+    transport: Option<Transport>,
+    workspace: Option<PathBuf>,
+    stdio: bool,
+    forwards: Vec<forward::Forward>,
+}
+
+/// A usage end of argument parsing: `-h`/`--help` (exit 0) or an error
+/// message carrying the usage text (exit 2). Both go through
+/// `pid1::usage_end_decision` like every other end.
+enum UsageEnd {
+    Help,
+    Error(String),
+}
+
 fn main() -> ExitCode {
     // Snapshot where parsing begins: every usage end below decides from
     // this alone ([`usage_error`]/[`usage_help`] ->
     // `pid1::usage_end_decision`) — before install(), before any
     // transport; nothing but the process's own PID.
     let is_pid1 = pid1::is_pid1();
-    let mut transport: Option<Transport> = None;
-    let mut workspace: Option<PathBuf> = None;
-    let mut stdio = false;
-    let mut hyper_vmid: Option<[u8; 16]> = None;
-    let mut hyper_service: Option<[u8; 16]> = None;
-    let mut hyper_mode = false;
-    let mut forwards = Vec::new();
-    let mut args = std::env::args_os().skip(1);
-    while let Some(arg) = args.next() {
-        let name = arg.to_string_lossy().into_owned();
-        match name.as_str() {
-            "--listen" => match args.next() {
-                Some(value) => transport = Some(Transport::Listen(PathBuf::from(value))),
-                None => {
-                    return usage_error(
-                        is_pid1,
-                        format_args!("vmagent: --listen requires a path\n{USAGE}"),
-                    );
-                }
-            },
-            "--forward" => match args.next() {
-                Some(value) => match forward::parse(&value.to_string_lossy()) {
-                    Ok(item)
-                        if !forwards
-                            .iter()
-                            .any(|f: &forward::Forward| f.port == item.port)
-                            && forwards.len() < 8 =>
-                    {
-                        forwards.push(item)
-                    }
-                    Ok(_) => {
-                        return usage_error(
-                            is_pid1,
-                            format_args!(
-                                "vmagent: duplicate forward port or more than 8 forwards\n{USAGE}"
-                            ),
-                        );
-                    }
-                    Err(message) => {
-                        return usage_error(
-                            is_pid1,
-                            format_args!("vmagent: --forward {message}\n{USAGE}"),
-                        );
-                    }
-                },
-                None => {
-                    return usage_error(
-                        is_pid1,
-                        format_args!("vmagent: --forward requires <port>:<socket>\n{USAGE}"),
-                    );
-                }
-            },
-            "--hypervsock-vmid" | "--hypervsock-service" => {
-                let option = name.clone();
-                let Some(value) = args.next() else {
-                    return usage_error(
-                        is_pid1,
-                        format_args!(
-                            "vmagent: {option} requires a 16-byte hex identifier\n{USAGE}"
-                        ),
-                    );
-                };
-                match hypervsock::parse_hex_id(&value.to_string_lossy()) {
-                    Ok(id) if option == "--hypervsock-vmid" => hyper_vmid = Some(id),
-                    Ok(id) => hyper_service = Some(id),
-                    Err(message) => {
-                        return usage_error(
-                            is_pid1,
-                            format_args!("vmagent: {option}: {message}\n{USAGE}"),
-                        );
-                    }
-                }
-            }
-            "--hypervsock" => {
-                if !cfg!(target_os = "linux") {
-                    return usage_error(
-                        is_pid1,
-                        format_args!("vmagent: --hypervsock requires Linux hv_sock\n{USAGE}"),
-                    );
-                }
-                hyper_mode = true;
-            }
-            "--vsock" => {
-                if !vsock::SUPPORTED {
-                    return usage_error(
-                        is_pid1,
-                        format_args!("vmagent: --vsock requires a linux guest (AF_VSOCK)\n{USAGE}"),
-                    );
-                }
-                // Optional port: a following non-flag argument is the
-                // port; a flag (or end of argv) selects the default
-                // bridge port.
-                let port = match vsock::parse_optional_port(args.next().as_deref()) {
-                    Ok(port) => port,
-                    Err(message) => {
-                        return usage_error(
-                            is_pid1,
-                            format_args!("vmagent: --vsock {message}\n{USAGE}"),
-                        );
-                    }
-                };
-                transport = Some(Transport::Vsock(port));
-            }
-            "--vsock-listen" => {
-                if !vsock::SUPPORTED {
-                    return usage_error(
-                        is_pid1,
-                        format_args!(
-                            "vmagent: --vsock-listen requires a linux guest (AF_VSOCK)\n{USAGE}"
-                        ),
-                    );
-                }
-                // Optional port, parsed by the same rule as --vsock.
-                let port = match vsock::parse_optional_port(args.next().as_deref()) {
-                    Ok(port) => port,
-                    Err(message) => {
-                        return usage_error(
-                            is_pid1,
-                            format_args!("vmagent: --vsock-listen {message}\n{USAGE}"),
-                        );
-                    }
-                };
-                transport = Some(Transport::VsockListen(port));
-            }
-            "--workspace" => match args.next() {
-                Some(value) => workspace = Some(PathBuf::from(value)),
-                None => {
-                    return usage_error(
-                        is_pid1,
-                        format_args!("vmagent: --workspace requires a directory\n{USAGE}"),
-                    );
-                }
-            },
-            "--stdio" => stdio = true,
-            "-h" | "--help" => {
-                return usage_help(is_pid1, format_args!("{USAGE}"));
-            }
-            other => {
-                return usage_error(
-                    is_pid1,
-                    format_args!("vmagent: unrecognized argument {other:?}\n{USAGE}"),
-                );
-            }
+    let options = match parse_args() {
+        Ok(options) => options,
+        Err(UsageEnd::Help) => return usage_help(is_pid1, format_args!("{USAGE}")),
+        Err(UsageEnd::Error(message)) => {
+            return usage_error(is_pid1, format_args!("{message}"));
         }
-    }
-    if hyper_mode {
-        match (hyper_vmid, hyper_service) {
-            (Some(vmid), Some(service)) => transport = Some(Transport::HyperVsock(vmid, service)),
-            _ => {
-                return usage_error(
-                    is_pid1,
-                    format_args!(
-                        "vmagent: --hypervsock requires --hypervsock-vmid and --hypervsock-service\n{USAGE}"
-                    ),
-                );
-            }
-        }
-    }
-    if stdio && transport.is_some() {
-        return usage_error(
-            is_pid1,
-            format_args!("vmagent: --stdio cannot be combined with a transport mode\n{USAGE}"),
-        );
-    }
+    };
 
     // PID-1 hardening only applies when the kernel exec'd us as init; on a
     // normal host this is a no-op (see guest_agent::pid1).
@@ -247,19 +106,201 @@ fn main() -> ExitCode {
         pid1::install();
     }
 
-    let agent = Agent::new(workspace.unwrap_or_else(|| PathBuf::from(DEFAULT_WORKSPACE)));
-    let agent = if matches!(&transport, Some(Transport::VsockListen(_))) {
+    let agent = Agent::new(
+        options
+            .workspace
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_WORKSPACE)),
+    );
+    let agent = if matches!(options.transport, Some(Transport::VsockListen(_))) {
         agent.with_workspace_flush()
     } else {
         agent
     };
-    match transport {
+    match options.transport {
         Some(Transport::Listen(path)) => listen_mode(&agent, &path),
-        Some(Transport::Vsock(port)) => vsock_mode(&agent, port, forwards),
-        Some(Transport::VsockListen(port)) => vsock_listen_mode(&agent, port, forwards),
+        Some(Transport::Vsock(port)) => vsock_mode(&agent, port, &options.forwards),
+        Some(Transport::VsockListen(port)) => vsock_listen_mode(&agent, port, options.forwards),
         Some(Transport::HyperVsock(vmid, service)) => hypervsock_mode(&agent, vmid, service),
         None => console_mode(&agent),
     }
+}
+
+/// Parse argv into the agent configuration — the exact grammar of the
+/// module documentation and `USAGE`: the last transport flag wins, and any
+/// unrecognized argument, missing value, or conflicting combination is a
+/// usage end.
+fn parse_args() -> Result<Options, UsageEnd> {
+    let mut options = Options {
+        transport: None,
+        workspace: None,
+        stdio: false,
+        forwards: Vec::new(),
+    };
+    let mut hyper_vmid: Option<[u8; 16]> = None;
+    let mut hyper_service: Option<[u8; 16]> = None;
+    let mut hyper_mode = false;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        let name = arg.to_string_lossy().into_owned();
+        match name.as_str() {
+            "--listen" => {
+                let value = require_value(&mut args, "--listen", "a path")?;
+                options.transport = Some(Transport::Listen(PathBuf::from(value)));
+            }
+            "--forward" => take_forward(&mut args, &mut options.forwards)?,
+            "--hypervsock-vmid" | "--hypervsock-service" => {
+                take_hyper_id(&mut args, &name, &mut hyper_vmid, &mut hyper_service)?;
+            }
+            "--hypervsock" => {
+                if !cfg!(target_os = "linux") {
+                    return Err(UsageEnd::Error(format!(
+                        "vmagent: --hypervsock requires Linux hv_sock\n{USAGE}"
+                    )));
+                }
+                hyper_mode = true;
+            }
+            "--vsock" => take_vsock_transport(&mut args, "--vsock", &mut options.transport)?,
+            "--vsock-listen" => {
+                take_vsock_transport(&mut args, "--vsock-listen", &mut options.transport)?;
+            }
+            "--workspace" => {
+                let value = require_value(&mut args, "--workspace", "a directory")?;
+                options.workspace = Some(PathBuf::from(value));
+            }
+            "--stdio" => options.stdio = true,
+            "-h" | "--help" => return Err(UsageEnd::Help),
+            other => {
+                return Err(UsageEnd::Error(format!(
+                    "vmagent: unrecognized argument {other:?}\n{USAGE}"
+                )));
+            }
+        }
+    }
+    finish_options(options, hyper_vmid, hyper_service, hyper_mode)
+}
+
+/// Require the value argument of a flag, or end the usage with the flag's
+/// message (the historical argv contract, unchanged).
+fn require_value(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    flag: &str,
+    what: &str,
+) -> Result<std::ffi::OsString, UsageEnd> {
+    args.next()
+        .ok_or_else(|| UsageEnd::Error(format!("vmagent: {flag} requires {what}\n{USAGE}")))
+}
+
+/// Consume one `--forward <port>:<socket>` value into `forwards`, refusing
+/// duplicates and more than 8 forwards.
+fn take_forward(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    forwards: &mut Vec<forward::Forward>,
+) -> Result<(), UsageEnd> {
+    let value = require_value(args, "--forward", "<port>:<socket>")?;
+    match forward::parse(&value.to_string_lossy()) {
+        Ok(item)
+            if !forwards
+                .iter()
+                .any(|f: &forward::Forward| f.port == item.port)
+                && forwards.len() < 8 =>
+        {
+            forwards.push(item);
+            Ok(())
+        }
+        Ok(_) => Err(UsageEnd::Error(format!(
+            "vmagent: duplicate forward port or more than 8 forwards\n{USAGE}"
+        ))),
+        Err(message) => Err(UsageEnd::Error(format!(
+            "vmagent: --forward {message}\n{USAGE}"
+        ))),
+    }
+}
+
+/// Consume one `--hypervsock-vmid` / `--hypervsock-service` value into its
+/// identifier slot.
+fn take_hyper_id(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    option: &str,
+    hyper_vmid: &mut Option<[u8; 16]>,
+    hyper_service: &mut Option<[u8; 16]>,
+) -> Result<(), UsageEnd> {
+    let Some(value) = args.next() else {
+        return Err(UsageEnd::Error(format!(
+            "vmagent: {option} requires a 16-byte hex identifier\n{USAGE}"
+        )));
+    };
+    match hypervsock::parse_hex_id(&value.to_string_lossy()) {
+        Ok(id) if option == "--hypervsock-vmid" => *hyper_vmid = Some(id),
+        Ok(id) => *hyper_service = Some(id),
+        Err(message) => {
+            return Err(UsageEnd::Error(format!(
+                "vmagent: {option}: {message}\n{USAGE}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Consume one `--vsock [port]` or `--vsock-listen [port]` option into
+/// `transport`: the optional port follows the shared flag rule, and off
+/// linux the mode itself is refused up front.
+fn take_vsock_transport(
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    flag: &str,
+    transport: &mut Option<Transport>,
+) -> Result<(), UsageEnd> {
+    if !vsock::SUPPORTED {
+        return Err(UsageEnd::Error(format!(
+            "vmagent: {flag} requires a linux guest (AF_VSOCK)\n{USAGE}"
+        )));
+    }
+    // Optional port: a following non-flag argument is the port; a flag
+    // (or end of argv) selects the default bridge port.
+    let port = vsock::parse_optional_port(args.next().as_deref())
+        .map_err(|message| UsageEnd::Error(format!("vmagent: {flag} {message}\n{USAGE}")))?;
+    *transport = Some(if flag == "--vsock-listen" {
+        Transport::VsockListen(port)
+    } else {
+        Transport::Vsock(port)
+    });
+    Ok(())
+}
+
+/// Complete the parse: pair the Hyper-V identifiers with `--hypervsock`
+/// (the last transport flag wins, so a Hyper-V selection overwrites an
+/// earlier one) and refuse `--stdio` combined with any transport flag.
+fn finish_options(
+    mut options: Options,
+    hyper_vmid: Option<[u8; 16]>,
+    hyper_service: Option<[u8; 16]>,
+    hyper_mode: bool,
+) -> Result<Options, UsageEnd> {
+    if hyper_mode {
+        match (hyper_vmid, hyper_service) {
+            (Some(vmid), Some(service)) => {
+                options.transport = Some(Transport::HyperVsock(vmid, service));
+            }
+            _ => {
+                return Err(UsageEnd::Error(format!(
+                    "vmagent: --hypervsock requires --hypervsock-vmid and --hypervsock-service\n{USAGE}"
+                )));
+            }
+        }
+    }
+    if options.stdio && options.transport.is_some() {
+        return Err(UsageEnd::Error(format!(
+            "vmagent: --stdio cannot be combined with a transport mode\n{USAGE}"
+        )));
+    }
+    Ok(options)
+}
+
+/// The process exit code for a serving or usage end. The vmagent exit
+/// contract keeps every code in 0..=255 (see `docs/contract.md`), so the
+/// narrowing cast cannot truncate or lose a sign.
+#[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+fn exit_code(code: i32) -> ExitCode {
+    ExitCode::from(code as u8)
 }
 
 /// The usage-error end of argument parsing (exit 2), decided by
@@ -268,11 +309,14 @@ fn main() -> ExitCode {
 /// panic-free [`pid1::log_line`] (never `eprintln!`) and the agent parks,
 /// because its own argument parsing must not end it any more than a
 /// transport end may.
+// The non-PID-1 usage contract is the historical stderr message (and the
+// `-h`/`--help` stdout text in [`usage_help`]), unchanged.
+#[allow(clippy::print_stderr)]
 fn usage_error(is_pid1: bool, message: fmt::Arguments<'_>) -> ExitCode {
     match pid1::usage_end_decision(is_pid1, 2) {
         pid1::TransportEnd::Exit(code) => {
             eprintln!("{message}");
-            ExitCode::from(code as u8)
+            exit_code(code)
         }
         pid1::TransportEnd::Park => {
             pid1::log_line(message);
@@ -285,11 +329,12 @@ fn usage_error(is_pid1: bool, message: fmt::Arguments<'_>) -> ExitCode {
 /// [`usage_error`], with the historical exit 0 and the usage text on
 /// stdout (stderr carries diagnostics only) — as PID 1 it parks instead,
 /// since printing help must not end the machine's init.
+#[allow(clippy::print_stdout)]
 fn usage_help(is_pid1: bool, message: fmt::Arguments<'_>) -> ExitCode {
     match pid1::usage_end_decision(is_pid1, 0) {
         pid1::TransportEnd::Exit(code) => {
             println!("{message}");
-            ExitCode::from(code as u8)
+            exit_code(code)
         }
         pid1::TransportEnd::Park => {
             pid1::log_line(message);
@@ -308,7 +353,7 @@ fn usage_help(is_pid1: bool, message: fmt::Arguments<'_>) -> ExitCode {
 /// SIGTERM handler.
 fn transport_end(transport: &str, reason: fmt::Arguments<'_>, code: i32) -> ExitCode {
     match pid1::transport_end_decision(pid1::is_pid1(), code) {
-        pid1::TransportEnd::Exit(code) => ExitCode::from(code as u8),
+        pid1::TransportEnd::Exit(code) => exit_code(code),
         pid1::TransportEnd::Park => {
             pid1::log_line(format_args!(
                 "vmagent: {transport} ended ({reason}); PID 1 stays up, the host decides"
@@ -365,7 +410,7 @@ fn hypervsock_mode(agent: &Agent, vmid: [u8; 16], service: [u8; 16]) -> ExitCode
 /// desynchronization can arise, and only its SIGTERM handler ends it.
 /// The per-connection modes (`--listen`, `--vsock-listen`) drop the broken
 /// connection and keep serving — each one is a fresh frame boundary.
-fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> ExitCode {
+fn vsock_mode(agent: &Agent, port: u32, forwards: &[forward::Forward]) -> ExitCode {
     let mut forwards_started = false;
     loop {
         let stream = match vsock::connect_host(port) {
@@ -380,14 +425,8 @@ fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> Exit
         };
         if !forwards_started {
             forwards_started = true;
-            for item in forwards.clone() {
-                let _ = std::thread::Builder::new()
-                    .name(format!("forward-{}", item.port))
-                    .spawn(move || {
-                        if let Err(e) = forward::serve(item) {
-                            eprintln!("vmagent: forward listener failed: {e}");
-                        }
-                    });
+            for item in forwards {
+                spawn_forward(item.clone());
             }
         }
         let mut reader = match stream.try_clone() {
@@ -408,6 +447,21 @@ fn vsock_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> Exit
         // Clean frame-boundary EOF: the host closed its side; dial again
         // for the next request.
     }
+}
+
+/// Start one forward bridge thread: the thread owns the forward and serves
+/// it until its listener fails. A listener failure is reported on plain
+/// stderr by the thread itself (a panic there cannot kill PID 1) and never
+/// ends the agent.
+#[allow(clippy::print_stderr)]
+fn spawn_forward(item: forward::Forward) {
+    let _ = std::thread::Builder::new()
+        .name(format!("forward-{}", item.port))
+        .spawn(move || {
+            if let Err(e) = forward::serve(&item) {
+                eprintln!("vmagent: forward listener failed: {e}");
+            }
+        });
 }
 
 /// The accepted-connection source of [`vsock_listen_mode`]: an endless
@@ -479,13 +533,7 @@ fn vsock_listen_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) 
     // The transport is up: start the forward listeners here, the same
     // point the dial mode reaches after its first successful connection.
     for item in forwards {
-        let _ = std::thread::Builder::new()
-            .name(format!("forward-{}", item.port))
-            .spawn(move || {
-                if let Err(e) = forward::serve(item) {
-                    eprintln!("vmagent: forward listener failed: {e}");
-                }
-            });
+        spawn_forward(item);
     }
     // The connection source never ends (each accept blocks); if it ever
     // did return, PID 1 keeps serving the console instead of exiting.
@@ -508,6 +556,10 @@ fn console_mode(agent: &Agent) -> ExitCode {
     transport_end("console", format_args!("serve code {code}"), code)
 }
 
+// The listen-path diagnostics below keep the quoted `Debug` rendering of
+// the socket path on the console: an empty, newline-bearing, or otherwise
+// invisible path must stay delimited and visible in the operator log.
+#[allow(clippy::unnecessary_debug_formatting)]
 fn listen_mode(agent: &Agent, path: &PathBuf) -> ExitCode {
     let raw = path.as_os_str().as_encoded_bytes();
     if raw.is_empty() || raw.contains(&0) {

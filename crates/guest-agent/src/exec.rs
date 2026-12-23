@@ -62,7 +62,7 @@ struct Slot {
 
 impl Slot {
     const fn empty() -> Self {
-        Slot {
+        Self {
             pgid: AtomicI32::new(0),
             status: AtomicI32::new(STATUS_PENDING),
         }
@@ -124,8 +124,7 @@ fn kill_group(pgid: i32) -> Result<bool, Rejection> {
         return Ok(true);
     }
     match std::io::Error::last_os_error().raw_os_error() {
-        Some(libc::ESRCH) => Ok(false),
-        Some(libc::EPERM) => Ok(false),
+        Some(libc::ESRCH | libc::EPERM) => Ok(false),
         Some(_) => Err(Rejection::Refused(format!(
             "agent internal error: kill of process group {pgid} failed"
         ))),
@@ -174,7 +173,7 @@ struct Pipes {
 
 impl Pipes {
     fn new() -> Arc<Self> {
-        Arc::new(Pipes {
+        Arc::new(Self {
             stdout: Mutex::new(Vec::new()),
             stderr: Mutex::new(Vec::new()),
             overflow: AtomicBool::new(false),
@@ -184,41 +183,44 @@ impl Pipes {
     }
 
     fn take_output(&self) -> (Vec<u8>, Vec<u8>, bool) {
-        let mut stdout_guard = self.stdout.lock().expect("stdout buffer lock");
-        let mut stderr_guard = self.stderr.lock().expect("stderr buffer lock");
-        let stdout = std::mem::take(&mut *stdout_guard);
-        let stderr = std::mem::take(&mut *stderr_guard);
+        let stdout = {
+            let mut stdout_guard = lock_output(&self.stdout, "stdout buffer lock");
+            std::mem::take(&mut *stdout_guard)
+        };
+        let stderr = {
+            let mut stderr_guard = lock_output(&self.stderr, "stderr buffer lock");
+            std::mem::take(&mut *stderr_guard)
+        };
         let overflow = self.overflow.load(Ordering::Acquire);
         (stdout, stderr, overflow)
     }
 }
 
+/// Lock one captured-output buffer. Poisoning is an impossible state — the
+/// reader threads only append drained bytes — and the panic is the
+/// deliberate fail-closed contract: the serving loop turns it into an
+/// ERROR frame instead of answering with partial output.
+#[allow(clippy::expect_used)]
+fn lock_output<'a>(
+    buffer: &'a Mutex<Vec<u8>>,
+    which: &'static str,
+) -> std::sync::MutexGuard<'a, Vec<u8>> {
+    buffer.lock().expect(which)
+}
+
 fn spawn_reader(pipe: impl Read + Send + 'static, key: u8, pipes: Arc<Pipes>) {
     thread::spawn(move || {
         let mut pipe = pipe;
+        // One 64 KiB drain chunk per reader thread mirrors the relay's
+        // READ_CHUNK; reader thread stacks are megabytes, so the stack
+        // array is fine here.
+        #[allow(clippy::large_stack_arrays)]
         let mut chunk = [0u8; READ_CHUNK];
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => {
-                    let mut buffer = match key {
-                        0 => pipes.stdout.lock().expect("stdout buffer lock"),
-                        _ => pipes.stderr.lock().expect("stderr buffer lock"),
-                    };
-                    let space = OUTPUT_CAP_BYTES.saturating_sub(buffer.len());
-                    if space == 0 {
-                        // Drained but discarded: the child must never block
-                        // on a full pipe, yet output is never returned
-                        // silently truncated.
-                        pipes.overflow.store(true, Ordering::Release);
-                    } else if n <= space {
-                        buffer.extend_from_slice(&chunk[..n]);
-                    } else {
-                        buffer.extend_from_slice(&chunk[..space]);
-                        pipes.overflow.store(true, Ordering::Release);
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Ok(n) => store_chunk(&pipes, key, &chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 // A read error after the group is killed behaves like EOF;
                 // the exit status or the deadline verdict carries the result.
                 Err(_) => break,
@@ -232,14 +234,45 @@ fn spawn_reader(pipe: impl Read + Send + 'static, key: u8, pipes: Arc<Pipes>) {
     });
 }
 
+/// Append one drained chunk to the keyed output buffer under the capture
+/// cap: bytes past the cap are discarded with the overflow flag set —
+/// never returned silently truncated.
+fn store_chunk(pipes: &Pipes, key: u8, chunk: &[u8]) {
+    let mut buffer = match key {
+        0 => lock_output(&pipes.stdout, "stdout buffer lock"),
+        _ => lock_output(&pipes.stderr, "stderr buffer lock"),
+    };
+    let space = OUTPUT_CAP_BYTES.saturating_sub(buffer.len());
+    if space == 0 {
+        // Drained but discarded: the child must never block
+        // on a full pipe, yet output is never returned
+        // silently truncated.
+        pipes.overflow.store(true, Ordering::Release);
+    } else if chunk.len() <= space {
+        buffer.extend_from_slice(chunk);
+    } else {
+        buffer.extend_from_slice(&chunk[..space]);
+        pipes.overflow.store(true, Ordering::Release);
+    }
+    drop(buffer);
+}
+
+/// Monotonic-ish wall clock in milliseconds, 0 before the epoch. The
+/// truncating cast cannot truncate: u128 milliseconds exceed `u64::MAX`
+/// only ~584 million years after the epoch.
+#[allow(clippy::cast_possible_truncation)]
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn exit_code_of(raw: i32) -> u32 {
+/// The workload exit code of a raw waitpid status: 0..=255, with the 128 +
+/// N shell convention for signals. Exit statuses and signal numbers are
+/// non-negative, and both paths mask to the low 8 bits, so the casts
+/// cannot lose a sign or truncate.
+#[allow(clippy::cast_sign_loss)]
+const fn exit_code_of(raw: i32) -> u32 {
     if libc::WIFSIGNALED(raw) {
         // Shell convention: killed by signal N is reported as 128 + N.
         ((128 + libc::WTERMSIG(raw)) as u32) & 0xFF
@@ -263,7 +296,7 @@ fn poll_status(pid: i32, slot: usize) -> Option<i32> {
         return slot_status(slot);
     }
     let mut status: libc::c_int = 0;
-    let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    let rc = unsafe { libc::waitpid(pid, std::ptr::addr_of_mut!(status), libc::WNOHANG) };
     if rc == pid {
         Some(status)
     } else if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
@@ -393,6 +426,8 @@ pub fn run(
     let mut child = command
         .spawn()
         .map_err(|e| Rejection::Refused(format!("cannot exec argv[0]: {e}")))?;
+    // Kernel pids are positive and far below i32::MAX; waitpid takes i32.
+    #[allow(clippy::cast_possible_wrap)]
     let pid = child.id() as i32;
     let Some(slot) = register(pid) else {
         let _ = kill_group(pid);
@@ -410,11 +445,17 @@ pub fn run(
     }
     drop(child);
     let code = exit_code_of(status);
+    // Captured output is capped at OUTPUT_CAP_BYTES, far below u32::MAX:
+    // the announced reply lengths cannot truncate.
+    #[allow(clippy::cast_possible_truncation)]
+    let stdout_len = stdout.len() as u32;
+    #[allow(clippy::cast_possible_truncation)]
+    let stderr_len = stderr.len() as u32;
     let mut reply = vec![reply_opcode];
     reply.extend_from_slice(&code.to_be_bytes());
-    reply.extend_from_slice(&(stdout.len() as u32).to_be_bytes());
+    reply.extend_from_slice(&stdout_len.to_be_bytes());
     reply.extend_from_slice(&stdout);
-    reply.extend_from_slice(&(stderr.len() as u32).to_be_bytes());
+    reply.extend_from_slice(&stderr_len.to_be_bytes());
     reply.extend_from_slice(&stderr);
     Ok(reply)
 }

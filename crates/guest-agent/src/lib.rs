@@ -159,15 +159,17 @@ pub enum Rejection {
 
 impl Rejection {
     /// Return the diagnostic sent to the peer in an ERROR frame.
+    #[must_use]
     pub fn message(&self) -> &str {
         match self {
-            Rejection::Refused(message) | Rejection::Fatal(message) => message,
+            Self::Refused(message) | Self::Fatal(message) => message,
         }
     }
 
     /// Whether the rejection requires the serving loop to stop.
-    pub fn fatal(&self) -> bool {
-        matches!(self, Rejection::Fatal(_))
+    #[must_use]
+    pub const fn fatal(&self) -> bool {
+        matches!(self, Self::Fatal(_))
     }
 }
 
@@ -221,12 +223,14 @@ impl Agent {
     }
 
     /// Require a separately mounted workspace for an acknowledged flush.
-    pub fn with_workspace_flush(mut self) -> Self {
+    #[must_use]
+    pub const fn with_workspace_flush(mut self) -> Self {
         self.workspace_flush = true;
         self
     }
 
     /// Return the workspace root used for guest file transfers.
+    #[must_use]
     pub fn workspace(&self) -> &Path {
         &self.workspace
     }
@@ -244,20 +248,7 @@ impl Agent {
             return Err(Rejection::Refused("empty request payload".into()));
         };
         match opcode {
-            OP_PING => {
-                if payload.len() == 2 && payload[1] == PROTOCOL_VERSION {
-                    let workspace_feature = if cfg!(target_os = "linux") && self.workspace_flush {
-                        framing::OP_FEATURE_FLUSH_WORKSPACE
-                    } else {
-                        0
-                    };
-                    Ok(vec![OP_PING, OP_FEATURES | workspace_feature])
-                } else if payload.len() == 1 {
-                    Ok(vec![OP_PING])
-                } else {
-                    Err(Rejection::Refused("PING carries a body".into()))
-                }
-            }
+            OP_PING => self.ping_reply(payload),
             #[cfg(target_os = "linux")]
             micro_rpc::stats::OP_STATS => {
                 if payload.len() != 1 {
@@ -267,40 +258,10 @@ impl Agent {
             }
             #[cfg(target_os = "linux")]
             framing::OP_FLUSH_ROOT => {
-                use std::os::fd::AsRawFd as _;
                 if payload.len() != 1 {
                     return Err(Rejection::Refused("FLUSH_ROOT carries a body".into()));
                 }
-                use std::os::unix::fs::MetadataExt as _;
-                let root = std::fs::File::open("/").map_err(refused)?;
-                let root_device = root.metadata().map_err(refused)?.dev();
-                let sync = |filesystem: &std::fs::File| {
-                    // SAFETY: the open descriptor remains valid through syncfs.
-                    if unsafe { libc::syncfs(filesystem.as_raw_fd()) } != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    Ok(())
-                };
-                if self.workspace_flush {
-                    flush_guest_filesystems(&self.workspace, |path| {
-                        if path == Path::new("/") {
-                            return sync(&root);
-                        }
-                        let workspace = std::fs::File::open(path)?;
-                        if !workspace.metadata()?.is_dir()
-                            || workspace.metadata()?.dev() == root_device
-                        {
-                            return Err(io::Error::other(
-                                "separate workspace filesystem is not mounted",
-                            ));
-                        }
-                        sync(&workspace)
-                    })
-                    .map_err(refused)?;
-                } else {
-                    sync(&root).map_err(refused)?;
-                }
-                Ok(vec![framing::OP_FLUSH_ROOT])
+                self.flush_root_reply()
             }
             OP_EXEC => {
                 let (argv, stdin_bytes) = framing::parse_exec_body(payload).map_err(refused)?;
@@ -335,10 +296,67 @@ impl Agent {
             _ => Err(Rejection::Fatal(format!("unknown opcode 0x{opcode:02X}"))),
         }
     }
+
+    /// The PING reply for a well-formed v1/v2 ping, or the refusal of a
+    /// ping that carries a body. The versioned reply advertises this
+    /// build's feature mask plus the workspace-flush feature when this
+    /// agent requires a separately mounted workspace filesystem.
+    fn ping_reply(&self, payload: &[u8]) -> Result<Vec<u8>, Rejection> {
+        if payload.len() == 2 && payload[1] == PROTOCOL_VERSION {
+            let workspace_feature = if cfg!(target_os = "linux") && self.workspace_flush {
+                framing::OP_FEATURE_FLUSH_WORKSPACE
+            } else {
+                0
+            };
+            Ok(vec![OP_PING, OP_FEATURES | workspace_feature])
+        } else if payload.len() == 1 {
+            Ok(vec![OP_PING])
+        } else {
+            Err(Rejection::Refused("PING carries a body".into()))
+        }
+    }
+
+    /// The FLUSH_ROOT reply: syncfs the guest root (and, when a separate
+    /// workspace flush is required, the workspace filesystem after the
+    /// root), refused when a filesystem cannot be opened or flushed or
+    /// when the workspace is not actually a separate device.
+    #[cfg(target_os = "linux")]
+    fn flush_root_reply(&self) -> Result<Vec<u8>, Rejection> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let root = std::fs::File::open("/").map_err(refused)?;
+        let root_device = root.metadata().map_err(refused)?.dev();
+        let sync = |filesystem: &std::fs::File| {
+            // SAFETY: the open descriptor remains valid through syncfs.
+            if unsafe { libc::syncfs(filesystem.as_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        if self.workspace_flush {
+            flush_guest_filesystems(&self.workspace, |path| {
+                if path == Path::new("/") {
+                    return sync(&root);
+                }
+                let workspace = std::fs::File::open(path)?;
+                if !workspace.metadata()?.is_dir() || workspace.metadata()?.dev() == root_device {
+                    return Err(io::Error::other(
+                        "separate workspace filesystem is not mounted",
+                    ));
+                }
+                sync(&workspace)
+            })
+            .map_err(refused)?;
+        } else {
+            sync(&root).map_err(refused)?;
+        }
+        Ok(vec![framing::OP_FLUSH_ROOT])
+    }
 }
 
 /// One ERROR reply payload: `0x21` + u32 BE length + UTF-8 message (capped
 /// so the frame always fits).
+#[must_use]
 pub fn reply_error(message: &str) -> Vec<u8> {
     let mut body = message.as_bytes();
     let cap = MAX_FRAME_BYTES - 5;
@@ -347,14 +365,21 @@ pub fn reply_error(message: &str) -> Vec<u8> {
     }
     let mut out = Vec::with_capacity(body.len() + 5);
     out.push(OP_ERROR);
+    // The body is capped at MAX_FRAME_BYTES - 5, far below u32::MAX: the
+    // announced length cannot truncate.
+    #[allow(clippy::cast_possible_truncation)]
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
     out.extend_from_slice(body);
     out
 }
 
 /// One framed wire message: u32 BE length + payload.
+#[must_use]
 pub fn frame(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + payload.len());
+    // Protocol payloads are capped at MAX_FRAME_BYTES (8 MiB), far below
+    // u32::MAX: the announced length cannot truncate.
+    #[allow(clippy::cast_possible_truncation)]
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     out.extend_from_slice(payload);
     out
@@ -388,7 +413,7 @@ fn read_block<R: Read>(reader: &mut R, count: usize) -> Result<Vec<u8>, ReadStop
                 };
             }
             Ok(n) => filled += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(_) => return Err(ReadStop::Io),
         }
     }
@@ -396,13 +421,15 @@ fn read_block<R: Read>(reader: &mut R, count: usize) -> Result<Vec<u8>, ReadStop
 }
 
 fn panic_message(panic: &Box<dyn Any + Send>) -> String {
-    if let Some(text) = panic.downcast_ref::<&str>() {
-        (*text).to_string()
-    } else if let Some(text) = panic.downcast_ref::<String>() {
-        text.clone()
-    } else {
-        "panic".to_string()
-    }
+    panic.downcast_ref::<&str>().map_or_else(
+        || {
+            panic
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_else(|| "panic".to_string())
+        },
+        |text| (*text).to_string(),
+    )
 }
 
 /// The sequential request loop: read one frame, write one reply.
@@ -427,6 +454,10 @@ pub fn serve_stream<R: Read, W: Write>(agent: &Agent, reader: &mut R, writer: &m
             Err(ReadStop::Clean) => return 0,
             Err(_) => return 1,
         };
+        // read_block returned exactly 4 bytes, so the conversion cannot
+        // fail; the expect is the deliberate fail-closed marker for that
+        // invariant.
+        #[allow(clippy::expect_used)]
         let length = u32::from_be_bytes(prefix.try_into().expect("4-byte prefix")) as usize;
         if length > MAX_FRAME_BYTES {
             let error = reply_error(&format!(
