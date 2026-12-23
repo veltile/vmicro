@@ -6,10 +6,14 @@ use super::{
 };
 use std::{fs, path::PathBuf};
 
-/// The caller holds the lifecycle lock across admission and spawn.
+/// The caller holds the lifecycle lock across admission and spawn. An
+/// owner-less create can never bind to a completed retirement, so a scoped
+/// history refuses it fail-closed: the retirement lockout must not be
+/// bypassable by omitting the owner, and the retained disk is reachable
+/// only through `resume`. A scope-free name bootstraps either way.
 pub(super) fn admit_create(
     name: &str,
-    owner: &str,
+    owner: Option<&str>,
     generation: &str,
     attempt: &str,
     disk: &str,
@@ -18,6 +22,11 @@ pub(super) fn admit_create(
     if receipt_scope(name, paths)?.is_none() {
         return Ok(());
     }
+    let Some(owner) = owner else {
+        return Err(format!(
+            "owner-less create on scoped history for {name}; recover via resume"
+        ));
+    };
     let retired = Proof::verified(name, paths)?.receipt;
     if retired.owner_run_id.as_deref() != Some(owner)
         || retired.generation.as_deref() == Some(generation)
@@ -160,6 +169,47 @@ impl Proof {
 mod tests {
     use super::*;
     #[test]
+    fn unowned_create_refuses_scoped_history_and_bootstraps_a_fresh_scope() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = PathBuf::from("/tmp").join(format!(
+            "fc-unowned-{}-{}",
+            std::process::id(),
+            super::super::fresh_generation()
+        ));
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = ResolvedPaths {
+            state_dir: state.clone(),
+            config_path: state.join("config.toml"),
+            config: crate::Config::default(),
+        };
+        assert!(admit_create("demo", None, "abcd", "cccc", "dddd", &paths).is_ok());
+        let dir = state.join("receipts/demo");
+        fs::create_dir_all(&dir).unwrap();
+        let attempt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        fs::write(
+            dir.join(format!("{attempt}.json")),
+            serde_json::json!({"schema":1,"name":"demo","attempt_id":attempt,"generation":"acbd","owner_run_id":"owner","disk_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","flush":"confirmed","stopped_unix":1}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("resume.json"),
+            serde_json::json!({"attempt_id":attempt}).to_string(),
+        )
+        .unwrap();
+        let refusal = admit_create("demo", None, "abcd", "cccc", "dddd", &paths).unwrap_err();
+        assert!(
+            refusal.contains("owner-less create")
+                && refusal.contains("demo")
+                && refusal.contains("resume"),
+            "{refusal}"
+        );
+        // The owned path keeps refusing a scope whose retirement is not
+        // completed: the owner-less refusal never masks an owned admission.
+        assert!(admit_create("demo", Some("owner"), "abcd", "cccc", "dddd", &paths).is_err());
+        fs::remove_dir_all(state).unwrap();
+    }
+    #[test]
     fn retirement_requires_exact_receipt_and_completed_cleanup() {
         let state = PathBuf::from("/tmp").join(format!(
             "fc-retire-{}-{}",
@@ -251,11 +301,11 @@ mod tests {
         }
         assert!(Proof::verified("demo", &paths).unwrap().matches(&target));
         let next = "cccccccccccccccccccccccccccccccc";
-        assert!(admit_create("demo", "owner", "abcd", next, next, &paths).is_ok());
-        assert!(admit_create("demo", "other", "abcd", next, next, &paths).is_err());
-        assert!(admit_create("demo", "owner", "acbd", next, next, &paths).is_err());
-        assert!(admit_create("demo", "owner", "abcd", attempt, next, &paths).is_err());
-        assert!(admit_create("demo", "owner", "abcd", next, disk, &paths).is_err());
+        assert!(admit_create("demo", Some("owner"), "abcd", next, next, &paths).is_ok());
+        assert!(admit_create("demo", Some("other"), "abcd", next, next, &paths).is_err());
+        assert!(admit_create("demo", Some("owner"), "acbd", next, next, &paths).is_err());
+        assert!(admit_create("demo", Some("owner"), "abcd", attempt, next, &paths).is_err());
+        assert!(admit_create("demo", Some("owner"), "abcd", next, disk, &paths).is_err());
         fs::write(&workspace, b"unexpected").unwrap();
         assert!(Proof::verified("demo", &paths).is_err());
         fs::remove_file(&workspace).unwrap();
