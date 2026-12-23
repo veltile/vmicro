@@ -354,7 +354,10 @@ An absent status can expose `retired` only while this record matches the
 current resume reference and the old workspace remains absent. A new
 project create requires the same owner and new generation, attempt and disk
 when scoped history exists. Retained evidence without a matching completion
-(including earlier builds or interrupted publication) blocks reuse. Preserve
+(including earlier builds or interrupted publication) blocks reuse. A purge
+published without the full owner, attempt, and disk binding publishes no
+completion, so every later create on the name stays refused and resume with
+the retained disk is the only way forward. Preserve
 that state for reconciliation. Never delete the receipts to force a retry.
 
 **Stop.** The record carries the long-lived VMM's PID (the process that
@@ -550,7 +553,10 @@ back to the older flat receipt for resume.
 VZ helper terminal checkpoints with an attempt use
 `<root>/terminals/<name>/<attempt>.json`. Another attempt's terminal event
 is never substituted; missing proof leaves helper cleanup unconfirmed.
-A strictly matching flat checkpoint is readable during upgrade. The host
+A strictly matching flat checkpoint is readable as historical evidence
+only and is never upgraded into a new confirmed stop receipt. A checked
+stop still requires the attempt's own scoped checkpoint with a positive
+requested provider stop. The host
 runner remains the sole source of guest flush confirmation. A `stop --attempt`
 retry needs its own receipt, the supplied owner/generation, and flush
 `confirmed` when `--flush-guest` is requested. An absent-marker replay does
