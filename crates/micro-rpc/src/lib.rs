@@ -305,7 +305,7 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
         &self,
         argv: &[OsString],
         input: Option<&[u8]>,
-        limits: ExecLimits,
+        limits: &ExecLimits,
     ) -> Result<ExecOutcome> {
         if argv.is_empty() {
             bail!("guest command argv must not be empty");
@@ -322,7 +322,7 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
         let request = framing::build_exec_request(argv, input)?;
         let mut stream = self.dialer.dial(deadline)?;
         let response = exchange(&mut stream, &request, deadline)?;
-        framing::parse_exec_reply(&response, &limits)
+        framing::parse_exec_reply(&response, limits)
     }
 
     /// Request the relay's v2 feature bitmask using versioned PING.
