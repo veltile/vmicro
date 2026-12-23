@@ -2355,6 +2355,8 @@ fn sweep_jail(jail_root: &Path) -> SweepVerdict {
 /// STAYS NAMED in the final manifest, so a later purge still sees it.
 /// The manifest is rewritten with the final form only after every
 /// retirement attempt; every failure is reported on stderr, never fatal.
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 #[cfg(target_os = "linux")]
 fn retire_previous_jails(
     manifest_path: &Path,

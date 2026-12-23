@@ -90,6 +90,8 @@ struct ResolvedPaths {
     state_dir: PathBuf,
 }
 
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 fn resolve_paths(write_log: bool) -> Result<ResolvedPaths, String> {
     let config_path = if let Some(path) = std::env::var_os("VMICRO_CONFIG") {
         PathBuf::from(path)
@@ -371,6 +373,8 @@ fn version_line() -> String {
     format!("vmicro {} sha256-{digest}", env!("CARGO_PKG_VERSION"))
 }
 
+// CLI console contract: this function writes the pinned stdout protocol lines.
+#[allow(clippy::print_stdout)]
 fn main() -> ExitCode {
     #[cfg(windows)]
     if let Some(args) = std::env::args_os()
@@ -651,6 +655,8 @@ fn read_instance(name: &str, paths: &ResolvedPaths) -> Result<(PathBuf, Instance
     }
     Ok((dir, instance))
 }
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 fn run(command: Command) -> u8 {
     // Resolve never creates or appends anything: it is the read-only
     // manifest lookup delegated admissions rely on.
@@ -676,6 +682,9 @@ fn run(command: Command) -> u8 {
     run_resolved(command, paths)
 }
 
+// CLI console contract: this function writes the pinned stdout/stderr protocol lines.
+#[allow(clippy::print_stdout)]
+#[allow(clippy::print_stderr)]
 fn run_resolved(command: Command, paths: ResolvedPaths) -> u8 {
     match command {
         Command::Capabilities => {
@@ -1415,6 +1424,9 @@ fn lock_manifest(paths: &ResolvedPaths) -> Result<ManifestGuard, String> {
 /// bytes that get published; the caller's path is never opened again after
 /// verification. A caller expectation that disagrees is a refuse, never an
 /// override.
+// CLI console contract: this function writes the pinned stdout/stderr protocol lines.
+#[allow(clippy::print_stdout)]
+#[allow(clippy::print_stderr)]
 fn image_add(path: &std::path::Path, expected: Option<&str>, paths: &ResolvedPaths) -> u8 {
     if !path.is_dir() {
         eprintln!("image path {} is not a directory", path.display());
@@ -1536,6 +1548,9 @@ fn publish_bundle(
 /// (pointing at an arbitrary user path), a damaged object, or a missing
 /// file is a refusal, never a silently stale answer. Read-only: no locks,
 /// no copies, no files created.
+// CLI console contract: this function writes the pinned stdout/stderr protocol lines.
+#[allow(clippy::print_stdout)]
+#[allow(clippy::print_stderr)]
 fn image_resolve(digest: &str, paths: &ResolvedPaths) -> u8 {
     if !valid_digest(digest) {
         eprintln!("image digest must use sha256:<64 hex>");
@@ -2587,6 +2602,8 @@ impl micro_rpc::ByteStreamDialer for HostDialer {
         }
     }
 }
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 fn copy(name: &str, src: &std::path::Path, dst: &std::path::Path, paths: &ResolvedPaths) -> u8 {
     if dst != std::path::Path::new("/workspace") {
         eprintln!("COPY_IN destination must be /workspace");
@@ -2609,6 +2626,8 @@ fn copy(name: &str, src: &std::path::Path, dst: &std::path::Path, paths: &Resolv
         }
     }
 }
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 fn export(name: &str, out: &std::path::Path, paths: &ResolvedPaths) -> u8 {
     let result = transfer_client(name, paths).and_then(|client| transfer::export(&client, out));
     match result {
@@ -2703,6 +2722,9 @@ fn observe_pending_spawn(
     Some(claim.binding)
 }
 
+// CLI console contract: this function writes the pinned stdout/stderr protocol lines.
+#[allow(clippy::print_stdout)]
+#[allow(clippy::print_stderr)]
 fn status(name: &str, paths: &ResolvedPaths) -> u8 {
     if let Err(error) = validate_name(name) {
         eprintln!("{error}");
@@ -2880,6 +2902,9 @@ fn status(name: &str, paths: &ResolvedPaths) -> u8 {
     }
 }
 
+// CLI console contract: this function writes the pinned stdout/stderr protocol lines.
+#[allow(clippy::print_stdout)]
+#[allow(clippy::print_stderr)]
 fn stats(name: &str, owner: Option<&str>, attempt: Option<&str>, paths: &ResolvedPaths) -> u8 {
     if let Err(error) = validate_name(name) {
         eprintln!("{error}");
@@ -3072,6 +3097,8 @@ fn flush_bound_guest(
 /// Stop an instance, treating successful SIGKILL delivery as termination.
 /// A process owned by an external parent may remain as a zombie until that
 /// parent reaps it; vmicro cannot observe or act on that residual state.
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 fn stop(
     name: &str,
     generation: Option<&str>,
@@ -3181,6 +3208,8 @@ fn reservation_provably_absent(name: &str, paths: &ResolvedPaths) -> bool {
     )
 }
 
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 fn stop_absent_reservation(
     name: &str,
     generation: &str,
@@ -3262,6 +3291,8 @@ fn stop_absent_reservation(
     }
 }
 
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 fn stop_absent_attempt(
     name: &str,
     attempt: &str,
@@ -3721,6 +3752,8 @@ fn ownership_refusal_reason(
     }
     "ownership proof missing or unknown"
 }
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 fn release_reservation(name: &str, generation: Option<&str>, paths: &ResolvedPaths) {
     let path = reservation_path(name, paths);
     let Ok(bytes) = std::fs::read(&path) else {
@@ -4238,6 +4271,8 @@ struct UnixStopMode<'a> {
     managed_graceful: bool,
 }
 
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 #[cfg(unix)]
 fn stop_unix(
     name: &str,
@@ -4702,6 +4737,8 @@ fn require_vz_stop_proofs(
     }
 }
 
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 #[cfg(unix)]
 fn finish_confirmed_dead(
     name: &str,
@@ -4905,6 +4942,8 @@ impl Read for DeadlineStdin {
     }
 }
 
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 fn stdin_exit(error: std::io::Error) -> u8 {
     eprintln!("stdin: {error}");
     if error.kind() == std::io::ErrorKind::TimedOut {
@@ -5032,6 +5071,8 @@ fn exec(
     };
     exec_with_client(client, timeout, argv, &input, owner.is_some())
 }
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 #[cfg(not(target_os = "linux"))]
 fn exec(
     name: &str,
