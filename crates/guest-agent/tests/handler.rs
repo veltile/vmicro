@@ -50,7 +50,7 @@ impl Write for MemWriter {
 }
 
 impl MemWriter {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             written: Vec::new(),
         }
@@ -82,7 +82,7 @@ impl MemWriter {
     }
 }
 
-fn duplex(readable: Vec<u8>) -> (MemReader, MemWriter) {
+const fn duplex(readable: Vec<u8>) -> (MemReader, MemWriter) {
     (
         MemReader {
             readable: Cursor::new(readable),
@@ -91,6 +91,9 @@ fn duplex(readable: Vec<u8>) -> (MemReader, MemWriter) {
     )
 }
 
+// Test fixture setup: a failure here must fail the test loudly, so the
+// fixture keeps its `unwrap`.
+#[allow(clippy::unwrap_used)]
 fn unique_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "vmagent-h-{tag}-{}-{}",
@@ -244,6 +247,10 @@ fn copy_in_writes_entries_then_export_round_trips() {
     );
 }
 
+// One linear refusal table mirroring the relay case by case; every line is
+// one documented policy case, so the test stays whole and the `panic!` in
+// the refusal helper is the deliberate test-failure signal.
+#[allow(clippy::cognitive_complexity, clippy::panic)]
 #[test]
 fn copy_in_path_refusals_mirror_the_relay_plus_hidden_policy() {
     let root = unique_dir("refusals");
@@ -318,7 +325,7 @@ fn copy_in_malformed_payloads_fail_refused() {
         data: b"z".to_vec(),
     }])
     .unwrap();
-    let mut bad = entry.clone();
+    let mut bad = entry;
     bad[1 + 4 + 4 + 1] = 7; // kind byte
     assert!(agent.handle(&bad).is_err());
 }
@@ -335,8 +342,8 @@ fn export_diff_refuses_oversized_snapshots() {
     // Frame cap: the snapshot reply must stay at or under MAX_FRAME_BYTES - 13.
     let root = unique_dir("frame-cap");
     let agent = Agent::new(&root);
-    for i in 0..9 {
-        std::fs::write(root.join(format!("f{i}.bin")), vec![i as u8; 1024 * 1024]).unwrap();
+    for i in 0u8..9 {
+        std::fs::write(root.join(format!("f{i}.bin")), vec![i; 1024 * 1024]).unwrap();
     }
     let rejection = agent.handle(&[OP_EXPORT_DIFF]).unwrap_err();
     assert_eq!(rejection.message(), "diff too large; narrow the workspace");
@@ -346,8 +353,8 @@ fn export_diff_refuses_oversized_snapshots() {
     // 8 MiB of blobs + overhead would exceed the cap, so use fewer).
     let root = unique_dir("frame-ok");
     let agent = Agent::new(&root);
-    for i in 0..7 {
-        std::fs::write(root.join(format!("f{i}.bin")), vec![i as u8; 1024 * 1024]).unwrap();
+    for i in 0u8..7 {
+        std::fs::write(root.join(format!("f{i}.bin")), vec![i; 1024 * 1024]).unwrap();
     }
     let snapshot = agent.handle(&[OP_EXPORT_DIFF]).unwrap();
     assert!(snapshot.len() <= OUTPUT_CAP_BYTES, "{}", snapshot.len());
@@ -390,9 +397,9 @@ fn exec_runs_argv_and_reports_exit_codes() {
         .chain([b"-c".to_vec(), b"exit 3".to_vec()])
         .collect::<Vec<_>>();
     let mut request = vec![OP_EXEC];
-    request.extend_from_slice(&(argv.len() as u32).to_be_bytes());
+    request.extend_from_slice(&u32::try_from(argv.len()).unwrap().to_be_bytes());
     for arg in &argv {
-        request.extend_from_slice(&(arg.len() as u32).to_be_bytes());
+        request.extend_from_slice(&u32::try_from(arg.len()).unwrap().to_be_bytes());
         request.extend_from_slice(arg);
     }
     request.extend_from_slice(&0u32.to_be_bytes());
@@ -407,9 +414,9 @@ fn exec_runs_argv_and_reports_exit_codes() {
         .chain([b"-c".to_vec(), b"kill -9 $$".to_vec()])
         .collect::<Vec<_>>();
     let mut request = vec![OP_EXEC];
-    request.extend_from_slice(&(argv.len() as u32).to_be_bytes());
+    request.extend_from_slice(&u32::try_from(argv.len()).unwrap().to_be_bytes());
     for arg in &argv {
-        request.extend_from_slice(&(arg.len() as u32).to_be_bytes());
+        request.extend_from_slice(&u32::try_from(arg.len()).unwrap().to_be_bytes());
         request.extend_from_slice(arg);
     }
     request.extend_from_slice(&0u32.to_be_bytes());
@@ -445,7 +452,7 @@ fn exec2_enforces_deadlines_and_echoes_the_exec2_opcode() {
             String::from_utf8(bin("cat").remove(0)).unwrap(),
         )],
         input,
-        future.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+        u64::try_from(future.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap(),
     )
     .unwrap();
     let reply = agent.handle(&request).unwrap();
@@ -462,9 +469,9 @@ fn exec2_enforces_deadlines_and_echoes_the_exec2_opcode() {
         .chain([b"2".to_vec()])
         .collect::<Vec<_>>();
     let mut request = vec![OP_EXEC2];
-    request.extend_from_slice(&(argv.len() as u32).to_be_bytes());
+    request.extend_from_slice(&u32::try_from(argv.len()).unwrap().to_be_bytes());
     for arg in &argv {
-        request.extend_from_slice(&(arg.len() as u32).to_be_bytes());
+        request.extend_from_slice(&u32::try_from(arg.len()).unwrap().to_be_bytes());
         request.extend_from_slice(arg);
     }
     request.extend_from_slice(&0u32.to_be_bytes());
@@ -523,9 +530,9 @@ fn exec_output_above_the_capture_cap_refuses() {
         ])
         .collect::<Vec<_>>();
     let mut request = vec![OP_EXEC];
-    request.extend_from_slice(&(argv.len() as u32).to_be_bytes());
+    request.extend_from_slice(&u32::try_from(argv.len()).unwrap().to_be_bytes());
     for arg in &argv {
-        request.extend_from_slice(&(arg.len() as u32).to_be_bytes());
+        request.extend_from_slice(&u32::try_from(arg.len()).unwrap().to_be_bytes());
         request.extend_from_slice(arg);
     }
     request.extend_from_slice(&0u32.to_be_bytes());
@@ -549,14 +556,14 @@ fn serve_loop_answers_sequential_frames_and_exits_cleanly_at_eof() {
     assert_eq!(code, 0, "clean frame-boundary EOF must exit 0");
     assert_eq!(writer.framed_reply(), vec![OP_PING]);
     assert_eq!(read_frame(writer.rest()), vec![OP_PING, OP_FEATURES]);
-    assert!(
+    assert_eq!(
         writer.rest()[4 + u32::from_be_bytes([
             writer.rest()[0],
             writer.rest()[1],
             writer.rest()[2],
             writer.rest()[3]
-        ]) as usize..]
-            .is_empty()
+        ]) as usize..],
+        []
     );
 }
 
@@ -624,7 +631,7 @@ fn serve_loop_handles_truncation_and_oversize_announcements() {
 
     // Announced frame above the cap: one ERROR, then stop.
     let mut wire = Vec::new();
-    wire.extend_from_slice(&(MAX_FRAME_BYTES as u32 + 1).to_be_bytes());
+    wire.extend_from_slice(&(u32::try_from(MAX_FRAME_BYTES).unwrap() + 1).to_be_bytes());
     let (mut reader, mut writer) = duplex(wire);
     let code = serve_stream(&agent, &mut reader, &mut writer);
     assert_eq!(code, 1);

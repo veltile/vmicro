@@ -32,6 +32,10 @@ struct VmAgent {
 }
 
 impl VmAgent {
+    // Test fixture setup: a failure here must fail the test loudly (spawn
+    // failure, socketpair failure), so the fixture keeps its `unwrap` /
+    // `expect` with their invariant messages.
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn start() -> Self {
         let workspace = std::env::temp_dir().join(format!(
             "vmagent-stdio-{}-{}",
@@ -63,6 +67,13 @@ impl VmAgent {
     }
 
     /// One framed exchange over the console.
+    // Test fixture: console I/O failures must fail the test, and the
+    // announced length is a protocol frame (capped far below u32::MAX).
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::cast_possible_truncation
+    )]
     fn exchange(&mut self, request: &[u8]) -> Vec<u8> {
         let console = self.console.as_mut().expect("console already closed");
         console
@@ -82,6 +93,8 @@ impl VmAgent {
     }
 
     /// Wait for the agent to exit and return its exit code.
+    // Test fixture: a reaping failure or a signal exit must fail the test.
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
     fn exit_code(&mut self) -> i32 {
         self.child
             .wait()
@@ -108,7 +121,7 @@ fn bin(name: &str) -> String {
     format!("/usr/bin/{name}")
 }
 
-fn exec_limits() -> ExecLimits {
+const fn exec_limits() -> ExecLimits {
     ExecLimits {
         timeout: Duration::from_secs(10),
         max_stdin_bytes: MAX_FRAME_BYTES,
@@ -117,11 +130,17 @@ fn exec_limits() -> ExecLimits {
     }
 }
 
+// Test fixture: the hand-built request fixtures are valid, so a build
+// failure must fail the test.
+#[allow(clippy::unwrap_used)]
 fn raw_exec(argv: &[&str], stdin: &[u8]) -> Vec<u8> {
     let os_argv: Vec<std::ffi::OsString> = argv.iter().map(std::ffi::OsString::from).collect();
     build_exec_request(&os_argv, stdin).unwrap()
 }
 
+// Test fixture: a wall clock before the epoch cannot happen here, so a
+// failure must fail the test.
+#[allow(clippy::unwrap_used)]
 fn deadline_ms(from_now: Duration) -> u64 {
     u64::try_from(
         (SystemTime::now() + from_now)
@@ -186,7 +205,7 @@ fn native_agent_exec2_deadline_kills_the_group() {
         build_exec2_request(&argv, b"ping", deadline_ms(Duration::from_secs(10))).unwrap();
     let reply = agent.exchange(&request);
     assert_eq!(reply[0], OP_EXEC2);
-    let mut body = reply.clone();
+    let mut body = reply;
     body[0] = OP_EXEC;
     let outcome = parse_exec_reply(&body, &exec_limits()).unwrap();
     assert_eq!(outcome.stdout, b"ping");
@@ -230,6 +249,10 @@ fn native_agent_cancel_acks_absent_groups_with_status_zero() {
     assert_eq!(ack, expected);
 }
 
+// One linear end-to-end scenario: the refusal table, the round trip, the
+// symlink refusal, and the blob cap share one workspace and one agent in a
+// fixed order, so the test stays whole.
+#[allow(clippy::too_many_lines)]
 #[test]
 fn native_agent_copy_in_refusals_and_export_diff_round_trip() {
     let mut agent = VmAgent::start();
@@ -338,7 +361,9 @@ fn native_agent_stops_nonzero_after_unknown_opcode() {
 #[test]
 fn native_agent_stops_nonzero_on_an_oversize_frame_announcement() {
     let mut agent = VmAgent::start();
-    let mut announcement = (MAX_FRAME_BYTES as u32 + 1).to_be_bytes().to_vec();
+    let mut announcement = (u32::try_from(MAX_FRAME_BYTES).unwrap() + 1)
+        .to_be_bytes()
+        .to_vec();
     announcement.extend_from_slice(b"payload that will never be read");
     let console = agent.console.as_mut().unwrap();
     console.write_all(&announcement).unwrap();
