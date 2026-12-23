@@ -1,12 +1,13 @@
-//! AF_VSOCK transport, in both directions. The dial half
-//! ([`connect_host`]/[`connect`]) is the VZ runtime transport: the guest
-//! agent dials the HOST side of the guest's virtio-socket device and
-//! serves the same framed protocol as the console mode. The macOS helper
-//! (`helpers/vz-micro`, see `docs/vz-helper.md`) registers a listener on
-//! the guest vsock control port and bridges each accepted connection to an
-//! AF_UNIX socket on the host, so the dial is the guest half of that
-//! bridge: socket(AF_VSOCK) + connect to CID 2 (`VMADDR_CID_HOST`), then
-//! `serve_stream` over the connected fd.
+//! `AF_VSOCK` transport, in both directions.
+//!
+//! The dial half ([`connect_host`]/[`connect`]) is the VZ runtime
+//! transport: the guest agent dials the HOST side of the guest's
+//! virtio-socket device and serves the same framed protocol as the console
+//! mode. The macOS helper (`helpers/vz-micro`, see `docs/vz-helper.md`)
+//! registers a listener on the guest vsock control port and bridges each
+//! accepted connection to an `AF_UNIX` socket on the host, so the dial is
+//! the guest half of that bridge: `socket(AF_VSOCK)` + connect to CID 2
+//! (`VMADDR_CID_HOST`), then `serve_stream` over the connected fd.
 //!
 //! The listen half ([`listen_host`]/[`Listener`]) is the Firecracker
 //! runtime transport, the other way round: the HOST initiates the
@@ -29,7 +30,7 @@
 //! Only the syscall layer is linux-gated (`target_os = "linux"`); the
 //! endpoint/port validation and the `sockaddr_vm` layout reproduction are
 //! compiled and unit-tested on every unix host. No other platform dials
-//! AF_VSOCK at runtime (`SUPPORTED` is false there).
+//! `AF_VSOCK` at runtime (`SUPPORTED` is false there).
 
 use crate::{Agent, pid1, serve_stream};
 use std::io;
@@ -40,12 +41,13 @@ use std::time::Duration;
 /// on guest vsock port 1024 (the spawn spec's `vsock_port_id` default).
 pub const DEFAULT_PORT: u32 = 1024;
 /// The host CID from the guest's perspective (`VMADDR_CID_HOST` in
-/// linux/vm_sockets.h): Virtualization.framework routes guest dials to
+/// `linux/vm_sockets.h`): Virtualization.framework routes guest dials to
 /// CID 2 regardless of the guest's own CID.
 pub const VMADDR_CID_HOST: u32 = 2;
-/// The wildcard CID (`VMADDR_CID_ANY` in linux/vm_sockets.h): a listen
-/// address that accepts host dials addressed to whichever CID the guest
-/// was allocated (the Firecracker runtime allocates the guest CID per
+/// The wildcard CID (`VMADDR_CID_ANY` in `linux/vm_sockets.h`).
+///
+/// A listen address that accepts host dials addressed to whichever CID the
+/// guest was allocated (the Firecracker runtime allocates the guest CID per
 /// attempt, so a listener must not pin one).
 pub const VMADDR_CID_ANY: u32 = 0xffff_ffff;
 /// Linux `AF_VSOCK` (40). Reproduced as a plain constant (instead of
@@ -53,17 +55,20 @@ pub const VMADDR_CID_ANY: u32 = 0xffff_ffff;
 /// host; a linux-only test pins it to `libc::AF_VSOCK`.
 pub const AF_VSOCK: u16 = 40;
 
-/// Interval between connect attempts. The helper documents that a guest
-/// dial racing its listener setup is refused and must be retried; 250ms
-/// makes the post-boot race invisible without spinning the guest CPU.
+/// Interval between connect attempts.
+///
+/// The helper documents that a guest dial racing its listener setup is
+/// refused and must be retried; 250ms makes the post-boot race invisible
+/// without spinning the guest CPU.
 pub const RETRY_INTERVAL: Duration = Duration::from_millis(250);
-/// Total connect budget (~120 attempts at [`RETRY_INTERVAL`]). The helper
-/// arms the listener right after `VZVirtualMachine.start`, so 30s is
-/// generous even under slow boot; exhaustion falls back to console
+/// Total connect budget (~120 attempts at [`RETRY_INTERVAL`]).
+///
+/// The helper arms the listener right after `VZVirtualMachine.start`, so
+/// 30s is generous even under slow boot; exhaustion falls back to console
 /// serving in the binary, never to an exit.
 pub const CONNECT_BUDGET: Duration = Duration::from_secs(30);
 
-/// Whether this build can dial AF_VSOCK at all: the syscall layer is
+/// Whether this build can dial `AF_VSOCK` at all: the syscall layer is
 /// linux-only, and the binary rejects `--vsock` with a usage error on any
 /// other host before a dial is ever attempted.
 pub const SUPPORTED: bool = cfg!(target_os = "linux");
@@ -71,6 +76,10 @@ pub const SUPPORTED: bool = cfg!(target_os = "linux");
 /// Parse and validate a `--vsock [port]` CLI value: a decimal u32 that is
 /// not 0 (port 0 is not a valid client target). The `Err` text is a usage
 /// message.
+///
+/// # Errors
+///
+/// Returns the usage text when the value is not a decimal u32 or is 0.
 pub fn parse_port(value: &str) -> Result<u32, String> {
     let port: u32 = value
         .parse()
@@ -82,10 +91,17 @@ pub fn parse_port(value: &str) -> Result<u32, String> {
 }
 
 /// Parse the optional `[port]` value of `--vsock [port]` /
-/// `--vsock-listen [port]`: a following non-flag argument is the port
-/// ([`parse_port`]); a flag (or the end of argv) selects
-/// [`DEFAULT_PORT`]. This is the exact rule the binary applies to both
-/// options, factored out so it is unit-testable on every host.
+/// `--vsock-listen [port]`.
+///
+/// A following non-flag argument is the port ([`parse_port`]); a flag (or
+/// the end of argv) selects [`DEFAULT_PORT`]. This is the exact rule the
+/// binary applies to both options, factored out so it is unit-testable on
+/// every host.
+///
+/// # Errors
+///
+/// Returns the [`parse_port`] usage text when a following argument is
+/// present but is not a valid port.
 pub fn parse_optional_port(value: Option<&std::ffi::OsStr>) -> Result<u32, String> {
     match value {
         Some(value) if !value.to_string_lossy().starts_with('-') => {
@@ -122,12 +138,14 @@ fn validate_listen_port(port: u32) -> io::Result<()> {
 }
 
 /// The Linux `struct sockaddr_vm` UAPI layout
-/// (`include/uapi/linux/vm_sockets.h`): family, a reserved u16 that must
-/// be zero, then port and cid as native-endian (host byte order, unlike
-/// `sockaddr_in`) u32, and four trailing zero bytes — 16 bytes total.
-/// Reproduced here rather than taken from `libc::sockaddr_vm` so the
-/// construction is compiled and unit-tested on every host; the linux
-/// syscall layer copies it field-by-field into the libc type.
+/// (`include/uapi/linux/vm_sockets.h`).
+///
+/// Family, a reserved u16 that must be zero, then port and cid as
+/// native-endian (host byte order, unlike `sockaddr_in`) u32, and four
+/// trailing zero bytes — 16 bytes total. Reproduced here rather than taken
+/// from `libc::sockaddr_vm` so the construction is compiled and
+/// unit-tested on every host; the linux syscall layer copies it
+/// field-by-field into the libc type.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SockAddrVm {
@@ -155,16 +173,35 @@ pub fn sockaddr_vm(cid: u32, port: u32) -> SockAddrVm {
 }
 
 /// Dial the VZ helper bridge: the host CID on the control port.
+///
+/// # Errors
+///
+/// Returns the [`connect`] error after the retry budget is exhausted (or
+/// the port validation error before any dial).
 pub fn connect_host(port: u32) -> io::Result<UnixStream> {
     connect(VMADDR_CID_HOST, port)
 }
 
 /// Dial `cid:port`, retrying every [`RETRY_INTERVAL`] for up to
-/// [`CONNECT_BUDGET`] (each attempt capped at `ATTEMPT_TIMEOUT`). On
-/// exhaustion the first attempt's failure is logged here and the last
+/// [`CONNECT_BUDGET`] (each attempt capped at `ATTEMPT_TIMEOUT`).
+///
+/// On exhaustion the first attempt's failure is logged here and the last
 /// attempt's error is returned wrapped with the dial coordinates; the
 /// caller decides the fallback (the binary serves the console instead of
 /// exiting).
+///
+/// # Errors
+///
+/// Returns the port-validation error before any dial, or the last dial
+/// attempt's error wrapped with the dial coordinates after the retry
+/// budget is exhausted.
+///
+/// # Panics
+///
+/// Only on an impossible state: the deadline check always follows at
+/// least one failed attempt (the `Ok` arm returned instead), so the
+/// recorded `last` error is always present — the `expect` marks that
+/// invariant.
 pub fn connect(cid: u32, port: u32) -> io::Result<UnixStream> {
     validate_port(port)?;
     let deadline = std::time::Instant::now() + CONNECT_BUDGET;
@@ -324,7 +361,7 @@ impl FdGuard {
     }
 }
 
-/// Non-linux hosts never dial AF_VSOCK: `SUPPORTED` is false and the
+/// Non-linux hosts never dial `AF_VSOCK`: `SUPPORTED` is false and the
 /// binary refuses `--vsock` up front; this stub keeps the module
 /// compilable (and its validation unit-tested) everywhere.
 #[cfg(not(target_os = "linux"))]
@@ -385,6 +422,10 @@ impl Listener {
 
     /// Non-linux stub: the binary refuses `--vsock-listen` up front, so
     /// no `Listener` ever exists to accept from.
+    ///
+    /// # Errors
+    ///
+    /// Always returns `io::ErrorKind::Unsupported`.
     #[cfg(not(target_os = "linux"))]
     pub fn accept(&self) -> io::Result<UnixStream> {
         Err(io::Error::new(
@@ -438,11 +479,17 @@ pub fn listen_host(port: u32) -> io::Result<Listener> {
     })
 }
 
-/// Non-linux hosts never listen on AF_VSOCK: `SUPPORTED` is false and the
-/// binary refuses `--vsock-listen` up front; this stub keeps the module
-/// compilable (and its validation unit-tested) everywhere, exactly like
-/// the dial stub. The port-0 refusal mirrors the linux body so the
-/// validation is observable on every host.
+/// Non-linux hosts never listen on `AF_VSOCK`: `SUPPORTED` is false and
+/// the binary refuses `--vsock-listen` up front.
+///
+/// This stub keeps the module compilable (and its validation unit-tested)
+/// everywhere, exactly like the dial stub. The port-0 refusal mirrors the
+/// linux body so the validation is observable on every host.
+///
+/// # Errors
+///
+/// Always returns `io::ErrorKind::Unsupported`, after the port-0
+/// validation refusal.
 #[cfg(not(target_os = "linux"))]
 pub fn listen_host(port: u32) -> io::Result<Listener> {
     validate_listen_port(port)?;
@@ -454,17 +501,18 @@ pub fn listen_host(port: u32) -> io::Result<Listener> {
 
 /// The accept loop of the listen mode: serve each connection pair in
 /// order with the shared request loop ([`serve_stream`]), one connection
-/// at a time, until the connection source ends. The real listener never
-/// ends (each `accept` blocks until the host dials again), so the loop is
-/// factored over a plain iterator of `(reader, writer)` halves to be
-/// drivable — and unit-tested — on every host with an in-memory
-/// connection sequence (the same harness as the `serve_stream` tests). A
-/// connection that ends with a non-zero serve code is logged to stderr
-/// and does NOT end the loop: the next connection is a fresh frame
-/// boundary, so a broken stream cannot desynchronize a later peer, and as
-/// PID 1 the agent must never exit on a connection problem. Returns the
-/// number of connections that ended with a protocol error (the real
-/// listener never returns; the tests assert on the count).
+/// at a time, until the connection source ends.
+///
+/// The real listener never ends (each `accept` blocks until the host dials
+/// again), so the loop is factored over a plain iterator of `(reader,
+/// writer)` halves to be drivable — and unit-tested — on every host with
+/// an in-memory connection sequence (the same harness as the
+/// `serve_stream` tests). A connection that ends with a non-zero serve
+/// code is logged to stderr and does NOT end the loop: the next connection
+/// is a fresh frame boundary, so a broken stream cannot desynchronize a
+/// later peer, and as PID 1 the agent must never exit on a connection
+/// problem. Returns the number of connections that ended with a protocol
+/// error (the real listener never returns; the tests assert on the count).
 pub fn serve_connections<R, W, I>(agent: &Agent, connections: I) -> usize
 where
     I: Iterator<Item = (R, W)>,

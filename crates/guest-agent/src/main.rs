@@ -2,8 +2,8 @@
 //! execs this with the VM serial console as stdin/stdout (no init script,
 //! no shell, no python in the image); the default stdio mode serves the
 //! vmcrate serial control protocol v2 (v1-compatible) frames back-to-back.
-//! `--listen <path>` serves the same loop per AF_UNIX connection, and on
-//! linux `--vsock [port]` serves it over an AF_VSOCK connection dialed to
+//! `--listen <path>` serves the same loop per `AF_UNIX` connection, and on
+//! linux `--vsock [port]` serves it over an `AF_VSOCK` connection dialed to
 //! the host (CID 2; default port 1024, the VZ helper bridge) while
 //! `--vsock-listen [port]` instead binds the guest vsock port and serves
 //! HOST-initiated connections (default port 1024; the Firecracker runtime,
@@ -60,7 +60,7 @@ stderr carries diagnostics only; the protocol never touches it.";
 /// `--vsock` replaces console serving while it is active (see
 /// [`vsock_mode`]); `--vsock-listen` binds a guest vsock port for
 /// host-initiated connections instead (see [`vsock_listen_mode`]);
-/// `--listen` serves per AF_UNIX connection. Repeating a transport flag
+/// `--listen` serves per `AF_UNIX` connection. Repeating a transport flag
 /// keeps the last one (as `--listen` always did); combining `--stdio`
 /// with either transport flag is a usage error.
 enum Transport {
