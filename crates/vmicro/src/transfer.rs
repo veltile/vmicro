@@ -3,6 +3,9 @@ use micro_rpc::{
     TransferEntry,
 };
 
+// Publish through a same-directory temp file and an atomic rename.
+static EXPORT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The guest client over THIS host's transport (review §6: shared
 /// transfer stays parametric over the platform dialer — unix sockets on
 /// unix hosts, the Hyper-V named pipe on windows).
@@ -67,6 +70,8 @@ pub(super) fn collect(src: &Path) -> Result<Vec<TransferEntry>, String> {
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 fn visit(
     root: &Path,
     dir: &Path,
@@ -74,6 +79,7 @@ fn visit(
     depth: usize,
     budget: &mut CollectBudget,
 ) -> Result<(), String> {
+    use std::io::Read as _;
     if depth > MAX_TRANSFER_DEPTH {
         return Err(format!(
             "directory nesting exceeds {MAX_TRANSFER_DEPTH} levels: {}",
@@ -84,7 +90,7 @@ fn visit(
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    children.sort_by_key(|e| e.file_name());
+    children.sort_by_key(fs::DirEntry::file_name);
     for child in children {
         if out.len() >= MAX_TRANSFER_ENTRIES {
             return Err(format!(
@@ -110,7 +116,9 @@ fn visit(
             // Read bounded by the declared size plus one byte, so a file
             // that grew while being read is a refusal, not a bigger buffer.
             let mut file = fs::File::open(&path).map_err(|e| e.to_string())?;
-            use std::io::Read as _;
+            // `declared` is checked against the 6 MiB cap above, so the
+            // capacity cast never truncates.
+            #[allow(clippy::cast_possible_truncation)]
             let mut data = Vec::with_capacity(declared as usize);
             (&mut file)
                 .take(MAX_TRANSFER_BLOB_BYTES as u64 + 1)
@@ -201,7 +209,6 @@ fn write_export(out: &Path, entries: &[TransferEntry]) -> Result<(), String> {
         }
     }
     // Publish through a same-directory temp file and an atomic rename.
-    static EXPORT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (tmp, mut file) = loop {
         let unique = EXPORT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = out.with_file_name(format!(
@@ -214,7 +221,7 @@ fn write_export(out: &Path, entries: &[TransferEntry]) -> Result<(), String> {
             .open(&tmp)
         {
             Ok(file) => break (tmp, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.to_string()),
         }
     };
@@ -243,7 +250,7 @@ fn write_tar_entry<W: Write>(out: &mut W, entry: &TransferEntry) -> Result<(), S
     }
     let mut h = [0u8; 512];
     h[..name.len()].copy_from_slice(name.as_bytes());
-    octal(&mut h[100..108], entry.mode as u64);
+    octal(&mut h[100..108], u64::from(entry.mode));
     octal(&mut h[108..116], 0);
     octal(&mut h[116..124], 0);
     octal(&mut h[124..136], entry.data.len() as u64);
@@ -252,10 +259,10 @@ fn write_tar_entry<W: Write>(out: &mut W, entry: &TransferEntry) -> Result<(), S
     h[156] = b'0';
     h[257..263].copy_from_slice(b"ustar\0");
     h[263..265].copy_from_slice(b"00");
-    let sum: u64 = h.iter().map(|b| *b as u64).sum();
+    let sum: u64 = h.iter().map(|b| u64::from(*b)).sum();
     octal(&mut h[148..156], sum);
     out.write_all(&h)
-        .and_then(|_| out.write_all(&entry.data))
+        .and_then(|()| out.write_all(&entry.data))
         .map_err(|e| e.to_string())?;
     let pad = (512 - entry.data.len() % 512) % 512;
     out.write_all(&vec![0; pad]).map_err(|e| e.to_string())

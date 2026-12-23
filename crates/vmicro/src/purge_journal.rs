@@ -4,12 +4,19 @@ use crate::purge_history::{
     DirectoryIdentity, HistoryScope, JournalRecord, PurgeBinding, PurgePhase, PurgeStamp, SCHEMA,
     invalid_journal, open_at, open_directory_at,
 };
+#[cfg(test)]
 use std::ffi::CString;
+#[cfg(test)]
 use std::fs::File;
-use std::io::{self, Write};
+use std::io;
+#[cfg(test)]
+use std::io::Write;
+#[cfg(test)]
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 

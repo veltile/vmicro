@@ -19,7 +19,7 @@
 //! capabilities is refused with a typed error before any effect — never a
 //! silent fallback — and an unreadable capability mask counts as no
 //! capability. `mkfs.ext4` and `/usr/bin/id` must be installed, and the
-//! VMM identity (`fc_uid`/`fc_gid`, default 1000) needs read and write
+//! VMM identity (`fc_uid`/`fc_group`, default 1000) needs read and write
 //! access to KVM through the jail's device node.
 //!
 //! The jailer daemonizes without a `--stdio-path`: no released jailer
@@ -94,7 +94,7 @@ pub(super) fn parse_version_output(output: &str) -> Option<String> {
 /// a regular-file stand-in still answers the open) AND the real open for
 /// read and write must succeed — the same probe the spawn path's
 /// `kvm_available` uses. Pure and table-tested.
-pub(super) fn kvm_accessible_from_probe(
+pub(super) const fn kvm_accessible_from_probe(
     is_character_device: bool,
     read_write_open_succeeded: bool,
 ) -> bool {
@@ -108,12 +108,15 @@ enum ApiRequest<'a> {
     Patch(&'a serde_json::Value),
 }
 
+// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 #[cfg(unix)]
 fn api_call(
     stream: &mut std::os::unix::net::UnixStream,
     path: &str,
-    request: ApiRequest<'_>,
+    request: &ApiRequest<'_>,
 ) -> Result<ApiResponse, String> {
+    use std::fmt::Write as _;
     use std::io::{Read, Write};
     stream
         .set_read_timeout(Some(API_TIMEOUT))
@@ -135,15 +138,17 @@ fn api_call(
     // Firecracker rejects GET requests that carry a body. Do not emit
     // entity headers for the bodyless GET, including Content-Length: 0.
     if let Some(body) = &body {
-        headers.push_str(&format!(
+        // fmt::Write for `String` is infallible; the result carries no error.
+        let _ = write!(
+            headers,
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
             body.len()
-        ));
+        );
     }
     headers.push_str("\r\n");
     stream
         .write_all(headers.as_bytes())
-        .and_then(|_| {
+        .and_then(|()| {
             body.as_deref()
                 .map_or(Ok(()), |body| stream.write_all(body))
         })
@@ -351,11 +356,26 @@ impl ProviderArtifacts {
     /// exactly
     /// `workspace-<name>-<generation: up to 64 lowercase hex digits>.ext4`;
     /// unknown fields and trailing bytes are errors.
-    pub(super) fn parse(
-        bytes: &[u8],
-        state: &Path,
-        name: &str,
-    ) -> Result<ProviderArtifacts, String> {
+    /// The jail list of a provider manifest: every entry is a well-formed
+    /// `<exec>/<jail id>` path inside `state`, and no entry is listed twice.
+    fn parse_jails(jails_value: &[serde_json::Value], state: &Path) -> Result<Vec<String>, String> {
+        let mut jails = Vec::new();
+        for entry in jails_value {
+            let jail = entry
+                .as_str()
+                .ok_or("invalid provider.json: every jail must be a string")?;
+            parse_jail_entry(jail, state)?;
+            if jails.iter().any(|listed| listed == jail) {
+                return Err(format!(
+                    "invalid provider.json: jail {jail:?} is listed twice"
+                ));
+            }
+            jails.push(jail.to_owned());
+        }
+        Ok(jails)
+    }
+
+    pub(super) fn parse(bytes: &[u8], state: &Path, name: &str) -> Result<Self, String> {
         let text = std::str::from_utf8(bytes)
             .map_err(|error| format!("invalid provider.json: {error}"))?;
         let value: serde_json::Value = serde_json::from_str(text)
@@ -378,19 +398,7 @@ impl ProviderArtifacts {
         if jails_value.is_empty() {
             return Err("invalid provider.json: jails must be a non-empty list".into());
         }
-        let mut jails = Vec::new();
-        for entry in jails_value {
-            let jail = entry
-                .as_str()
-                .ok_or("invalid provider.json: every jail must be a string")?;
-            parse_jail_entry(jail, state)?;
-            if jails.iter().any(|listed| listed == jail) {
-                return Err(format!(
-                    "invalid provider.json: jail {jail:?} is listed twice"
-                ));
-            }
-            jails.push(jail.to_owned());
-        }
+        let jails = Self::parse_jails(jails_value, state)?;
         let workspace = object
             .get("workspace")
             .and_then(serde_json::Value::as_str)
@@ -414,7 +422,7 @@ impl ProviderArtifacts {
                     .into(),
             );
         }
-        Ok(ProviderArtifacts {
+        Ok(Self {
             jails,
             workspace: workspace.to_owned(),
         })
@@ -456,9 +464,7 @@ fn resume_manifest_entries(
     jail_id: &str,
 ) -> Vec<String> {
     let this_jail = format!("{exec}/{jail_id}");
-    let mut entries = previous
-        .map(|artifacts| artifacts.jails.clone())
-        .unwrap_or_default();
+    let mut entries = previous.map_or_else(Vec::new, |artifacts| artifacts.jails.clone());
     entries.retain(|jail| *jail != this_jail);
     entries.push(this_jail);
     entries
@@ -485,7 +491,14 @@ fn retired_manifest_entries(this_jail: String, unretired: Vec<String>) -> Vec<St
 /// Without /proc (a non-Linux host) no Firecracker jail can be running,
 /// so nothing blocks here; the jail directory removal below still
 /// proves the footprint gone or fails.
+// On non-Linux hosts no Firecracker jail can exist, so this fn is the
+// trivial `Ok(())` there while the Linux body returns real refusals; both
+// lints below are cfg-shaped, not real debt.
 #[cfg(unix)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)
+)]
 pub(super) fn refuse_jail_in_use(jails: &[PathBuf]) -> Result<(), String> {
     // Without /proc (a non-Linux host) no Firecracker jail can be running,
     // so nothing can block here.
@@ -522,6 +535,7 @@ pub(super) fn create_workspace_disk(
     size: u64,
     format: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    use std::io::Write;
     if path.exists() || metadata.exists() {
         return Err("workspace_already_exists".into());
     }
@@ -539,9 +553,8 @@ pub(super) fn create_workspace_disk(
         .write(true)
         .open(metadata)
         .map_err(|e| format!("cannot publish workspace identity: {e}"))?;
-    use std::io::Write;
     out.write_all(&bytes)
-        .and_then(|_| out.sync_all())
+        .and_then(|()| out.sync_all())
         .map_err(|e| format!("cannot publish workspace identity: {e}"))
 }
 
@@ -662,8 +675,8 @@ pub(super) fn stop_provider(
     match action {
         StopAction::RequestShutdown
         | StopAction::AlreadyStopped
-        | StopAction::FinishMarkerCleanup => ProviderResult::Confirmed(action),
-        StopAction::BeginFlush => ProviderResult::Confirmed(action),
+        | StopAction::FinishMarkerCleanup
+        | StopAction::BeginFlush => ProviderResult::Confirmed(action),
         StopAction::Refuse(_) => ProviderResult::Refused("lifecycle_stop_refused"),
     }
 }
@@ -707,7 +720,7 @@ pub(super) fn identity_verdict(
     start_ticks: Option<u64>,
     root: RootLinkClass,
     fc_uid: u32,
-    fc_gid: u32,
+    fc_group: u32,
 ) -> Result<VmmIdentity, &'static str> {
     let credentials = match peer {
         Ok(credentials) => credentials,
@@ -722,7 +735,7 @@ pub(super) fn identity_verdict(
     if credentials.uid != fc_uid {
         return Err("the API socket peer runs as another uid than the jail identity");
     }
-    if credentials.gid != fc_gid {
+    if credentials.gid != fc_group {
         return Err("the API socket peer runs as another gid than the jail identity");
     }
     let Some(proc_start) = start_ticks else {
@@ -753,7 +766,10 @@ pub(super) enum ApiProbe {
 /// Positive terminal evidence for a confirmed teardown of this provider:
 /// the recorded process is provably gone AND the per-attempt API socket
 /// provably no longer answers. Anything less is a refusal, never a stop.
-pub(super) fn terminal_stop_evidence(pid_gone: bool, api: ApiProbe) -> Result<(), &'static str> {
+pub(super) const fn terminal_stop_evidence(
+    pid_gone: bool,
+    api: ApiProbe,
+) -> Result<(), &'static str> {
     if !pid_gone {
         return Err("vmm_process_still_alive");
     }
@@ -887,7 +903,7 @@ mod proc_identity {
         api_socket: &Path,
         jail_root: &Path,
         fc_uid: u32,
-        fc_gid: u32,
+        fc_group: u32,
         deadline: std::time::Instant,
     ) -> Result<super::VmmIdentity, String> {
         use std::os::unix::net::UnixStream;
@@ -926,7 +942,7 @@ mod proc_identity {
             // jailer-launched VMM renders `/` here, so a string
             // comparison could never hold (see [`classify_root`]).
             let root = super::classify_root(super::proc_root_id(credentials.pid), jail_root_id);
-            return super::identity_verdict(Ok(credentials), start_ticks, root, fc_uid, fc_gid)
+            return super::identity_verdict(Ok(credentials), start_ticks, root, fc_uid, fc_group)
                 .map_err(|reason| format!("firecracker-vmm-identity-unknown: {reason}"));
         }
         Err(format!("firecracker-vmm-identity-unknown: {last}"))
@@ -1045,7 +1061,7 @@ pub(super) fn configure_and_start(
             serde_json::json!({"action_type":"InstanceStart"}),
         ),
     ] {
-        api_call(&mut stream, path, ApiRequest::Put(&body))?;
+        api_call(&mut stream, path, &ApiRequest::Put(&body))?;
     }
     Ok(())
 }
@@ -1058,7 +1074,7 @@ pub(super) fn stop_api(api_socket: &Path) -> Result<ApiResponse, String> {
     api_call(
         &mut stream,
         "/vm",
-        ApiRequest::Patch(&serde_json::json!({"state":"Paused"})),
+        &ApiRequest::Patch(&serde_json::json!({"state":"Paused"})),
     )
 }
 
@@ -1067,17 +1083,19 @@ pub(super) fn api_get(api_socket: &Path, path: &str) -> Result<ApiResponse, Stri
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(api_socket)
         .map_err(|e| format!("cannot connect Firecracker API: {e}"))?;
-    api_call(&mut stream, path, ApiRequest::Get)
+    api_call(&mut stream, path, &ApiRequest::Get)
 }
 
 /// Forwards accepted Firecracker guest-initiated UDS streams to a local RPC
 /// consumer. This is a plain byte relay; it does not speak Firecracker's
 /// host-initiated vsock packet protocol.
+// Structural debt (r11-s3 inventory): nested dispatch/teardown block; extraction deferred to a dedicated brief.
+#[allow(clippy::excessive_nesting)]
 #[cfg(unix)]
 pub(super) fn relay_guest_connections(
-    listener: std::os::unix::net::UnixListener,
-    upstream: PathBuf,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    listener: &std::os::unix::net::UnixListener,
+    upstream: &Path,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
     use std::io;
     use std::os::unix::net::UnixStream;
@@ -1085,7 +1103,7 @@ pub(super) fn relay_guest_connections(
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
         match listener.accept() {
             Ok((mut incoming, _)) => {
-                let upstream = upstream.clone();
+                let upstream = upstream.to_path_buf();
                 std::thread::spawn(move || {
                     if let Ok(mut peer) = UnixStream::connect(upstream)
                         && let (Ok(mut reverse), Ok(mut inbound)) =
@@ -1202,7 +1220,7 @@ pub(super) enum WorkspaceOwnership {
     Unchanged,
 }
 
-fn workspace_ownership_decision(
+const fn workspace_ownership_decision(
     caller_can_chown: bool,
     caller_uid: u32,
     fc_uid: u32,
@@ -1277,7 +1295,7 @@ fn jail_privilege_decision(
 /// (owner, group, other, plus the root bypass), derived from a stat result
 /// so the staging verification is unit-testable without setuid. Only the
 /// single group is compared because the VMM runs with exactly
-/// `(fc_uid, fc_gid)` — the jailer drops to that pair, and no
+/// `(fc_uid, fc_group)` — the jailer drops to that pair, and no
 /// supplementary group survives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AccessCheck {
@@ -1286,18 +1304,20 @@ enum AccessCheck {
     Execute,
 }
 
-fn access_as(
+// Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
+#[allow(clippy::too_many_arguments)]
+const fn access_as(
     uid: u32,
-    gid: u32,
+    group: u32,
     file_uid: u32,
-    file_gid: u32,
+    file_group: u32,
     mode: u32,
     check: AccessCheck,
 ) -> bool {
     if uid == 0 {
         return true;
     }
-    let (owner, group, other) = match check {
+    let (owner, group_bits, other) = match check {
         AccessCheck::Read => (0o400, 0o040, 0o004),
         AccessCheck::Write => (0o200, 0o020, 0o002),
         AccessCheck::Execute => (0o100, 0o010, 0o001),
@@ -1305,8 +1325,8 @@ fn access_as(
     if uid == file_uid {
         return mode & owner != 0;
     }
-    if gid == file_gid {
-        return mode & group != 0;
+    if group == file_group {
+        return mode & group_bits != 0;
     }
     mode & other != 0
 }
@@ -1403,13 +1423,13 @@ fn kvm_available() -> Result<(), String> {
 /// rescue an unreadable bundle. The refusal names the file's identity so
 /// an operator can make the bundle readable by that identity.
 #[cfg(unix)]
-fn bundle_readable_by(path: &Path, fc_uid: u32, fc_gid: u32, what: &str) -> Result<(), String> {
+fn bundle_readable_by(path: &Path, fc_uid: u32, fc_group: u32, what: &str) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let metadata = std::fs::metadata(path)
         .map_err(|error| format!("cannot inspect {what} {}: {error}", path.display()))?;
     if access_as(
         fc_uid,
-        fc_gid,
+        fc_group,
         metadata.uid(),
         metadata.gid(),
         metadata.permissions().mode(),
@@ -1519,12 +1539,12 @@ pub(super) fn apply_workspace_ownership(
     workspace: &Path,
     decision: WorkspaceOwnership,
     fc_uid: u32,
-    fc_gid: u32,
+    fc_group: u32,
 ) -> Result<(), String> {
     if decision == WorkspaceOwnership::Chown {
-        std::os::unix::fs::chown(workspace, Some(fc_uid), Some(fc_gid)).map_err(|error| {
+        std::os::unix::fs::chown(workspace, Some(fc_uid), Some(fc_group)).map_err(|error| {
             format!(
-                "cannot chown workspace {} to ({fc_uid}, {fc_gid}): {error}",
+                "cannot chown workspace {} to ({fc_uid}, {fc_group}): {error}",
                 workspace.display()
             )
         })?;
@@ -1563,7 +1583,7 @@ struct JailKvmStat {
 /// finished, that the node is a character device (never a regular file,
 /// never a symlink) the VMM identity can read and write by mode bits
 /// ([`access_as`]). The refusal names what was found.
-fn jail_kvm_verdict(stat: Option<JailKvmStat>, fc_uid: u32, fc_gid: u32) -> Result<(), String> {
+fn jail_kvm_verdict(stat: Option<JailKvmStat>, fc_uid: u32, fc_group: u32) -> Result<(), String> {
     let Some(stat) = stat else {
         return Err("nothing (no dev/kvm in the jail)".into());
     };
@@ -1580,7 +1600,7 @@ fn jail_kvm_verdict(stat: Option<JailKvmStat>, fc_uid: u32, fc_gid: u32) -> Resu
         ));
     }
     for check in [AccessCheck::Read, AccessCheck::Write] {
-        if !access_as(fc_uid, fc_gid, stat.uid, stat.gid, stat.mode, check) {
+        if !access_as(fc_uid, fc_group, stat.uid, stat.gid, stat.mode, check) {
             return Err(format!(
                 "a character device fc_uid {fc_uid} cannot {} (uid {} gid {} mode {:o})",
                 match check {
@@ -1598,7 +1618,7 @@ fn jail_kvm_verdict(stat: Option<JailKvmStat>, fc_uid: u32, fc_gid: u32) -> Resu
 
 /// The typed refusal for a jail whose kvm node the jailer did not provide
 /// as a usable character device.
-fn jail_kvm_unavailable(what: String) -> String {
+fn jail_kvm_unavailable(what: &str) -> String {
     format!("firecracker_kvm_unavailable: the jailer did not provide dev/kvm in the jail ({what})")
 }
 
@@ -1606,7 +1626,7 @@ fn jail_kvm_unavailable(what: String) -> String {
 /// apply [`jail_kvm_verdict`]. Runs AFTER the API socket appeared — the
 /// jailer has finished by then — inside the failure guard.
 #[cfg(target_os = "linux")]
-fn verify_jail_kvm(jail_root: &Path, fc_uid: u32, fc_gid: u32) -> Result<(), String> {
+fn verify_jail_kvm(jail_root: &Path, fc_uid: u32, fc_group: u32) -> Result<(), String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     let node = jail_root.join("dev/kvm");
     let stat = std::fs::symlink_metadata(&node).ok().map(|metadata| {
@@ -1619,7 +1639,7 @@ fn verify_jail_kvm(jail_root: &Path, fc_uid: u32, fc_gid: u32) -> Result<(), Str
             mode: metadata.permissions().mode(),
         }
     });
-    jail_kvm_verdict(stat, fc_uid, fc_gid).map_err(jail_kvm_unavailable)
+    jail_kvm_verdict(stat, fc_uid, fc_group).map_err(|e| jail_kvm_unavailable(&e))
 }
 
 /// One access(2)-style check against the real file's stat result.
@@ -1627,7 +1647,7 @@ fn verify_jail_kvm(jail_root: &Path, fc_uid: u32, fc_gid: u32) -> Result<(), Str
 fn verify_access_as(
     path: &Path,
     fc_uid: u32,
-    fc_gid: u32,
+    fc_group: u32,
     check: AccessCheck,
     what: &str,
 ) -> Result<(), String> {
@@ -1636,7 +1656,7 @@ fn verify_access_as(
         .map_err(|error| format!("cannot inspect staged {what} {}: {error}", path.display()))?;
     if !access_as(
         fc_uid,
-        fc_gid,
+        fc_group,
         metadata.uid(),
         metadata.gid(),
         metadata.permissions().mode(),
@@ -1658,7 +1678,7 @@ fn verify_access_as(
 pub(super) fn verify_stage_access(
     layout: &FirecrackerLayout,
     fc_uid: u32,
-    fc_gid: u32,
+    fc_group: u32,
 ) -> Result<(), String> {
     let exec_dir = layout
         .attempt_dir
@@ -1670,19 +1690,19 @@ pub(super) fn verify_stage_access(
         layout.jail_root.as_path(),
         layout.jail_root.join("run").as_path(),
     ] {
-        verify_access_as(dir, fc_uid, fc_gid, AccessCheck::Execute, "traversal")?;
+        verify_access_as(dir, fc_uid, fc_group, AccessCheck::Execute, "traversal")?;
     }
     verify_access_as(
         &layout.jail_root.join(JAIL_KERNEL_PATH),
         fc_uid,
-        fc_gid,
+        fc_group,
         AccessCheck::Read,
         "kernel",
     )?;
     verify_access_as(
         &layout.jail_root.join(JAIL_ROOTFS_PATH),
         fc_uid,
-        fc_gid,
+        fc_group,
         AccessCheck::Read,
         "rootfs",
     )?;
@@ -1690,7 +1710,7 @@ pub(super) fn verify_stage_access(
         verify_access_as(
             &layout.jail_root.join(JAIL_WORKSPACE_PATH),
             fc_uid,
-            fc_gid,
+            fc_group,
             check,
             "workspace",
         )?;
@@ -1891,7 +1911,7 @@ fn failed_spawn_cleanup_plan(intent: &str, created: &CreatedArtifacts) -> Vec<Pa
         .into_iter()
         .flatten()
         {
-            plan.push(path.to_path_buf());
+            plan.push(path.clone());
         }
         if let Some(dir) = created.instance_dir.as_ref() {
             plan.push(dir.clone());
@@ -2024,10 +2044,9 @@ pub(super) enum GuardDecision {
 /// proves the jail empty. Anything else keeps the jail (fail closed) and
 /// names the pid when one is known; a missing sweep verdict after the
 /// jailer started proves nothing and keeps the jail.
-fn guard_verdict(jailer_started: bool, sweep: Option<SweepVerdict>) -> GuardDecision {
+const fn guard_verdict(jailer_started: bool, sweep: Option<SweepVerdict>) -> GuardDecision {
     match (jailer_started, sweep) {
-        (false, _) => GuardDecision::Remove,
-        (true, Some(SweepVerdict::Empty)) => GuardDecision::Remove,
+        (false, _) | (true, Some(SweepVerdict::Empty)) => GuardDecision::Remove,
         (true, Some(SweepVerdict::Occupied { pid })) => GuardDecision::Keep {
             pid,
             reason: KeepReason::Unreadable,
@@ -2096,7 +2115,7 @@ enum InstanceDirLeftover {
 /// file (a symlink or directory under that name) — is named, as before.
 /// Pure and table-tested.
 #[cfg(unix)]
-fn instance_dir_leftover_verdict(entries: &[std::ffi::OsString]) -> InstanceDirLeftover {
+const fn instance_dir_leftover_verdict(entries: &[std::ffi::OsString]) -> InstanceDirLeftover {
     if entries.is_empty() {
         InstanceDirLeftover::KeepSilently
     } else {
@@ -2114,9 +2133,8 @@ fn instance_dir_leftover_verdict(entries: &[std::ffi::OsString]) -> InstanceDirL
 /// closed.
 #[cfg(unix)]
 fn unaccepted_instance_dir_leftovers(dir: &Path) -> Vec<std::ffi::OsString> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return vec![dir.as_os_str().to_owned()],
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![dir.as_os_str().to_owned()];
     };
     let mut leftovers = Vec::new();
     for entry in entries.flatten() {
@@ -2143,6 +2161,8 @@ fn unaccepted_instance_dir_leftovers(dir: &Path) -> Vec<std::ffi::OsString> {
 /// are removed as links, never followed; a path that is already gone
 /// counts as removed. Every other failure is NAMED in the returned list
 /// so the guard's error can report it — nothing here is fatal.
+// Structural debt (r11-s3 inventory): nested dispatch/teardown block; extraction deferred to a dedicated brief.
+#[allow(clippy::excessive_nesting)]
 #[cfg(unix)]
 fn remove_created_artifacts(plan: &[PathBuf], attempt_dir: Option<&Path>) -> Vec<String> {
     let mut failures = Vec::new();
@@ -2158,9 +2178,7 @@ fn remove_created_artifacts(plan: &[PathBuf], attempt_dir: Option<&Path>) -> Vec
         if !exists {
             continue;
         }
-        let is_dir = std::fs::symlink_metadata(path)
-            .map(|metadata| metadata.is_dir())
-            .unwrap_or(false);
+        let is_dir = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir());
         let result = if is_dir {
             if attempt_dir == Some(path.as_path()) {
                 std::fs::remove_dir_all(path)
@@ -2247,7 +2265,10 @@ fn canonical_jail_root(canonicalized: std::io::Result<PathBuf>) -> Result<PathBu
 /// the pass closed ([`SweepVerdict::Undetermined`], the pid named); no
 /// proven resident and nothing unreadable proves the jail empty; a
 /// proven resident returns None so the sweep kills and re-reads.
-fn sweep_pass_verdict(residents: &[u32], first_unreadable: Option<u32>) -> Option<SweepVerdict> {
+const fn sweep_pass_verdict(
+    residents: &[u32],
+    first_unreadable: Option<u32>,
+) -> Option<SweepVerdict> {
     if let Some(pid) = first_unreadable {
         return Some(SweepVerdict::Undetermined {
             pid: Some(pid),
@@ -2270,7 +2291,7 @@ fn sweep_pass_verdict(residents: &[u32], first_unreadable: Option<u32>) -> Optio
 /// supervisor guard and the resume retirement all fail closed the same
 /// way; availability cost for a non-root caller whose VMM runs as its
 /// own uid is accepted (a conservative keep).
-fn sweep_final_verdict(euid: u32, pass: SweepVerdict) -> SweepVerdict {
+const fn sweep_final_verdict(euid: u32, pass: SweepVerdict) -> SweepVerdict {
     if euid == 0 {
         return pass;
     }
@@ -2493,7 +2514,7 @@ fn failed_spawn_guard(
 /// provably stopped, or with the non-root visibility reason
 /// ([`KeepReason::Invisible`]). Pure: the wording is table-tested on
 /// every host.
-pub(super) fn supervisor_failure_message(what: &str, decision: GuardDecision) -> String {
+pub(super) fn supervisor_failure_message(what: &str, decision: &GuardDecision) -> String {
     match decision {
         GuardDecision::Remove => format!(
             "{what}; the started VMM was stopped and its jail was removed; \
@@ -2543,7 +2564,7 @@ pub fn supervisor_spawn_failure(spawned: &SpawnedVmm, intent: &str, what: String
         other => other,
     });
     let decision = guard_verdict(true, sweep);
-    let mut message = supervisor_failure_message(&what, decision.clone());
+    let mut message = supervisor_failure_message(&what, &decision);
     if let GuardDecision::Remove = decision {
         let plan = failed_spawn_cleanup_plan(intent, &spawned.created);
         let failures = remove_created_artifacts(&plan, spawned.created.attempt_dir.as_deref());
@@ -2972,7 +2993,7 @@ pub(super) struct VsockDialer {
     port: u32,
 }
 impl VsockDialer {
-    pub(super) fn new(path: PathBuf, port: u32) -> Self {
+    pub(super) const fn new(path: PathBuf, port: u32) -> Self {
         Self { path, port }
     }
 
@@ -2981,7 +3002,7 @@ impl VsockDialer {
     // the retry loop in `dial`; both socket directions are bounded by the
     // remaining dial deadline.
     fn connect_once(&self, d: std::time::Instant) -> Result<VsockStream, VsockAttemptError> {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let mut s = std::os::unix::net::UnixStream::connect(&self.path)
             .map_err(VsockAttemptError::Connect)?;
         let timeout = d
@@ -2995,43 +3016,7 @@ impl VsockDialer {
             .map_err(VsockAttemptError::Fatal)?;
         // The reply is one line: at most 64 bytes, up to and including the
         // newline, under the dial deadline.
-        let mut line = Vec::with_capacity(16);
-        let mut byte = [0u8; 1];
-        loop {
-            if line.len() == 64 {
-                return Err(VsockAttemptError::Fatal(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Firecracker vsock negotiation line has no newline within 64 bytes",
-                )));
-            }
-            match s.read(&mut byte) {
-                Ok(0) => {
-                    return Err(VsockAttemptError::Closed(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionReset,
-                        format!(
-                            "Firecracker closed the vsock negotiation before a reply: the \
-                             guest agent is not listening on port {}, or Firecracker closed \
-                             the connection",
-                            self.port
-                        ),
-                    )));
-                }
-                Ok(_) => line.push(byte[0]),
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    return Err(VsockAttemptError::Fatal(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "vsock dial deadline",
-                    )));
-                }
-                Err(error) => return Err(VsockAttemptError::Fatal(error)),
-            }
-            if byte[0] == b'\n' {
-                break;
-            }
-        }
+        let line = read_negotiation_line(&mut s, self.port)?;
         // Exactly `OK <decimal u32>\n`; any other line is refused (quoted,
         // bounded at the 64 bytes read). The VMM's local port is accepted
         // but not used: from here the stream is raw bytes in both
@@ -3039,7 +3024,7 @@ impl VsockDialer {
         let ok_port = line
             .strip_suffix(b"\n")
             .and_then(|l| l.strip_prefix(b"OK "))
-            .filter(|p| !p.is_empty() && p.iter().all(|b| b.is_ascii_digit()))
+            .filter(|p| !p.is_empty() && p.iter().all(u8::is_ascii_digit))
             .and_then(|p| std::str::from_utf8(p).ok())
             .and_then(|p| p.parse::<u32>().ok());
         if ok_port.is_none() {
@@ -3052,6 +3037,53 @@ impl VsockDialer {
         Ok(VsockStream { socket: s })
     }
 }
+/// One vsock negotiation reply line: byte-by-byte up to and including the
+/// newline, at most 64 bytes, under the socket deadlines already set on the
+/// stream. Pinned by `exec_dead_agent_fails_during_negotiation`.
+fn read_negotiation_line(
+    s: &mut std::os::unix::net::UnixStream,
+    port: u32,
+) -> Result<Vec<u8>, VsockAttemptError> {
+    use std::io::Read;
+    let mut line = Vec::with_capacity(16);
+    let mut byte = [0u8; 1];
+    loop {
+        if line.len() == 64 {
+            return Err(VsockAttemptError::Fatal(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Firecracker vsock negotiation line has no newline within 64 bytes",
+            )));
+        }
+        match s.read(&mut byte) {
+            Ok(0) => {
+                return Err(VsockAttemptError::Closed(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    format!(
+                        "Firecracker closed the vsock negotiation before a reply: the \
+                         guest agent is not listening on port {port}, or Firecracker closed \
+                         the connection"
+                    ),
+                )));
+            }
+            Ok(_) => line.push(byte[0]),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(VsockAttemptError::Fatal(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "vsock dial deadline",
+                )));
+            }
+            Err(error) => return Err(VsockAttemptError::Fatal(error)),
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+    }
+    Ok(line)
+}
+
 pub(super) struct VsockStream {
     socket: std::os::unix::net::UnixStream,
 }
@@ -3104,7 +3136,10 @@ enum VsockAttemptError {
 }
 impl micro_rpc::ByteStreamDialer for VsockDialer {
     type Stream = VsockStream;
+    // Structural debt (r11-s3 inventory): nested dispatch/teardown block; extraction deferred to a dedicated brief.
+    #[allow(clippy::excessive_nesting)]
     fn dial(&self, d: std::time::Instant) -> std::io::Result<VsockStream> {
+        const ATTEMPT_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
         // The pre-dial passed-deadline check stays first.
         if std::time::Instant::now() >= d {
             return Err(std::io::Error::new(
@@ -3119,7 +3154,6 @@ impl micro_rpc::ByteStreamDialer for VsockDialer {
         // read the reply again — until the caller's deadline, with a short
         // constant pause between attempts; the final wait is capped at the
         // deadline, so it never overshoots it by more than the pause.
-        const ATTEMPT_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
         // The last closed-stream error: when the deadline is exhausted, the
         // dial ends with it — byte-identical to the single-attempt error —
         // so an agent that never listens still reports ConnectionReset

@@ -1,9 +1,20 @@
 //! Completion of a held purge preparation, including retained leaf identity.
-use super::*;
+use super::{
+    DirectoryIdentity, JournalRecord, NEXT_STAGE, PendingFence, PreparedPurge, PurgePhase, SCHEMA,
+    bounded_json, invalid_journal, new_file, open_at, open_directory_at, verify_named,
+    verify_namespace_paths,
+};
 use crate::purge_guard::ExpectedPurgeSlot;
+use crate::{purge_guard, purge_history};
 use std::ffi::CStr;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::fd::IntoRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::atomic::Ordering;
 
 const DISK: &CStr = c"disk.json";
 const OVERLAY: &CStr = c"overlay.img";
@@ -149,13 +160,15 @@ impl OwnedLeaves {
         Ok(Self(files))
     }
 
-    pub(super) fn empty() -> Self {
+    pub(super) const fn empty() -> Self {
         Self(Vec::new())
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(super) const fn len(&self) -> usize {
         self.0.len()
     }
+    // Structural debt (r11-s3 inventory): nested dispatch/teardown block; extraction deferred to a dedicated brief.
+    #[allow(clippy::excessive_nesting)]
     pub(super) fn inspect(slot: &File, device: u64) -> io::Result<Self> {
         let names = read_names(slot)?;
         if !names.contains(&OVERLAY) || !names.contains(&DISK) {
@@ -263,12 +276,16 @@ impl PreparedPurge<'_> {
         self.complete_with(state_dir, |file, _| file.sync_all())
     }
 
+    // Structural debt (r11-s3 inventory): nested dispatch/teardown block; extraction deferred to a dedicated brief.
+    #[allow(clippy::excessive_nesting)]
+    // Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn complete_with(
         self,
         state_dir: &Path,
         mut sync: impl FnMut(&File, CompletionSync) -> io::Result<()>,
     ) -> io::Result<()> {
-        let scope = &self._guard.0;
+        let scope = &self.journal.0;
         let name = scope.name.to_str().map_err(io::Error::other)?;
         let pending_name =
             CString::new(format!("{name}.purge-pending")).map_err(io::Error::other)?;
@@ -307,7 +324,7 @@ impl PreparedPurge<'_> {
                 state_dir,
                 &self.stamp.binding,
                 &self.before,
-                &scope._guard,
+                &scope.held_lock,
                 absent,
                 self.flushed,
                 |locks| verify_named(locks, &pending_name, &self.pending, &pending_bytes),

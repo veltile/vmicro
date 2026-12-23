@@ -562,7 +562,7 @@ fn guest_relay_accepts_a_second_connection_after_first_closes() {
     let relay_stop = Arc::clone(&stop);
     let relay_upstream = upstream_path.clone();
     let relay = std::thread::spawn(move || {
-        firecracker::relay_guest_connections(incoming, relay_upstream, relay_stop).unwrap()
+        firecracker::relay_guest_connections(&incoming, &relay_upstream, &relay_stop).unwrap()
     });
     let peer = std::thread::spawn(move || {
         for expected in [vec![b'P'], vec![b'e', 0, 0, 0, 0]] {
