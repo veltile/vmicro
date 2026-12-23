@@ -1,0 +1,2 @@
+# Preserve the previous Clippy default during migration.
+too-many-arguments-threshold = 7

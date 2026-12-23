@@ -17,13 +17,11 @@ run_check() {
   fi
 }
 
-run_check 'cargo fmt --check' cargo fmt --all -- --check
-run_check 'host clippy' cargo clippy --all-targets --locked -- -D warnings
-run_check 'aarch64 musl clippy' cargo clippy --target aarch64-unknown-linux-musl --all-targets --locked -- -D warnings
+run_check 'Rust baseline' bash scripts/check.sh --baseline
+# The baseline lint profile, pinned explicitly: the root clippy.toml belongs
+# to the strict audit (check.sh --lint-audit), not to this baseline lane.
+run_check 'aarch64 musl clippy' env CLIPPY_CONF_DIR="$PWD/scripts/clippy-baseline" cargo clippy --target aarch64-unknown-linux-musl --all-targets --locked -- -D warnings
 run_check 'x86_64 GNU check' cargo check --target x86_64-unknown-linux-gnu --tests --locked
-run_check 'cargo test' cargo test --locked
-run_check 'rustdoc' env 'RUSTDOCFLAGS=-D warnings' cargo doc --no-deps --locked
-run_check 'cargo deny' cargo deny check
 run_check 'cargo audit' cargo audit
 run_check 'typos' typos
 run_check 'Vale' vale README.md docs/*.md
