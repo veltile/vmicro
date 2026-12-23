@@ -47,6 +47,10 @@ use std::time::Duration;
 
 #[cfg(any(target_os = "linux", test))]
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+/// [`CGROUP_ROOT`] as the C string [`libc::mount`] takes — the same path,
+/// which `std::fs` and the diagnostics use through the string constant.
+#[cfg(target_os = "linux")]
+const CGROUP_ROOT_C: &std::ffi::CStr = c"/sys/fs/cgroup";
 #[cfg(any(target_os = "linux", test))]
 const AGENT_CGROUP: &str = "/sys/fs/cgroup/agent";
 #[cfg(test)]
@@ -327,45 +331,38 @@ fn set_console_raw() {
 
 #[cfg(target_os = "linux")]
 fn mount_guest_filesystems() {
-    use std::ffi::CString;
-
     for (dir, source, fstype) in [
-        ("/proc", "proc", "proc"),
-        ("/sys", "sysfs", "sysfs"),
-        ("/dev", "devtmpfs", "devtmpfs"),
+        (c"/proc", c"proc", c"proc"),
+        (c"/sys", c"sysfs", c"sysfs"),
+        (c"/dev", c"devtmpfs", c"devtmpfs"),
     ] {
-        if let Err(error) = std::fs::create_dir_all(dir) {
+        if let Err(error) = std::fs::create_dir_all(path_of(dir)) {
             log_line(format_args!(
-                "vmagent: cannot create {dir}: {error} (continuing)"
+                "vmagent: cannot create {}: {error} (continuing)",
+                dir.to_string_lossy()
             ));
         }
-        let target = CString::new(dir).expect("mount target without NUL");
-        if !mount_once(
-            &CString::new(source).expect("mount source without NUL"),
-            &target,
-            &CString::new(fstype).expect("mount type without NUL"),
-            0,
-            std::ptr::null(),
-        ) && dir == "/dev"
-        {
+        if !mount_once(source, dir, fstype, 0, std::ptr::null()) && dir == c"/dev" {
             // devtmpfs unavailable: fall back to devpts on /dev/pts like
             // the retired init script did.
-            let _ = std::fs::create_dir_all("/dev/pts");
-            mount_once(
-                &CString::new("devpts").expect("mount source without NUL"),
-                &CString::new("/dev/pts").expect("mount target without NUL"),
-                &CString::new("devpts").expect("mount type without NUL"),
-                0,
-                std::ptr::null(),
-            );
+            let _ = std::fs::create_dir_all(path_of(c"/dev/pts"));
+            mount_once(c"devpts", c"/dev/pts", c"devpts", 0, std::ptr::null());
         }
     }
     mount_workspace();
 }
 
+/// The filesystem path of a mount-path constant: every mount path in this
+/// module is an ASCII C-string literal, so the byte-for-byte conversion
+/// into an `OsStr` is exact and cannot fail.
+#[cfg(target_os = "linux")]
+fn path_of(value: &std::ffi::CStr) -> &std::path::Path {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::path::Path::new(std::ffi::OsStr::from_bytes(value.to_bytes()))
+}
+
 #[cfg(target_os = "linux")]
 fn mount_workspace() {
-    use std::ffi::CString;
     if !std::path::Path::new("/dev/vdb").exists() {
         return;
     }
@@ -375,13 +372,7 @@ fn mount_workspace() {
         ));
         return;
     }
-    if !mount_once(
-        &CString::new("/dev/vdb").unwrap(),
-        &CString::new("/workspace").unwrap(),
-        &CString::new("ext4").unwrap(),
-        0,
-        std::ptr::null(),
-    ) {
+    if !mount_once(c"/dev/vdb", c"/workspace", c"ext4", 0, std::ptr::null()) {
         log_line(format_args!(
             "vmagent: workspace disk unavailable (continuing)"
         ));
@@ -427,34 +418,41 @@ fn mount_guest_filesystems() {
     ));
 }
 
-/// Re-apply the retired init's conservative process limit when a cgroup
-/// pids controller is usable (Linux only, best-effort).
+/// Mount cgroup2 at [`CGROUP_ROOT`] best-effort (Linux only): whether the
+/// mount is usable. A failure is logged here, never fatal — the pids clamp
+/// is the conservative extra the retired init applied when cgroups work.
 #[cfg(target_os = "linux")]
-fn clamp_pids() {
-    use std::ffi::CString;
-
-    /// The conservative process limit the retired init applied when a cgroup
-    /// pids controller is usable.
-    const PIDS_MAX: &str = "256";
-    let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-    let root = CString::new(CGROUP_ROOT).expect("cgroup root without NUL");
+fn mount_cgroup2() -> bool {
     if let Err(error) = std::fs::create_dir_all(CGROUP_ROOT) {
         log_line(format_args!(
             "vmagent: pids limit unavailable: create cgroup mountpoint: {error} (continuing)"
         ));
-        return;
+        return false;
     }
-    let mounted = mount_once(
-        &CString::new("cgroup").expect("mount source without NUL"),
-        &root,
-        &CString::new("cgroup2").expect("mount type without NUL"),
+    let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    if !mount_once(
+        c"cgroup",
+        CGROUP_ROOT_C,
+        c"cgroup2",
         flags,
         std::ptr::null(),
-    );
-    if !mounted {
+    ) {
         log_line(format_args!(
             "vmagent: pids limit unavailable: mount cgroup2 at {CGROUP_ROOT} failed (continuing)"
         ));
+        return false;
+    }
+    true
+}
+
+/// Re-apply the retired init's conservative process limit when a cgroup
+/// pids controller is usable (Linux only, best-effort).
+#[cfg(target_os = "linux")]
+fn clamp_pids() {
+    /// The conservative process limit the retired init applied when a cgroup
+    /// pids controller is usable.
+    const PIDS_MAX: &str = "256";
+    if !mount_cgroup2() {
         return;
     }
 

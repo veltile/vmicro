@@ -187,6 +187,29 @@ fn flush_guest_filesystems(
     sync(workspace)
 }
 
+/// Flush one [`flush_guest_filesystems`] target: the guest root directly,
+/// or the workspace filesystem — which must be a separate device from the
+/// root, or the workspace flush is refused (the workspace-flush contract).
+#[cfg(target_os = "linux")]
+fn sync_flush_target(
+    path: &Path,
+    root: &std::fs::File,
+    root_device: u64,
+    sync: &impl Fn(&std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    if path == Path::new("/") {
+        return sync(root);
+    }
+    let workspace = std::fs::File::open(path)?;
+    if !workspace.metadata()?.is_dir() || workspace.metadata()?.dev() == root_device {
+        return Err(io::Error::other(
+            "separate workspace filesystem is not mounted",
+        ));
+    }
+    sync(&workspace)
+}
+
 #[cfg(test)]
 #[test]
 fn flush_requires_the_workspace_after_the_root_and_propagates_failure() {
@@ -316,7 +339,7 @@ impl Agent {
         }
     }
 
-    /// The FLUSH_ROOT reply: syncfs the guest root (and, when a separate
+    /// The `FLUSH_ROOT` reply: `syncfs` the guest root (and, when a separate
     /// workspace flush is required, the workspace filesystem after the
     /// root), refused when a filesystem cannot be opened or flushed or
     /// when the workspace is not actually a separate device.
@@ -335,16 +358,7 @@ impl Agent {
         };
         if self.workspace_flush {
             flush_guest_filesystems(&self.workspace, |path| {
-                if path == Path::new("/") {
-                    return sync(&root);
-                }
-                let workspace = std::fs::File::open(path)?;
-                if !workspace.metadata()?.is_dir() || workspace.metadata()?.dev() == root_device {
-                    return Err(io::Error::other(
-                        "separate workspace filesystem is not mounted",
-                    ));
-                }
-                sync(&workspace)
+                sync_flush_target(path, &root, root_device, &sync)
             })
             .map_err(refused)?;
         } else {

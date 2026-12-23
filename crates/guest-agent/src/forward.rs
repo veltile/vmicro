@@ -41,29 +41,38 @@ pub fn parse(value: &str) -> Result<Forward, String> {
 
 #[cfg(target_os = "linux")]
 fn listener(port: u16) -> io::Result<UnixStream> {
+    use std::ptr;
+
+    // SAFETY: `socket` takes no pointers and yields a fresh descriptor this
+    // function owns until it is closed or handed to `UnixStream`.
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     let addr = libc::sockaddr_vm {
-        svm_family: libc::AF_VSOCK as _,
+        svm_family: crate::vsock::AF_VSOCK,
         svm_reserved1: 0,
-        svm_port: port as u32,
+        svm_port: u32::from(port),
         svm_cid: libc::VMADDR_CID_ANY,
         svm_zero: [0; 4],
     };
-    let rc = unsafe {
-        libc::bind(
-            fd,
-            (&addr as *const libc::sockaddr_vm).cast(),
-            size_of_val(&addr) as _,
-        )
-    };
+    // The `sockaddr_vm` UAPI layout is a fixed 16-byte struct, far below
+    // `socklen_t::MAX`: the announced length cannot truncate.
+    #[allow(clippy::cast_possible_truncation)]
+    let addr_len = size_of_val(&addr) as _;
+    // SAFETY: `addr` is a valid `sockaddr_vm` and `addr_len` its size for
+    // the duration of the bind call.
+    let rc = unsafe { libc::bind(fd, ptr::addr_of!(addr).cast(), addr_len) };
+    // SAFETY: `listen` takes only the descriptor this function owns.
     if rc == 0 && unsafe { libc::listen(fd, 8) } == 0 {
         // UnixStream owns a stream socket fd independent of its family.
+        // SAFETY: `fd` is an open, bound and listening descriptor this
+        // function owns; `UnixStream` takes it over and closes it on drop.
         Ok(unsafe { UnixStream::from_raw_fd(fd) })
     } else {
         let e = io::Error::last_os_error();
+        // SAFETY: closing the descriptor this function owns after a failed
+        // bind or listen.
         unsafe {
             libc::close(fd);
         }
