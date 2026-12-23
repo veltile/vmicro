@@ -128,3 +128,63 @@ fn windows_without_protected_state_refuses_before_creating_or_modifying_state() 
         }
     }
 }
+
+#[test]
+fn hyperv_bridge_refuses_without_protected_state_before_any_dispatch() {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "vmicro-windows-bridge-protected-state-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&root).unwrap();
+    let scratch = Scratch(root);
+    let config = scratch.0.join("config.toml");
+    fs::write(&config, b"# disposable fixture\n").unwrap();
+    let existing = scratch.0.join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::write(existing.join("sentinel"), b"unchanged").unwrap();
+    let missing = scratch.0.join("missing");
+    // The internal Hyper-V bridge entry point runs the same protected-state
+    // prerequisite as the public commands: a parseable bridge request still
+    // refuses before any dispatch or state-directory effect.
+    let argv = [
+        "__hyperv-bridge",
+        "testvm",
+        "00000000-0000-0000-0000-000000000000",
+    ];
+    for state in [&missing, &existing] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vmicro"))
+            .args(argv)
+            .env("VMICRO_CONFIG", &config)
+            .env("VMICRO_STATE_DIR", state)
+            .current_dir(&scratch.0)
+            .stdin(Stdio::null())
+            .output()
+            .expect("native vmicro CLI test executable");
+        assert_eq!(output.status.code(), Some(2), "{state:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{state:?}: {output:?}");
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.contains("vmicro bridge:")
+                && diagnostic.contains("no protected state root implementation"),
+            "{state:?}: {output:?}"
+        );
+        assert!(!missing.exists(), "{state:?} created a state directory");
+        assert_eq!(fs::read_dir(&existing).unwrap().count(), 1, "{state:?}");
+        assert_eq!(fs::read(existing.join("sentinel")).unwrap(), b"unchanged");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 2, "{state:?}");
+    }
+}
