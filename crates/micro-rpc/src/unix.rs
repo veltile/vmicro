@@ -1,7 +1,9 @@
-//! First [`ByteStreamDialer`] implementation: a std `UnixStream` over a
-//! per-VM AF_UNIX endpoint dialed from the instance record (the VZ helper's
-//! `<state_dir>/<name>/relay.sock`; `--listen <path>` serves host-side
-//! tests the same way). Kept on the safe std API surface — no libc, no unsafe.
+//! First [`ByteStreamDialer`] implementation: a std `UnixStream` dialer.
+//!
+//! It connects to a per-VM `AF_UNIX` endpoint dialed from the instance
+//! record (the VZ helper's `<state_dir>/<name>/relay.sock`;
+//! `--listen <path>` serves host-side tests the same way). Kept on the safe
+//! std API surface — no libc, no unsafe.
 
 use crate::dial::{ByteStream, ByteStreamDialer};
 use anyhow::{Result, bail};
@@ -19,7 +21,8 @@ use std::time::{Duration, Instant};
 /// keep this crate off the libc dependency.
 const EINVAL: i32 = 22;
 
-/// Dial one framed exchange endpoint at an explicit AF_UNIX path.
+/// Dial one framed exchange endpoint at an explicit `AF_UNIX` path.
+#[derive(Debug)]
 pub struct UnixSocketDialer {
     socket: PathBuf,
 }
@@ -28,6 +31,10 @@ impl UnixSocketDialer {
     /// Bind the dialer to an explicit endpoint path. Fails closed on an
     /// empty or NUL-containing path; liveness is verified per dial (only a
     /// real Unix socket endpoint counts).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the path is empty or contains NUL bytes.
     pub fn new(socket: impl Into<PathBuf>) -> Result<Self> {
         let socket = socket.into();
         let raw = socket.as_os_str().as_encoded_bytes();
@@ -41,6 +48,7 @@ impl UnixSocketDialer {
     }
 
     /// The endpoint this dialer connects to.
+    #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket
     }
@@ -83,7 +91,10 @@ impl ByteStreamDialer for UnixSocketDialer {
             let _ = sender.send(UnixStream::connect(socket));
         });
         match receiver.recv_timeout(remaining) {
-            Ok(result) => result,
+            // The helper thread sends the connect result itself; a recv
+            // timeout is the caller's budget expiring, not a connect error.
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(error)) => Err(error),
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("connect to {} timed out", self.socket.display()),
