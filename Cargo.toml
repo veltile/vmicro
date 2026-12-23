@@ -11,9 +11,18 @@ license = "MIT OR Apache-2.0"
 non_ascii_idents = "deny"
 unused_qualifications = "warn"
 missing_docs = "warn"
+# System call and FFI code is necessary; still require explicit unsafe blocks.
+unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
 correctness = "deny"
 suspicious = "warn"
 complexity = "warn"
 perf = "warn"
+# Individual lints sit above the lint groups (clippy::lint_groups_priority).
+dbg_macro = { level = "deny", priority = 1 }
+todo = { level = "deny", priority = 1 }
+unimplemented = { level = "deny", priority = 1 }
+# Migration lints run separately in scripts/check.sh --lint-audit.
+# Do not suppress them globally or change runtime semantics to clear style debt.
