@@ -29,7 +29,7 @@ enum DirectoryObservation {
 
 #[derive(Clone, Copy)]
 #[cfg(test)]
-pub(crate) enum DiskObservation<'a> {
+enum DiskObservation<'a> {
     Recorded(&'a str),
     Missing,
     Unknown,
@@ -40,14 +40,14 @@ pub(crate) enum DiskObservation<'a> {
 /// (including any required flush), no marker and no pending spawn. Any
 /// unverified input leaves `current_stop` as None.
 #[cfg(test)]
-pub(crate) struct PurgeObservation<'a> {
+struct PurgeObservation<'a> {
     pub(crate) current_stop: Option<&'a PurgeBinding>,
     pub(crate) disk: DiskObservation<'a>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 #[cfg(test)]
-pub(crate) enum PurgeRefusal {
+enum PurgeRefusal {
     StopNotProved,
     BindingMismatch,
     RootChanged,
@@ -135,7 +135,7 @@ fn next_checkpoint(
 
 #[derive(Debug)]
 #[cfg(test)]
-pub(crate) enum PurgeJournalError {
+enum PurgeJournalError {
     Refused(PurgeRefusal),
     Storage(io::Error),
 }
@@ -161,7 +161,7 @@ enum SyncPoint {
 /// operations; it is not a second mutex. The journal cannot outlive that guard.
 /// A modern stop must already have created `receipts/<name>`; no legacy
 /// fallback.
-pub(crate) struct LockedPurgeJournal(HistoryScope);
+struct LockedPurgeJournal(HistoryScope);
 
 impl LockedPurgeJournal {
     pub(crate) fn lock(state_root: &Path, name: &str) -> io::Result<Self> {
@@ -316,7 +316,10 @@ mod tests;
 mod transaction;
 
 #[cfg(target_os = "macos")]
-pub(crate) use transaction::{
+// Re-exported for `main.rs` from a non-exportable bin-crate module tree;
+// `clippy::redundant_pub_crate` cannot model that use.
+#[allow(clippy::redundant_pub_crate)]
+pub(super) use transaction::{
     acknowledge_completed, execute, recreation_evidence,
     retirement_record_under_held_lifecycle_lock, retry,
 };

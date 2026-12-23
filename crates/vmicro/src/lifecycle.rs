@@ -1,8 +1,16 @@
 //! Pure ownership proof and bound-stop decisions. Callers decode artifacts and
 //! observe providers before constructing these values.
 
+//! Bin-crate note: this module's items are consumed across the crate-root
+//! boundary (`main.rs`, and the integration-test `#[path]` includes) in a
+//! tree where no module is exportable, so cross-module items keep
+//! `pub(super)`/`pub(crate)` visibility. `clippy::redundant_pub_crate` cannot
+//! model that consumption and is allowed at this module boundary, once, with
+//! this justification; item-level visibility stays as narrow as it can be.
+#![allow(clippy::redundant_pub_crate)]
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RunProof<'a> {
+pub(super) struct RunProof<'a> {
     pub name: &'a str,
     pub owner_run_id: Option<&'a str>,
     pub generation: Option<&'a str>,
@@ -11,7 +19,7 @@ pub(crate) struct RunProof<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ProofVerdict {
+pub(super) enum ProofVerdict {
     Valid,
     Missing,
     Invalid(&'static str),
@@ -19,7 +27,7 @@ pub(crate) enum ProofVerdict {
 }
 
 #[derive(serde::Deserialize)]
-pub(crate) struct StopReceipt {
+pub(super) struct StopReceipt {
     pub name: String,
     pub owner_run_id: Option<String>,
     pub disk_id: Option<String>,
@@ -30,7 +38,7 @@ pub(crate) struct StopReceipt {
     pub schema: u8,
 }
 
-pub(crate) fn validate_run_proof(
+pub(super) fn validate_run_proof(
     proof: &RunProof<'_>,
     record: Option<&crate::Instance>,
     receipt: Option<&StopReceipt>,
@@ -88,20 +96,20 @@ pub(crate) fn validate_run_proof(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
-pub(crate) enum LifecycleAction {
+pub(super) enum LifecycleAction {
     Create,
     Resume,
     Stop,
     Purge,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LifecycleDecision {
+pub(super) enum LifecycleDecision {
     Proceed(LifecycleAction),
     Refuse(&'static str),
     Unknown(&'static str),
 }
 
-pub(crate) fn classify_lifecycle(
+pub(super) fn classify_lifecycle(
     action: LifecycleAction,
     record: bool,
     receipt: bool,
@@ -134,7 +142,7 @@ pub(crate) fn classify_lifecycle(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Binding<'a> {
+pub(super) struct Binding<'a> {
     pub owner: Option<&'a str>,
     pub generation: Option<&'a str>,
     pub disk_id: Option<&'a str>,
@@ -142,32 +150,32 @@ pub(crate) struct Binding<'a> {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(dead_code)]
-pub(crate) enum Runtime {
+pub(super) enum Runtime {
     Absent,
     Live,
     Dead,
     Unknown,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Flush {
+pub(super) enum Flush {
     Confirmed,
     Skipped,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Receipt<'a> {
+pub(super) struct Receipt<'a> {
     pub binding: Binding<'a>,
     pub provider_confirmed_stop: bool,
     pub flush: Flush,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReceiptState<'a> {
+pub(super) enum ReceiptState<'a> {
     Missing,
     Invalid,
     Present(Receipt<'a>),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) enum StopAction {
+pub(super) enum StopAction {
     BeginFlush,
     RequestShutdown,
     FinishMarkerCleanup,
@@ -178,7 +186,7 @@ pub(crate) enum StopAction {
 /// A historical stop acknowledgement verifies only caller-supplied
 /// constraints. In particular an omitted disk is not an observed disk and
 /// this result never authorizes cleanup or release of a reservation.
-pub(crate) fn acknowledge_absent_stop(
+pub(super) fn acknowledge_absent_stop(
     expected: Binding<'_>,
     receipt: ReceiptState<'_>,
     flush_required: bool,
@@ -210,7 +218,7 @@ pub(crate) fn acknowledge_absent_stop(
 }
 
 #[cfg(any(unix, test))]
-pub(crate) fn plan_stop(
+pub(super) fn plan_stop(
     expected: Binding<'_>,
     runtime: Runtime,
     receipt: ReceiptState<'_>,

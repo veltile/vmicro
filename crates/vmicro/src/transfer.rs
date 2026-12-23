@@ -27,7 +27,7 @@ struct CollectBudget {
     total_bytes: usize,
 }
 
-pub fn validate_path(path: &Path) -> Result<(), String> {
+fn validate_path(path: &Path) -> Result<(), String> {
     if path.is_absolute() {
         return Err("absolute transfer path is forbidden".into());
     }
@@ -53,7 +53,10 @@ pub fn validate_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn collect(src: &Path) -> Result<Vec<TransferEntry>, String> {
+// Consumed across the crate-root boundary from a non-exportable bin-crate
+// module tree; `clippy::redundant_pub_crate` cannot model that use.
+#[allow(clippy::redundant_pub_crate)]
+pub(super) fn collect(src: &Path) -> Result<Vec<TransferEntry>, String> {
     let root = fs::canonicalize(src).map_err(|e| format!("source directory: {e}"))?;
     if !root.is_dir() {
         return Err("--src must be a directory".into());
@@ -162,20 +165,29 @@ fn is_executable(_: &fs::Metadata) -> bool {
     false
 }
 
-pub fn copy_in(client: &HostClient, src: &Path) -> Result<(), String> {
+// Consumed across the crate-root boundary from a non-exportable bin-crate
+// module tree; `clippy::redundant_pub_crate` cannot model that use.
+#[allow(clippy::redundant_pub_crate)]
+pub(super) fn copy_in(client: &HostClient, src: &Path) -> Result<(), String> {
     let entries = collect(src)?;
     client
         .copy_in(&entries, Duration::from_secs(300))
         .map_err(|e| e.to_string())
 }
-pub fn export<D: ByteStreamDialer>(client: &SerialRpcClient<D>, out: &Path) -> Result<(), String> {
+// Consumed across the crate-root boundary from a non-exportable bin-crate
+// module tree; `clippy::redundant_pub_crate` cannot model that use.
+#[allow(clippy::redundant_pub_crate)]
+pub(super) fn export<D: ByteStreamDialer>(
+    client: &SerialRpcClient<D>,
+    out: &Path,
+) -> Result<(), String> {
     let entries = client
         .export_diff(Duration::from_secs(300))
         .map_err(|e| e.to_string())?;
     write_export(out, &entries)
 }
 
-pub(crate) fn write_export(out: &Path, entries: &[TransferEntry]) -> Result<(), String> {
+fn write_export(out: &Path, entries: &[TransferEntry]) -> Result<(), String> {
     // Validate the WHOLE export before the destination is touched: a late
     // refusal (a too-long name, a hostile path) must leave any previous
     // file byte-identical (review §14).

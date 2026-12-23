@@ -1,15 +1,23 @@
 //! Windows Hyper-V provider planning and lifecycle.
 
+//! Bin-crate note: this module's items are consumed across the crate-root
+//! boundary (`main.rs`, and the integration-test `#[path]` includes) in a
+//! tree where no module is exportable, so cross-module items keep
+//! `pub(super)`/`pub(crate)` visibility. `clippy::redundant_pub_crate` cannot
+//! model that consumption and is allowed at this module boundary, once, with
+//! this justification; item-level visibility stays as narrow as it can be.
+#![allow(clippy::redundant_pub_crate)]
+
 #[cfg(windows)]
 use std::path::Path;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
-pub struct VmId([u8; 16]);
+pub(super) struct VmId([u8; 16]);
 
 impl VmId {
-    pub fn parse(value: &str) -> Result<Self, String> {
+    pub(super) fn parse(value: &str) -> Result<Self, String> {
         // ASCII is validated on the decoded value BEFORE any byte indexing:
         // non-ASCII input would make the fixed-offset slicing below panic on
         // a char boundary instead of returning a clean refusal.
@@ -48,14 +56,14 @@ impl VmId {
         }
         Ok(Self(bytes))
     }
-    pub fn format(self) -> String {
+    pub(super) fn format(self) -> String {
         format_guid(&self.0)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-pub enum VmState {
+pub(super) enum VmState {
     Running,
     Off,
     Paused,
@@ -65,19 +73,19 @@ pub enum VmState {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-pub enum Provider {
+pub(super) enum Provider {
     HyperV,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
-pub struct VmObservation {
+pub(super) struct VmObservation {
     pub provider: Provider,
     pub vm_id: VmId,
     pub state: VmState,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
-pub enum ObservationError {
+pub(super) enum ObservationError {
     ProviderUnavailable,
     CmdletFailed,
     InvalidOutput,
@@ -86,13 +94,13 @@ pub enum ObservationError {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
-pub enum Observation {
+pub(super) enum Observation {
     Known(VmObservation),
     Unknown(ObservationError),
 }
 
 #[allow(dead_code)]
-pub fn decode_observation(
+fn decode_observation(
     expected: VmId,
     cmdlet_ok: bool,
     provider_id: Option<&str>,
@@ -141,7 +149,7 @@ pub fn decode_observation(
 // inside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-pub struct CaptureBounds {
+struct CaptureBounds {
     pub timeout_secs: u64,
     pub max_output_bytes: usize,
 }
@@ -157,7 +165,7 @@ impl Default for CaptureBounds {
 }
 
 #[allow(dead_code)]
-pub fn capture_script(id: VmId) -> String {
+fn capture_script(id: VmId) -> String {
     format!(
         "Get-VM -Id {} -ErrorAction Stop | ForEach-Object {{ @{{ Id = $_.Id.ToString(); State = $_.State.ToString() }} | ConvertTo-Json -Compress }}",
         id.format()
@@ -165,7 +173,7 @@ pub fn capture_script(id: VmId) -> String {
 }
 
 #[allow(dead_code)]
-pub fn capture_powershell_flags(script: &str) -> Vec<String> {
+fn capture_powershell_flags(script: &str) -> Vec<String> {
     vec![
         "-NoProfile".into(),
         "-NonInteractive".into(),
@@ -178,11 +186,7 @@ pub fn capture_powershell_flags(script: &str) -> Vec<String> {
 // decoded GUID) is validated before any indexing; oversized output is
 // refused outright instead of being truncated and parsed.
 #[allow(dead_code)]
-pub fn decode_capture_output(
-    expected: VmId,
-    bounds: CaptureBounds,
-    captured: &[u8],
-) -> Observation {
+fn decode_capture_output(expected: VmId, bounds: CaptureBounds, captured: &[u8]) -> Observation {
     if captured.len() > bounds.max_output_bytes {
         return Observation::Unknown(ObservationError::OutputExceeded);
     }
@@ -206,7 +210,7 @@ pub fn decode_capture_output(
 // What the bounded pipe reader observed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
-pub enum CaptureEvent {
+enum CaptureEvent {
     // The pipe reached a real EOF with the captured bytes still in bounds.
     OutputComplete(Vec<u8>),
     // A read error occurred — this is never treated as EOF.
@@ -218,7 +222,7 @@ pub enum CaptureEvent {
 // A confirmed child exit observed inside the deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-pub enum ExitConfirmation {
+enum ExitConfirmation {
     Ok,
     Failed,
 }
@@ -226,7 +230,7 @@ pub enum ExitConfirmation {
 // Typed capture failures. Every variant is bounded and evidence-based.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
-pub enum CaptureError {
+enum CaptureError {
     // The absolute deadline passed before BOTH a normal EOF and a confirmed
     // child exit were observed (in either arrival order).
     Timeout,
@@ -239,7 +243,7 @@ pub enum CaptureError {
 // One piece of evidence fed into the pure reducer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
-pub enum CaptureInput {
+enum CaptureInput {
     Pipe(CaptureEvent),
     Exit(ExitConfirmation),
     // The single absolute deadline expired.
@@ -252,7 +256,7 @@ pub enum CaptureInput {
 // overwrites it, and a concluded reducer stays concluded.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
-pub struct CaptureReducer {
+struct CaptureReducer {
     expected: VmId,
     bounds: CaptureBounds,
     event: Option<CaptureEvent>,
@@ -262,7 +266,7 @@ pub struct CaptureReducer {
 
 #[allow(dead_code)]
 impl CaptureReducer {
-    pub fn new(expected: VmId, bounds: CaptureBounds) -> Self {
+    pub(super) fn new(expected: VmId, bounds: CaptureBounds) -> Self {
         Self {
             expected,
             bounds,
@@ -272,7 +276,7 @@ impl CaptureReducer {
         }
     }
 
-    pub fn tick(&mut self, input: CaptureInput) -> Option<Result<Observation, CaptureError>> {
+    fn tick(&mut self, input: CaptureInput) -> Option<Result<Observation, CaptureError>> {
         if self.concluded.is_some() {
             return None;
         }
@@ -336,7 +340,7 @@ impl CaptureReducer {
 }
 
 #[derive(Debug, Clone)]
-pub struct SpawnSpec {
+pub(super) struct SpawnSpec {
     pub name: String,
     pub image: PathBuf,
     pub overlay: PathBuf,
@@ -344,21 +348,21 @@ pub struct SpawnSpec {
     pub memory_mb: u32,
 }
 
-pub fn vm_name(name: &str) -> String {
+fn vm_name(name: &str) -> String {
     format!("vmicro-{name}")
 }
 
-pub fn console_pipe(name: &str) -> String {
+fn console_pipe(name: &str) -> String {
     format!(r"\\.\pipe\vmicro-{name}-console")
 }
 
-pub fn rpc_pipe(name: &str) -> PathBuf {
+pub(super) fn rpc_pipe(name: &str) -> PathBuf {
     PathBuf::from(format!(r"\\.\pipe\vmicro-{name}"))
 }
 
 /// Stable service UUID shared with the Linux guest's `--hypervsock-service`.
 /// This is a deterministic UUID-shaped name hash (not a security primitive).
-pub fn service_id(name: &str) -> [u8; 16] {
+pub(super) fn service_id(name: &str) -> [u8; 16] {
     let mut a = 0xcbf2_9ce4_8422_2325u64;
     let mut b = 0x8422_2325_cbf2_9ce4u64;
     for byte in name.bytes() {
@@ -374,7 +378,7 @@ pub fn service_id(name: &str) -> [u8; 16] {
     out
 }
 
-pub fn format_guid(bytes: &[u8; 16]) -> String {
+pub(super) fn format_guid(bytes: &[u8; 16]) -> String {
     let hex = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     format!(
         "{}-{}-{}-{}-{}",
@@ -386,7 +390,7 @@ pub fn format_guid(bytes: &[u8; 16]) -> String {
     )
 }
 
-pub fn spawn_argv(spec: &SpawnSpec) -> Result<Vec<Vec<String>>, String> {
+fn spawn_argv(spec: &SpawnSpec) -> Result<Vec<Vec<String>>, String> {
     let parent = spec.image.join("rootfs.vhdx");
     let esp = spec.image.join("boot-esp.vhdx");
     if !parent.is_file() {
@@ -433,7 +437,7 @@ pub fn spawn_argv(spec: &SpawnSpec) -> Result<Vec<Vec<String>>, String> {
     ])
 }
 
-pub fn set_processor_argv(name: &str, cpu: u32) -> Vec<String> {
+fn set_processor_argv(name: &str, cpu: u32) -> Vec<String> {
     vec![
         "Set-VMProcessor".into(),
         "-VMName".into(),
@@ -445,7 +449,7 @@ pub fn set_processor_argv(name: &str, cpu: u32) -> Vec<String> {
 
 /// D7: the VM is addressed by its recorded GUID, never by its name —
 /// a name is reusable, the Id is the exact VM the record binds.
-pub fn stop_argv(id: VmId) -> Vec<Vec<String>> {
+fn stop_argv(id: VmId) -> Vec<Vec<String>> {
     vec![vec![
         "Stop-VM".into(),
         "-Id".into(),
@@ -458,7 +462,7 @@ pub fn stop_argv(id: VmId) -> Vec<Vec<String>> {
 /// Capture the real VM GUID right after `New-VM`: the fresh VM is
 /// addressed by its name exactly once here; everything afterwards uses
 /// the Id.
-pub fn new_vm_capture_argv(name: &str) -> Vec<String> {
+fn new_vm_capture_argv(name: &str) -> Vec<String> {
     vec![
         "Get-VM".into(),
         "-Name".into(),
@@ -474,7 +478,7 @@ pub fn new_vm_capture_argv(name: &str) -> Vec<String> {
 
 /// Decode the GUID line captured after `New-VM`. Exactly one trimmed GUID
 /// token is accepted; anything else refuses.
-pub fn decode_new_vm_guid(output: &[u8]) -> Result<VmId, String> {
+fn decode_new_vm_guid(output: &[u8]) -> Result<VmId, String> {
     const MAX_CAPTURE_BYTES: usize = 1024;
     if output.len() > MAX_CAPTURE_BYTES {
         return Err("captured VM id output exceeded the capture bound".into());
@@ -494,7 +498,7 @@ pub fn decode_new_vm_guid(output: &[u8]) -> Result<VmId, String> {
 /// of THIS VM in the Off state confirms the stop; an undecodable observation
 /// keeps polling until the deadline, and a different VM's Id refuses
 /// immediately.
-pub fn stop_observation_verdict(
+fn stop_observation_verdict(
     observation: &Observation,
     expected: VmId,
 ) -> Result<bool, &'static str> {

@@ -1,6 +1,14 @@
 //! Purge's last read-only checkpoint. This does not turn a stop receipt into
 //! permission to create, and it does not delete anything.
 
+//! Bin-crate note: this module's items are consumed across the crate-root
+//! boundary (`main.rs`, and the integration-test `#[path]` includes) in a
+//! tree where no module is exportable, so cross-module items keep
+//! `pub(super)`/`pub(crate)` visibility. `clippy::redundant_pub_crate` cannot
+//! model that consumption and is allowed at this module boundary, once, with
+//! this justification; item-level visibility stays as narrow as it can be.
+#![allow(clippy::redundant_pub_crate)]
+
 use crate::{ResumeReceiptRef, decode_receipt, is_valid_attempt_id, validate_name};
 use std::ffi::{CStr, CString};
 use std::fs::{File, Metadata, OpenOptions};
@@ -9,7 +17,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-pub(crate) struct PurgeTarget<'a> {
+pub(super) struct PurgeTarget<'a> {
     pub(crate) name: &'a str,
     pub(crate) generation: &'a str,
     pub(crate) attempt: Option<&'a str>,
@@ -20,7 +28,7 @@ pub(crate) struct PurgeTarget<'a> {
 
 #[derive(Debug, Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct PurgeStopSnapshot {
+pub(super) struct PurgeStopSnapshot {
     root: Identity,
     receipts: Identity,
     scope: Option<Identity>,
@@ -52,7 +60,7 @@ struct Record {
 
 /// Only legacy path retains the old lock setup. For an existing macOS
 /// scoped receipt, creating or substituting a lock is never allowed.
-pub(crate) enum PurgeLifecycleLock {
+pub(super) enum PurgeLifecycleLock {
     #[cfg(target_os = "macos")]
     Modern(crate::purge_history::ExistingExclusiveLifecycleGuard),
     Legacy(File),
@@ -113,7 +121,7 @@ impl PurgeLifecycleLock {
 /// Historical proof is checked again after the caller takes the same lock
 /// used by stop and provider lifecycle operations. The snapshot includes the
 /// exact file identities, so replacing a file with the same bytes also fails.
-pub(crate) fn require_current_purge_stop(
+fn require_current_purge_stop(
     state_dir: &Path,
     target: &PurgeTarget<'_>,
     before: &PurgeStopSnapshot,
@@ -129,7 +137,7 @@ pub(crate) fn require_current_purge_stop(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn verified_scoped_slot(
+pub(super) fn verified_scoped_slot(
     state_dir: &Path,
     binding: &crate::purge_history::PurgeBinding,
     before: &PurgeStopSnapshot,
@@ -160,7 +168,7 @@ pub(crate) fn verified_scoped_slot(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn snapshot_matches_stamp(
+pub(super) fn snapshot_matches_stamp(
     before: &PurgeStopSnapshot,
     stamp: &crate::purge_history::PurgeStamp,
 ) -> bool {
@@ -176,7 +184,7 @@ pub(crate) fn snapshot_matches_stamp(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn verify_completed_slot(
+pub(super) fn verify_completed_slot(
     state_dir: &Path,
     stamp: &crate::purge_history::PurgeStamp,
     held_lock: &File,
@@ -186,7 +194,7 @@ pub(crate) fn verify_completed_slot(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn verify_recreation_slot(
+pub(super) fn verify_recreation_slot(
     state_dir: &Path,
     stamp: &crate::purge_history::PurgeStamp,
     held_lock: &File,
@@ -252,7 +260,7 @@ pub(crate) fn verify_recreation_slot(
     Ok(())
 }
 
-pub(crate) fn snapshot_purge_stop(
+pub(super) fn snapshot_purge_stop(
     state_dir: &Path,
     target: &PurgeTarget<'_>,
 ) -> io::Result<PurgeStopSnapshot> {
@@ -271,14 +279,14 @@ fn read_snapshot(
 
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExpectedPurgeSlot {
+pub(super) enum ExpectedPurgeSlot {
     Present,
     Empty,
     Absent,
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn recheck_owned_purge_stop(
+pub(super) fn recheck_owned_purge_stop(
     state_dir: &Path,
     binding: &crate::purge_history::PurgeBinding,
     before: &PurgeStopSnapshot,

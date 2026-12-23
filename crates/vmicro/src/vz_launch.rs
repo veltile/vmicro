@@ -29,6 +29,9 @@ struct HelperSpawnSpec<'a> {
     attempt_id: &'a Option<String>,
 }
 
+// Consumed across the crate-root boundary from a non-exportable bin-crate
+// module tree; `clippy::redundant_pub_crate` cannot model that use.
+#[allow(clippy::redundant_pub_crate)]
 pub(super) fn spawn(paths: &ResolvedPaths) -> u8 {
     let mut input = Vec::new();
     if let Err(e) = std::io::stdin().read_to_end(&mut input) {
