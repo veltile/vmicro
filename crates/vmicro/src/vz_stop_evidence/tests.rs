@@ -12,7 +12,7 @@ const BINDING: Binding<'static> = Binding {
     attempt: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     disk: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     claim: "cccccccccccccccccccccccccccccccc",
-    pid: 1000000000,
+    pid: 1_000_000_000,
     proc_start: 2717,
 };
 

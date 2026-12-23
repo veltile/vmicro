@@ -1716,8 +1716,8 @@ pub fn vsock_json(cid: u32, path: &Path) -> serde_json::Value {
 /// reservation keeps a new allocation from colliding with a still-running
 /// legacy VM.
 pub fn cid_for(name: &str) -> u32 {
-    3 + name.bytes().fold(2166136261u32, |h, b| {
-        (h ^ u32::from(b)).wrapping_mul(16777619)
+    3 + name.bytes().fold(2_166_136_261u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(16_777_619)
     }) % 29
 }
 
@@ -3549,7 +3549,7 @@ mod tests {
         assert!(!capability_bit_set(Some(0), 64));
         assert_eq!(
             parse_cap_eff("Name:\tvmicro\nCapEff:\t000001ffffffffff\nCapBnd:\t0\n"),
-            Some(0x000001ffffffffff)
+            Some(0x0000_01ff_ffff_ffff)
         );
         assert_eq!(parse_cap_eff("Name:\tvmicro\nUid:\t1000\n"), None);
         assert_eq!(parse_cap_eff("CapEff:\tnot-hex\n"), None);
@@ -3657,7 +3657,7 @@ mod tests {
             symbolic_link: true,
             uid: 0,
             gid: 0,
-            mode: 0o120777,
+            mode: 0o20_777,
         };
         assert_eq!(
             jail_kvm_verdict(Some(link), 1000, 1000),
@@ -3669,7 +3669,7 @@ mod tests {
             symbolic_link: false,
             uid: 1000,
             gid: 1000,
-            mode: 0o100666,
+            mode: 0o00_666,
         };
         assert_eq!(
             jail_kvm_verdict(Some(regular), 1000, 1000),
@@ -5763,7 +5763,7 @@ mod fc_w1a_r4_model_tests {
 
     const ATTEMPT: &str = "0123456789abcdef0123456789abcdef";
     const OTHER: &str = "ffffffffffffffffffffffffffffffff";
-    const BIRTH: u64 = 18446744073709551;
+    const BIRTH: u64 = 18_446_744_073_709_551;
 
     fn expected() -> ExpectedAttempt {
         ExpectedAttempt::parse(ATTEMPT).unwrap()
@@ -6073,7 +6073,7 @@ mod fc_w1a_r5_tests {
     };
 
     const ATTEMPT: &str = "0123456789abcdef0123456789abcdef";
-    const BIRTH: u64 = 18446744073709551;
+    const BIRTH: u64 = 18_446_744_073_709_551;
     const OTHER_BIRTH: u64 = 12345;
 
     fn expected() -> ExpectedAttempt {
