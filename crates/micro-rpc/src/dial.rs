@@ -13,6 +13,7 @@ use std::time::Instant;
 pub mod named_pipe;
 
 /// Concrete transport selected by the host platform.
+#[derive(Debug)]
 pub enum DialerKind {
     /// Unix-domain socket transport available on Unix hosts.
     #[cfg(unix)]
@@ -24,6 +25,11 @@ pub enum DialerKind {
 
 impl DialerKind {
     /// Construct the Unix-socket transport. Other platforms refuse it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying dialer error as a string when the path is
+    /// empty, contains NUL bytes, or the platform dialer refuses it.
     #[cfg(unix)]
     pub fn unix_socket(path: impl Into<std::path::PathBuf>) -> Result<Self, String> {
         crate::unix::UnixSocketDialer::new(path)
@@ -33,11 +39,21 @@ impl DialerKind {
 
     /// Construct this platform's default transport for a control-socket
     /// path: the unix socket on unix hosts, the named pipe on windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform dialer error as a string when the path is not a
+    /// usable endpoint for this host's transport.
     pub fn for_path(path: &std::path::Path) -> Result<Self, String> {
         Self::for_path_owned(path.to_path_buf())
     }
 
     /// The owned-path variant of [`DialerKind::for_path`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform dialer error as a string when the path is not a
+    /// usable endpoint for this host's transport.
     pub fn for_path_owned(path: std::path::PathBuf) -> Result<Self, String> {
         #[cfg(unix)]
         {
@@ -55,6 +71,12 @@ impl DialerKind {
     }
 
     /// Construct the Windows named-pipe transport. Other platforms refuse it.
+    ///
+    /// # Errors
+    ///
+    /// On Windows hosts, returns the underlying dialer error as a string
+    /// when the pipe path is unusable. On every other host, refuses the
+    /// call unconditionally.
     pub fn named_pipe(path: impl Into<std::path::PathBuf>) -> Result<Self, String> {
         #[cfg(windows)]
         {
@@ -84,11 +106,11 @@ impl ByteStreamDialer for DialerKind {
     fn dial(&self, deadline: Instant) -> io::Result<Self::Stream> {
         match self {
             #[cfg(unix)]
-            DialerKind::Unix(dialer) => dialer
+            Self::Unix(dialer) => dialer
                 .dial(deadline)
                 .map(|stream| Box::new(stream) as Box<dyn ByteStream>),
             #[cfg(windows)]
-            DialerKind::NamedPipe(dialer) => dialer
+            Self::NamedPipe(dialer) => dialer
                 .dial(deadline)
                 .map(|stream| Box::new(stream) as Box<dyn ByteStream>),
         }
@@ -106,9 +128,15 @@ impl ByteStreamDialer for DialerKind {
 /// time their operations internally still fail closed. Implementations
 /// should tolerate arming a socket whose peer already closed (the pending
 /// read/write then surfaces EOF immediately, which is fail-closed anyway);
-/// see the UnixStream impl for the macOS quirk that forces this.
+/// see the `UnixStream` impl for the macOS quirk that forces this.
 pub trait ByteStream: Read + Write {
     /// Arm the deadline for all subsequent reads and writes on this stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform error when the deadline cannot be armed (for
+    /// example the OS refuses the socket timeout); the framing layer treats
+    /// that as a failed exchange.
     fn set_deadline(&mut self, deadline: Instant) -> io::Result<()>;
 }
 
@@ -121,5 +149,10 @@ pub trait ByteStreamDialer: Send + Sync {
     type Stream: ByteStream;
 
     /// Dial one connection, bounded by `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport error when the endpoint cannot be connected
+    /// before `deadline` (missing endpoint, not a socket, or timeout).
     fn dial(&self, deadline: Instant) -> io::Result<Self::Stream>;
 }

@@ -8,21 +8,22 @@ pub const OP_STATS: u8 = b'T';
 /// Opcode, schema version, presence mask and five big-endian u64 fields.
 pub const REPLY_LEN: usize = 43;
 
-/// Guest counters. CPU values use Linux USER_HZ ticks; deltas form a ratio.
+/// Guest counters. CPU values use Linux `USER_HZ` ticks; deltas form a ratio.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct GuestStats {
     /// Cumulative (total, busy) CPU ticks across vCPUs, excluding guest double-counting.
     pub cpu_ticks: Option<(u64, u64)>,
     /// Time since boot in milliseconds.
     pub uptime_ms: Option<u64>,
-    /// Linux MemTotal in bytes.
+    /// Linux `MemTotal` in bytes.
     pub mem_total_bytes: Option<u64>,
-    /// Linux MemAvailable in bytes.
+    /// Linux `MemAvailable` in bytes.
     pub mem_available_bytes: Option<u64>,
 }
 
 impl GuestStats {
     /// Serialize the strict v1 reply.
+    #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let fields = [
             self.uptime_ms,
@@ -42,6 +43,12 @@ impl GuestStats {
     }
 
     /// Validate and decode a fixed-size STATS reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the reply length or schema version is wrong,
+    /// the presence mask exceeds the defined fields, an absent field carries
+    /// nonzero bytes, or the CPU tick fields are inconsistent.
     pub fn decode(reply: &[u8]) -> Result<Self> {
         if reply.len() != REPLY_LEN || reply[..2] != [OP_STATS, 1] || reply[2] & !31 != 0 {
             bail!("malformed STATS reply");

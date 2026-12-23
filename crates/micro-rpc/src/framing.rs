@@ -15,10 +15,11 @@ use std::time::Instant;
 
 /// Wire opcodes (see the crate doc comment for the full v1 framing).
 pub const OP_PING: u8 = b'P';
-/// The protocol revision byte carried by a versioned PING request
-/// (`[OP_PING, PROTOCOL_VERSION]`) and expected in the body check of the
-/// versioned PING handler. Both peers use this constant; the wire bytes
-/// are unchanged (2 = v2).
+/// The protocol revision byte carried by a versioned PING request.
+///
+/// It is `[OP_PING, PROTOCOL_VERSION]` on the wire and is expected in the
+/// body check of the versioned PING handler. Both peers use this constant;
+/// the wire bytes are unchanged (2 = v2).
 pub const PROTOCOL_VERSION: u8 = 2;
 /// Execute a guest command using the v1 request and reply body.
 pub const OP_EXEC: u8 = b'E';
@@ -59,7 +60,7 @@ pub const OP_FEATURE_CANCEL: u8 = 0x04;
 pub const OP_FEATURE_EXEC2: u8 = 0x08;
 /// Linux agent supports flushing its root disk before an orderly stop.
 pub const OP_FEATURE_FLUSH_ROOT: u8 = 0x20;
-/// The FLUSH_ROOT acknowledgement also covers the writable guest workspace.
+/// The `FLUSH_ROOT` acknowledgement also covers the writable guest workspace.
 pub const OP_FEATURE_FLUSH_WORKSPACE: u8 = 0x40;
 /// Flush root filesystem; one-byte request and one-byte acknowledgement.
 pub const OP_FLUSH_ROOT: u8 = b'F';
@@ -91,7 +92,7 @@ pub struct StreamRequest {
     pub initial: Vec<u8>,
 }
 
-/// Regular file entry encoded by COPY_IN or EXPORT_DIFF.
+/// Regular file entry encoded by `COPY_IN` or `EXPORT_DIFF`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferEntry {
     /// Guest-relative path bytes for this file.
@@ -163,24 +164,52 @@ fn decode_entries(payload: &[u8], opcode: u8) -> Result<Vec<TransferEntry>> {
     }
     Ok(entries)
 }
-/// Encode COPY_IN entries into a bounded protocol payload.
+/// Encode `COPY_IN` entries into a bounded protocol payload.
+///
+/// # Errors
+///
+/// Returns an error when there are too many entries, a path is too long, or
+/// a blob exceeds [`MAX_TRANSFER_BLOB_BYTES`], or the payload exceeds the
+/// frame cap.
 pub fn build_copy_in(entries: &[TransferEntry]) -> Result<Vec<u8>> {
     encode_entries(OP_COPY_IN, entries)
 }
-/// Decode a COPY_IN payload, rejecting malformed entries and trailing bytes.
+/// Decode a `COPY_IN` payload, rejecting malformed entries and trailing bytes.
+///
+/// # Errors
+///
+/// Returns an error when the opcode is unexpected, the payload exceeds the
+/// frame cap, an entry declares an oversized blob, or the payload carries
+/// trailing bytes.
 pub fn parse_copy_in(payload: &[u8]) -> Result<Vec<TransferEntry>> {
     decode_entries(payload, OP_COPY_IN)
 }
-/// Encode workspace entries into an EXPORT_DIFF reply payload.
+/// Encode workspace entries into an `EXPORT_DIFF` reply payload.
+///
+/// # Errors
+///
+/// Returns an error when there are too many entries, a path is too long, or
+/// a blob exceeds [`MAX_TRANSFER_BLOB_BYTES`], or the payload exceeds the
+/// frame cap.
 pub fn build_export_diff(entries: &[TransferEntry]) -> Result<Vec<u8>> {
     encode_entries(OP_EXPORT_DIFF, entries)
 }
-/// Decode an EXPORT_DIFF payload, rejecting malformed entries and trailing bytes.
+/// Decode an `EXPORT_DIFF` payload, rejecting malformed entries and trailing bytes.
+///
+/// # Errors
+///
+/// Returns an error when the opcode is unexpected, the payload exceeds the
+/// frame cap, an entry declares an oversized blob, or the payload carries
+/// trailing bytes.
 pub fn parse_export_diff(payload: &[u8]) -> Result<Vec<TransferEntry>> {
     decode_entries(payload, OP_EXPORT_DIFF)
 }
 
-/// Encode a STREAM open payload with its id, purpose, and optional initial bytes.
+/// Encode a `STREAM` open payload with its id, purpose, and optional initial bytes.
+///
+/// # Errors
+///
+/// Returns an error when the assembled payload exceeds the frame cap.
 pub fn build_stream_request(stream_id: u32, purpose_tag: u32, initial: &[u8]) -> Result<Vec<u8>> {
     let mut out = vec![OP_STREAM];
     put_u32(&mut out, stream_id);
@@ -190,7 +219,12 @@ pub fn build_stream_request(stream_id: u32, purpose_tag: u32, initial: &[u8]) ->
     Ok(out)
 }
 
-/// Decode a STREAM open payload and validate its fixed-width header.
+/// Decode a `STREAM` open payload and validate its fixed-width header.
+///
+/// # Errors
+///
+/// Returns an error when the opcode is unexpected or the payload is
+/// truncated below the fixed-width header.
 pub fn parse_stream_request(payload: &[u8]) -> Result<StreamRequest> {
     ensure_payload_size(payload)?;
     if payload.first() != Some(&OP_STREAM) {
@@ -210,6 +244,7 @@ pub fn parse_stream_request(payload: &[u8]) -> Result<StreamRequest> {
 }
 
 /// Encode a CANCEL request for the supplied process-group or stream id.
+#[must_use]
 pub fn build_cancel_request(id: u32) -> Vec<u8> {
     let mut out = vec![OP_CANCEL];
     put_u32(&mut out, id);
@@ -217,6 +252,11 @@ pub fn build_cancel_request(id: u32) -> Vec<u8> {
 }
 
 /// Decode a CANCEL request, rejecting payloads with an invalid size or opcode.
+///
+/// # Errors
+///
+/// Returns an error when the payload exceeds the frame cap or has an
+/// invalid size or opcode.
 pub fn parse_cancel_request(payload: &[u8]) -> Result<u32> {
     ensure_payload_size(payload)?;
     if payload.len() != 5 || payload.first() != Some(&OP_CANCEL) {
@@ -226,7 +266,12 @@ pub fn parse_cancel_request(payload: &[u8]) -> Result<u32> {
     take_u32(payload, &mut cursor)
 }
 
-/// Build EXEC2 with the v1 argv/stdin body followed by u64 deadline_ms.
+/// Build EXEC2 with the v1 argv/stdin body followed by u64 `deadline_ms`.
+///
+/// # Errors
+///
+/// Returns an error when the underlying v1 body cannot be built or the
+/// assembled payload exceeds the frame cap.
 pub fn build_exec2_request(argv: &[OsString], input: &[u8], deadline_ms: u64) -> Result<Vec<u8>> {
     let v1 = build_exec_request(argv, input)?;
     let mut out = v1;
@@ -237,6 +282,11 @@ pub fn build_exec2_request(argv: &[OsString], input: &[u8], deadline_ms: u64) ->
 }
 
 /// Validate and decode an EXEC2 request, returning its deadline and v1 body.
+///
+/// # Errors
+///
+/// Returns an error when the payload exceeds the frame cap, the opcode is
+/// unexpected, the deadline bytes are missing, or the v1 body is invalid.
 pub fn parse_exec2_request(payload: &[u8]) -> Result<(u64, Vec<u8>)> {
     ensure_payload_size(payload)?;
     if payload.first() != Some(&OP_EXEC2) || payload.len() < 13 {
@@ -259,10 +309,18 @@ fn validate_exec_body(payload: &[u8]) -> Result<()> {
 }
 
 /// Decode a v1 EXEC body (`OP_EXEC` + argv entries + stdin) into its argv
-/// and stdin parts, accepting exactly the shape the guest peer accepts:
-/// argc >= 1, argv entries not truncated, and a stdin length field that
-/// accounts for every remaining byte (no trailing bytes are possible — a
-/// mismatch fails closed).
+/// and stdin parts.
+///
+/// It accepts exactly the shape the guest peer accepts: argc >= 1, argv
+/// entries not truncated, and a stdin length field that accounts for every
+/// remaining byte (no trailing bytes are possible — a mismatch fails
+/// closed).
+///
+/// # Errors
+///
+/// Returns an error when the opcode is unexpected, the payload is
+/// truncated, argc is zero, or the stdin length does not match the
+/// remaining bytes.
 pub fn parse_exec_body(payload: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
     if payload.first() != Some(&OP_EXEC) {
         bail!("malformed serial RPC EXEC body");
@@ -271,12 +329,12 @@ pub fn parse_exec_body(payload: &[u8]) -> Result<(Vec<Vec<u8>>, Vec<u8>)> {
         bail!("EXEC payload too short for argc");
     }
     let mut cursor = 1;
-    let argc = take_u32(payload, &mut cursor)? as usize;
-    if argc == 0 {
+    let arg_count = take_u32(payload, &mut cursor)? as usize;
+    if arg_count == 0 {
         bail!("serial RPC EXEC request has empty argv");
     }
-    let mut argv = Vec::with_capacity(argc.min(4096));
-    for _ in 0..argc {
+    let mut argv = Vec::with_capacity(arg_count.min(4096));
+    for _ in 0..arg_count {
         let n = take_u32(payload, &mut cursor)? as usize;
         argv.push(take_bytes(payload, &mut cursor, n)?.to_vec());
     }
@@ -296,6 +354,11 @@ fn ensure_payload_size(payload: &[u8]) -> Result<()> {
 }
 
 /// Build one EXEC request payload (opcode + argv + stdin), bounds checked.
+///
+/// # Errors
+///
+/// Returns an error when argv has too many entries or a component exceeds
+/// the frame cap.
 pub fn build_exec_request(argv: &[OsString], input: &[u8]) -> Result<Vec<u8>> {
     let mut request = Vec::with_capacity(64);
     request.push(OP_EXEC);
@@ -369,6 +432,11 @@ fn take_bytes<'a>(payload: &'a [u8], cursor: &mut usize, length: usize) -> Resul
 }
 
 /// Write one framed request. The cap is checked before any byte moves.
+///
+/// # Errors
+///
+/// Returns an error when the payload exceeds the frame cap, the length does
+/// not fit the u32 wire field, or the stream write fails or times out.
 pub fn write_frame<S: ByteStream>(stream: &mut S, payload: &[u8], deadline: Instant) -> Result<()> {
     if payload.len() > MAX_FRAME_BYTES {
         bail!(
@@ -377,14 +445,21 @@ pub fn write_frame<S: ByteStream>(stream: &mut S, payload: &[u8], deadline: Inst
             payload.len()
         );
     }
+    let length = u32::try_from(payload.len())
+        .map_err(|_| anyhow!("serial RPC request length overflows the u32 wire field"))?;
     let mut framed = Vec::with_capacity(4 + payload.len());
-    framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&length.to_be_bytes());
     framed.extend_from_slice(payload);
     write_exact_deadline(stream, &framed, deadline)
 }
 
 /// Read one framed reply, bounded and capped. The announced length is
 /// checked before the body buffer is allocated.
+///
+/// # Errors
+///
+/// Returns an error when the prefix cannot be read in time, the announced
+/// frame exceeds `MAX_FRAME_BYTES`, or the body cannot be read in time.
 pub fn read_frame<S: ByteStream>(stream: &mut S, deadline: Instant) -> Result<Vec<u8>> {
     read_frame_bounded(stream, deadline, MAX_FRAME_BYTES)
 }
@@ -410,6 +485,13 @@ pub(crate) fn read_frame_bounded<S: ByteStream>(
 /// Parse an EXEC reply into bounded output. Anything but the exact v1
 /// shape (opcode, exit code, both byte strings, no trailing bytes) fails
 /// closed.
+///
+/// # Errors
+///
+/// Returns an error when the reply is empty, carries an ERROR frame, has an
+/// unexpected opcode, reports an out-of-range exit code, carries stdout or
+/// stderr above the configured caps, or is truncated or carries trailing
+/// bytes.
 pub fn parse_exec_reply(response: &[u8], limits: &ExecLimits) -> Result<ExecOutcome> {
     let opcode = response
         .first()
@@ -424,9 +506,8 @@ pub fn parse_exec_reply(response: &[u8], limits: &ExecLimits) -> Result<ExecOutc
     }
     let mut cursor = 1;
     let code = take_u32(response, &mut cursor)?;
-    if code > 255 {
-        bail!("serial RPC relay reported an out-of-range exit code {code}");
-    }
+    let exit_code = u8::try_from(code)
+        .map_err(|_| anyhow!("serial RPC relay reported an out-of-range exit code {code}"))?;
     let stdout_length = take_u32(response, &mut cursor)? as usize;
     if stdout_length > limits.max_stdout_bytes {
         bail!(
@@ -450,13 +531,18 @@ pub fn parse_exec_reply(response: &[u8], limits: &ExecLimits) -> Result<ExecOutc
         );
     }
     Ok(ExecOutcome {
-        exit_code: code as u8,
+        exit_code,
         stdout,
         stderr,
     })
 }
 
 /// Parse an ERROR reply (`0x21` + u32 length + UTF-8 message).
+///
+/// # Errors
+///
+/// Returns an error when the opcode is unexpected, the payload is
+/// truncated, trailing bytes follow, or the message is not UTF-8.
 pub fn parse_error_reply(response: &[u8]) -> Result<String> {
     if response.first() != Some(&OP_ERROR) {
         bail!("unexpected serial RPC reply opcode for ERROR");
@@ -680,13 +766,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("protocol cap"), "{error}");
-        assert!(stream.written.is_empty());
+        assert_eq!(stream.written, [] as [u8; 0]);
     }
 
     #[test]
     fn read_frame_round_trips_and_rejects_oversize_announcements() {
         let payload = b"reply-body".to_vec();
-        let mut framed = (payload.len() as u32).to_be_bytes().to_vec();
+        let mut framed = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
         framed.extend_from_slice(&payload);
         let mut stream = MemStream::new(framed.clone());
         assert_eq!(read_frame(&mut stream, far_deadline()).unwrap(), payload);
