@@ -388,11 +388,22 @@ pub fn reply_error(message: &str) -> Vec<u8> {
 }
 
 /// One framed wire message: u32 BE length + payload.
+///
+/// # Panics
+///
+/// In debug builds, a payload above [`MAX_FRAME_BYTES`] is a programmer
+/// error and panics here — its u32 length prefix could not be announced
+/// faithfully. Release builds keep the historical cast: every caller is
+/// bounded by construction (the reply, ERROR, and snapshot caps), so the
+/// announced length cannot truncate.
 #[must_use]
 pub fn frame(payload: &[u8]) -> Vec<u8> {
+    debug_assert!(payload.len() <= MAX_FRAME_BYTES);
     let mut out = Vec::with_capacity(4 + payload.len());
-    // Protocol payloads are capped at MAX_FRAME_BYTES (8 MiB), far below
-    // u32::MAX: the announced length cannot truncate.
+    // The cap is enforced where it is documented: `debug_assert!` rejects
+    // an oversized payload in debug builds, and in release builds the
+    // bounded callers keep the payload far below `u32::MAX`, so the
+    // announced length cannot truncate.
     #[allow(clippy::cast_possible_truncation)]
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     out.extend_from_slice(payload);
