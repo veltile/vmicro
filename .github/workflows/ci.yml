@@ -24,7 +24,7 @@ jobs:
       # The toolchain is not pinned in this file: rustup installs the
       # rust-toolchain.toml pin (1.100.1, profile minimal, with its
       # rustfmt/clippy components) on the first cargo invocation.
-      - run: cargo fmt --all -- --check
+      - run: ./scripts/check.sh --fmt
 
   clippy:
     name: lint (clippy)
@@ -32,7 +32,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: ./scripts/check.sh --lint
+
+  clippy-migration-audit:
+    name: strict Rust migration audit (non-gating)
+    runs-on: macos-15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/check.sh --lint-audit
 
   typos:
     name: spelling (typos)
@@ -52,9 +61,7 @@ jobs:
       - name: Full workspace test run
         run: |
           set -o pipefail
-          cargo test --workspace --locked --all-targets --no-fail-fast 2>&1 | tee test-log.txt
-      - name: Test-inventory gate (missing / zero-test / failing / unregistered suites fail CI)
-        run: python3 -I scripts/check-test-inventory.py tests/inventory.txt < test-log.txt
+          ./scripts/check.sh --test 2>&1 | tee test-log.txt
       - name: Upload test log
         if: always()
         uses: actions/upload-artifact@v6
@@ -73,9 +80,7 @@ jobs:
       - name: Full workspace test run (Windows-only suite appears as a 0-test block)
         run: |
           set -o pipefail
-          cargo test --workspace --locked --all-targets --no-fail-fast 2>&1 | tee test-log.txt
-      - name: Test-inventory gate (missing / zero-test / failing / unregistered suites fail CI)
-        run: python3 -I scripts/check-test-inventory.py tests/inventory.txt < test-log.txt
+          ./scripts/check.sh --test 2>&1 | tee test-log.txt
       - name: Upload test log
         if: always()
         uses: actions/upload-artifact@v6
@@ -99,7 +104,15 @@ jobs:
         run: |
           cargo --version
           rustup target add ${{ matrix.target }}
-      - run: cargo check --locked --all-targets --target ${{ matrix.target }}
+      - run: ./scripts/check.sh --lint --target ${{ matrix.target }}
+
+  docs:
+    name: documentation (rustdoc -D warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/check.sh --docs
 
   test-windows-host:
     name: Windows x64 host CLI admission (not Hyper-V)
