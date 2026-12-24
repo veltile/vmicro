@@ -11,6 +11,9 @@ license = "MIT OR Apache-2.0"
 non_ascii_idents = "deny"
 unused_qualifications = "warn"
 missing_docs = "warn"
+# Promoted from the strict audit lane (scripts/check.sh --lint-audit).
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
 # System call and FFI code is necessary; still require explicit unsafe blocks.
 unsafe_op_in_unsafe_fn = "deny"
 
@@ -20,9 +23,25 @@ correctness = "deny"
 suspicious = "warn"
 complexity = "warn"
 perf = "warn"
+# Promoted from the strict audit lane; the numeric thresholds behind
+# too_many_lines, cognitive_complexity, too_many_arguments, and
+# excessive_nesting live in the root clippy.toml profile.
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
 # Individual lints sit above the lint groups (clippy::lint_groups_priority).
 dbg_macro = { level = "deny", priority = 1 }
 todo = { level = "deny", priority = 1 }
 unimplemented = { level = "deny", priority = 1 }
-# Migration lints run separately in scripts/check.sh --lint-audit.
-# Do not suppress them globally or change runtime semantics to clear style debt.
+unwrap_used = { level = "deny", priority = 1 }
+expect_used = { level = "warn", priority = 1 }
+panic = { level = "deny", priority = 1 }
+print_stdout = { level = "warn", priority = 1 }
+print_stderr = { level = "warn", priority = 1 }
+too_many_lines = { level = "warn", priority = 1 }
+cognitive_complexity = { level = "warn", priority = 1 }
+too_many_arguments = { level = "warn", priority = 1 }
+excessive_nesting = { level = "warn", priority = 1 }
+wildcard_imports = { level = "deny", priority = 1 }
+module_name_repetitions = { level = "allow", priority = 1 }
+# Do not suppress the promoted lints globally or change runtime semantics to
+# clear style debt; scripts/check.sh --lint-audit keeps enforcing this table.
