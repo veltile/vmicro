@@ -94,12 +94,10 @@ jobs:
   cross-linux:
     name: cross-check (${{ matrix.target }})
     runs-on: ubuntu-latest
-    # The promoted [workspace.lints] rules still surface findings in the
-    # Linux-gated driver code (crates/vmicro/src/firecracker.rs and nearby):
-    # 80 workspace findings on the warn-only audit, identical for musl and
-    # gnu (bin 54, firecracker_fixtures 23, instance_cli 1, bin test cfg 2),
-    # so this deny-mode lane cannot gate until that remainder is remediated.
-    continue-on-error: true
+    # The Linux-gated driver remainder (80 workspace findings on the
+    # warn-only audit, identical for musl and gnu) is remediated: the
+    # strict audit now reports 0 findings on the cross targets, so this
+    # deny-mode lane gates like the macOS strict lane.
     strategy:
       fail-fast: false
       matrix:
