@@ -51,8 +51,9 @@ cargo check --locked --target x86_64-unknown-linux-gnu --tests
 
 `scripts/check.sh` is the canonical root-relative gate: `--baseline` is the
 green gate, the default run adds the blocking strict lint audit, and
-`--lint-audit` is the strict audit whose pre-existing findings are reported
-separately, never hidden (the staged contract is described in
+`--lint-audit` is the promoted strict audit whose rules live in the
+`[workspace.lints]` tables; it is required in CI and clean on macOS and
+the cross Linux targets (the profile is described in
 [ARCHITECTURE_RULES.md](ARCHITECTURE_RULES.md)). For the Swift helper, the
 macOS-only admission check is `scripts/check-vz-helper.sh` against the built,
 signed binary.
