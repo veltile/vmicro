@@ -54,16 +54,16 @@ cargo check --locked --target x86_64-unknown-linux-gnu --tests
 ```
 
 These are the gating checks. Also run `./scripts/check.sh` after substantial
-changes and report strict findings separately during migration. For changes
-to the Swift helper, the macOS-only admission check
+changes. For changes to the Swift helper, the macOS-only admission check
 ([scripts/check-vz-helper.sh](scripts/check-vz-helper.sh)) against the built,
 signed `vz-micro` binary is mandatory and stays local. CI
 ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the Rust lanes of
-`scripts/check.sh` — `--fmt`, `--lint`, a non-gating `--lint-audit`
-(`clippy-migration-audit`, whose findings are pre-existing debt, reported,
-never hidden), `--test` with the inventory gate on both macOS and ubuntu, and
-`--docs` — plus `--lint --target` for the two Linux cross targets, the
-Windows x64 host CLI fixtures, and `typos`.
+`scripts/check.sh` — `--fmt`, `--lint`, the required macOS `--lint-audit`
+strict lane (the promoted rules, clean on the host), `--test` with the
+inventory gate on both macOS and ubuntu, and `--docs` — plus the non-gating
+`--lint --target` lanes for the two Linux cross targets (until the Linux
+strict remainder is remediated), the Windows x64 host CLI fixtures, and
+`typos`.
 
 The test-inventory check ([tests/inventory.txt](tests/inventory.txt),
 enforced inside `./scripts/check.sh --test` by
