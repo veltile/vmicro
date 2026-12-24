@@ -1,2 +1,6 @@
 # Preserve the previous Clippy default during migration.
 too-many-arguments-threshold = 7
+# Match the root profile so the promoted unwrap/expect restrictions in
+# [workspace.lints] treat test code exactly like the strict audit does.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

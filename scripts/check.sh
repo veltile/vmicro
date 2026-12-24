@@ -26,17 +26,11 @@ docs() {
 }
 
 strict_lint() {
-    # Separate from the green baseline until existing findings are remediated.
+    # The promoted rules live in [workspace.lints]; this audit enforces them
+    # with the root Clippy profile and warnings as errors.
     # Do not pass --fix, even for mechanically applicable suggestions.
     CLIPPY_CONF_DIR="$PWD" \
         cargo clippy --workspace --locked --all-targets --all-features "$@" -- \
-        -W missing_debug_implementations -W unreachable_pub \
-        -W clippy::pedantic -W clippy::nursery \
-        -D clippy::unwrap_used -W clippy::expect_used -D clippy::panic \
-        -W clippy::print_stdout -W clippy::print_stderr \
-        -W clippy::too_many_lines -W clippy::cognitive_complexity \
-        -W clippy::too_many_arguments -W clippy::excessive_nesting \
-        -D clippy::wildcard_imports -A clippy::module_name_repetitions \
         -D warnings
 }
 
