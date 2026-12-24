@@ -217,8 +217,21 @@ mod tests {
         assert!(admit_create("demo", Some("owner"), "abcd", "cccc", "dddd", &paths).is_err());
         fs::remove_dir_all(state).unwrap();
     }
+    /// Restricts a fixture directory's files to owner-only modes, mirroring
+    /// the sealed state directories the provider produces in the live runs.
+    #[cfg(target_os = "linux")]
+    fn restrict_fixture_files(dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            if entry.path().is_file() {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+    }
     // Structural debt (r11-s3 inventory): long table-driven test or fixture driver; splitting it would separate the case table from its assertions.
+    // Structural debt (r18-p1b inventory): the scenario walks the whole admission→proof→purge chain in one flow; splitting it would separate the case table from its assertions.
     #[allow(clippy::too_many_lines)]
+    #[allow(clippy::cognitive_complexity)]
     #[test]
     fn retirement_requires_exact_receipt_and_completed_cleanup() {
         use std::os::unix::fs::PermissionsExt;
@@ -285,11 +298,7 @@ mod tests {
             .unwrap();
             for d in [state.join("receipts"), dir.clone(), slot.clone()] {
                 fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
-                for f in fs::read_dir(d).unwrap().flatten() {
-                    if f.path().is_file() {
-                        fs::set_permissions(f.path(), fs::Permissions::from_mode(0o600)).unwrap();
-                    }
-                }
+                restrict_fixture_files(&d);
             }
             let cmd = crate::Command::Purge {
                 name: "demo".into(),

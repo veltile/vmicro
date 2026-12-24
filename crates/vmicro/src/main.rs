@@ -1948,7 +1948,9 @@ fn hash_file(path: &std::path::Path) -> Result<String, String> {
     let mut hash = Sha256State::new();
     let mut file = std::fs::File::open(path)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    let mut buffer = [0u8; 128 * 1024];
+    // Heap-allocated like `hash_bundle`'s streaming buffer: an oversized
+    // read window never lands on the driver's stack.
+    let mut buffer = vec![0u8; 128 * 1024];
     loop {
         let read = file
             .read(&mut buffer)
@@ -1961,6 +1963,8 @@ fn hash_file(path: &std::path::Path) -> Result<String, String> {
     Ok(format!("sha256:{}", hash.finish_hex()))
 }
 
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 #[cfg(all(unix, not(target_os = "macos")))]
 fn spawn(paths: &ResolvedPaths) -> u8 {
     #[cfg(target_os = "linux")]
@@ -1983,6 +1987,10 @@ fn decode_firecracker_spawn_spec(input: &[u8]) -> Result<SpawnInput, String> {
     Ok(spec)
 }
 
+// CLI console contract: this function writes the pinned stderr protocol lines.
+// Structural debt (r18-p1b inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::print_stderr)]
 #[cfg(target_os = "linux")]
 fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
     let mut input = Vec::new();
@@ -2093,7 +2101,7 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             name: spec.name.clone(),
             generation: generation.clone(),
             kernel: kernel.clone(),
-            rootfs: rootfs.clone(),
+            rootfs,
             overlay: spec.overlay.clone(),
             cpu: spec.cpu,
             memory_mb: spec.memory_mb,
@@ -2169,7 +2177,7 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
                     let _ = std::fs::remove_file(dir.join("instance.json"));
                     eprintln!(
                         "spawn: {}",
-                        firecracker::supervisor_spawn_failure(&spawned, &spec.intent, what)
+                        firecracker::supervisor_spawn_failure(&spawned, &spec.intent, &what)
                     );
                     2
                 }
@@ -2531,7 +2539,7 @@ fn supports_project_flush(paths: &ResolvedPaths) -> bool {
 }
 /// Linux advertises guest root flush when the Firecracker provider is
 /// configured: the flush dials the sealed transport and the Linux agent
-/// negotiates the FLUSH_ROOT feature bit (D5).
+/// negotiates the `FLUSH_ROOT` feature bit (D5).
 #[cfg(target_os = "linux")]
 fn supports_project_flush(paths: &ResolvedPaths) -> bool {
     std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some()
@@ -2996,6 +3004,9 @@ fn stats(name: &str, owner: Option<&str>, attempt: Option<&str>, paths: &Resolve
     0
 }
 
+// CLI console contract: this function writes the pinned stderr protocol lines
+// (the Linux-gated stats diagnostics).
+#[allow(clippy::print_stderr)]
 fn guest_stats_for_instance(
     name: &str,
     instance: &Instance,
@@ -4755,7 +4766,7 @@ fn verify_process_identity<'a>(
 /// The Firecracker provider stop decision goes through the provider
 /// planning path (`firecracker::stop_provider`, wrapping
 /// `lifecycle::plan_stop`): a live, verified VMM becomes exactly one
-/// RequestShutdown decision, and any other verdict refuses before a
+/// `RequestShutdown` decision, and any other verdict refuses before a
 /// signal is sent.
 #[cfg(target_os = "linux")]
 fn plan_provider_stop(instance: &Instance, generation: Option<&str>) -> Result<(), String> {
@@ -4797,6 +4808,9 @@ fn firecracker_terminal_evidence(
         .map_err(|_| "configured firecracker binary has no jail directory name")?;
     let socket = firecracker::api_socket_path(&paths.state_dir, &exec, &jail_short_id(attempt))
         .map_err(|_| "attempt binding is invalid")?;
+    // Admission ([`read_instance`]) bounds every pid to 2..=i32::MAX, so
+    // the narrowing cast never wraps the recorded provider pid.
+    #[allow(clippy::cast_possible_wrap)]
     let pid_gone = process_confirmed_dead(instance.pid as i32);
     firecracker::terminal_stop_evidence(pid_gone, firecracker::probe_api_socket(&socket))
 }
@@ -5116,6 +5130,10 @@ fn read_exec_input(mut reader: impl Read, cap: usize) -> std::io::Result<Vec<u8>
     }
 }
 
+// CLI console contract: this function writes the pinned stderr protocol lines.
+// Structural debt (r18-p1b inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::print_stderr)]
 #[cfg(target_os = "linux")]
 fn exec(
     name: &str,
@@ -5158,7 +5176,7 @@ fn exec(
             return 126;
         }
     };
-    exec_with_client(client, timeout, argv.to_vec(), &input, owner.is_some())
+    exec_with_client(&client, timeout, argv, &input, owner.is_some())
 }
 // CLI console contract: this function writes the pinned stderr protocol lines.
 // Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
@@ -5313,15 +5331,17 @@ fn begin_bound_guest_operation(
         _lifecycle: lifecycle,
     })
 }
+// CLI console contract: this function writes the pinned stderr protocol lines.
+#[allow(clippy::print_stderr)]
 #[cfg(target_os = "linux")]
 fn exec_with_client<D: micro_rpc::ByteStreamDialer>(
-    client: SerialRpcClient<D>,
+    client: &SerialRpcClient<D>,
     timeout: Option<Duration>,
-    argv: Vec<std::ffi::OsString>,
+    argv: &[std::ffi::OsString],
     input: &[u8],
     require_exec2: bool,
 ) -> u8 {
-    match exec_client(&client, &argv, input, timeout, require_exec2) {
+    match exec_client(client, argv, input, timeout, require_exec2) {
         Ok(out) => {
             let _ = std::io::stdout().write_all(&out.stdout);
             let _ = std::io::stderr().write_all(&out.stderr);
@@ -5329,11 +5349,7 @@ fn exec_with_client<D: micro_rpc::ByteStreamDialer>(
         }
         Err(e) => {
             eprintln!("exec: {e}");
-            if exec_timeout_error(&e.to_string()) {
-                128
-            } else {
-                126
-            }
+            if exec_timeout_error(&e) { 128 } else { 126 }
         }
     }
 }
