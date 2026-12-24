@@ -256,9 +256,12 @@ impl Relay {
     }
 }
 // Fixture helper outside a #[test] body (clippy's test exemption does not
-// apply): a failed /proc read must abort the test loudly.
+// apply): a failed /proc read must abort the test loudly. The Option return
+// keeps one call-site shape with the macOS twin below, which can
+// legitimately fail; on Linux every step here aborts instead.
 #[cfg(target_os = "linux")]
 #[allow(clippy::unwrap_used)]
+#[allow(clippy::unnecessary_wraps)]
 fn fixture_process_start_token(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let end = stat.rfind(')').unwrap();

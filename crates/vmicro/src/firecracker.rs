@@ -558,6 +558,22 @@ pub(super) fn create_workspace_disk(
         .map_err(|e| format!("cannot publish workspace identity: {e}"))
 }
 
+/// The workspace format callback ([`create_workspace_disk`]): run
+/// `mkfs.ext4` on the freshly created disk file and turn a non-zero exit
+/// into the typed workspace failure. Pure glue over the tool call; the
+/// spawn path passes it per attempt so the tool path stays configurable.
+fn format_workspace_disk(mkfs: &Path, path: &Path) -> Result<(), String> {
+    use std::process::Command;
+    let out = Command::new(mkfs)
+        .args(["-F", path.to_str().ok_or("workspace path is not UTF-8")?])
+        .output()
+        .map_err(|e| format!("cannot run mkfs.ext4: {e}"))?;
+    if !out.status.success() {
+        return Err("workspace-format-failed: mkfs.ext4 failed".into());
+    }
+    Ok(())
+}
+
 /// Verifies identity before opening an existing disk, without modifying it.
 pub(super) fn open_workspace_disk(
     path: &Path,
@@ -861,6 +877,9 @@ mod proc_identity {
             uid: 0,
             gid: 0,
         };
+        // UAPI invariant: `libc::ucred` is three `u32` fields, so its size
+        // always fits a `socklen_t` without truncation.
+        #[allow(clippy::cast_possible_truncation)]
         let mut length = size_of::<libc::ucred>() as libc::socklen_t;
         // SAFETY: getsockopt(SO_PEERCRED) fills exactly the `ucred` the
         // declared length names.
@@ -870,7 +889,7 @@ mod proc_identity {
                 libc::SOL_SOCKET,
                 libc::SO_PEERCRED,
                 std::ptr::addr_of_mut!(credentials).cast(),
-                &mut length,
+                std::ptr::addr_of_mut!(length),
             )
         } != 0
         {
@@ -899,7 +918,7 @@ mod proc_identity {
     // Re-exported by `firecracker` toward the crate root; `pub(crate)` is
     // the narrowest visibility that spans that chain (Linux-only path).
     #[allow(clippy::redundant_pub_crate)]
-    pub fn resolve_vmm_identity(
+    pub(crate) fn resolve_vmm_identity(
         api_socket: &Path,
         jail_root: &Path,
         fc_uid: u32,
@@ -957,7 +976,7 @@ mod proc_identity {
     // Re-exported by `firecracker` toward the crate root; `pub(crate)` is
     // the narrowest visibility that spans that chain (Linux-only path).
     #[allow(clippy::redundant_pub_crate)]
-    pub fn terminate_vmm(pid: u32) -> bool {
+    pub(crate) fn terminate_vmm(pid: u32) -> bool {
         fn confirmed_dead(pid: i32) -> bool {
             // SAFETY: kill takes a pid and a signal number.
             if unsafe { libc::kill(pid, 0) } != 0 {
@@ -968,18 +987,24 @@ mod proc_identity {
                 .and_then(|stat| super::process_state_from_stat(&stat))
                 .is_some_and(|state| state == 'Z')
         }
+        // A value above i32::MAX is not a Linux pid (the kernel pid space is
+        // i32); it can never be signalled, so the termination fails closed
+        // instead of wrapping the value.
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
         // SAFETY: kill takes a pid and a signal number.
-        if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
+        if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
             return false;
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
-            if confirmed_dead(pid as i32) {
+            if confirmed_dead(pid) {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        confirmed_dead(pid as i32)
+        confirmed_dead(pid)
     }
 }
 #[cfg(any(target_os = "linux", test))]
@@ -1815,7 +1840,7 @@ pub(super) fn scan_used_vsock_cids(
 }
 
 #[cfg(target_os = "linux")]
-pub fn resolve_executable(path: &Path, label: &str) -> Result<PathBuf, String> {
+pub(super) fn resolve_executable(path: &Path, label: &str) -> Result<PathBuf, String> {
     let candidates = if path.components().count() > 1 {
         vec![path.to_path_buf()]
     } else {
@@ -2211,7 +2236,7 @@ fn remove_created_artifacts(plan: &[PathBuf], attempt_dir: Option<&Path>) -> Vec
 /// itself is an error, never an empty jail. Ids and never path strings:
 /// with the old readlink-string comparison a jailer-launched VMM (whose
 /// root link renders `/` on this lab's kernel, r3l4 boots 2/2b/2c) was
-/// never classified InJail, so the sweep proved a live jail "Empty" and
+/// never classified `InJail`, so the sweep proved a live jail "Empty" and
 /// the guard removed the attempt directory underneath it.
 #[cfg(target_os = "linux")]
 fn classify_proc_roots(jail: DirectoryId) -> std::io::Result<(Vec<u32>, Option<u32>)> {
@@ -2329,32 +2354,32 @@ fn sweep_jail(jail_root: &Path) -> SweepVerdict {
     // live jail "Empty" and the guard removed the attempt directory
     // underneath the running VMM. A root that cannot be stat-ed proves
     // nothing, so the whole sweep is Undetermined.
-    let jail = match directory_id(&canonical) {
-        Ok(jail) => jail,
-        Err(_) => {
-            return SweepVerdict::Undetermined {
-                pid: None,
-                reason: KeepReason::Unreadable,
-            };
-        }
+    let Ok(jail) = directory_id(&canonical) else {
+        return SweepVerdict::Undetermined {
+            pid: None,
+            reason: KeepReason::Unreadable,
+        };
     };
     // The euid is read ONCE per sweep: every pass judges with the same
     // caller identity.
     let euid = caller_euid();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
-        let (residents, first_unreadable) = match classify_proc_roots(jail) {
-            Ok(pass) => pass,
-            Err(_) => {
-                return SweepVerdict::Undetermined {
-                    pid: None,
-                    reason: KeepReason::Unreadable,
-                };
-            }
+        let Ok((residents, first_unreadable)) = classify_proc_roots(jail) else {
+            return SweepVerdict::Undetermined {
+                pid: None,
+                reason: KeepReason::Unreadable,
+            };
         };
         for pid in &residents {
+            // A value above i32::MAX is not a Linux pid (the kernel pid
+            // space is i32); such an entry can never be signalled and is
+            // skipped instead of wrapping the value.
+            let Ok(pid) = i32::try_from(*pid) else {
+                continue;
+            };
             // SAFETY: kill takes a pid and a signal number.
-            unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
+            unsafe { libc::kill(pid, libc::SIGKILL) };
         }
         if let Some(pass) = sweep_pass_verdict(&residents, first_unreadable) {
             return sweep_final_verdict(euid, pass);
@@ -2377,6 +2402,8 @@ fn sweep_jail(jail_root: &Path) -> SweepVerdict {
 /// The manifest is rewritten with the final form only after every
 /// retirement attempt; every failure is reported on stderr, never fatal.
 // CLI console contract: this function writes the pinned stderr protocol lines.
+// Structural debt (r18-p1b inventory): the signature mirrors the manifest retirement inputs; reshaping deferred to a dedicated brief.
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::print_stderr)]
 #[cfg(target_os = "linux")]
 fn retire_previous_jails(
@@ -2449,6 +2476,8 @@ fn retire_previous_jails(
 /// unreadable or invisible under hidepid; root is unaffected) — the jail
 /// stays and the error names the pid or the non-root reason. Removal
 /// failures are ignored but NAMED in the error text.
+// Structural debt (r18-p1b inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
+#[allow(clippy::too_many_arguments)]
 #[cfg(target_os = "linux")]
 fn failed_spawn_guard(
     intent: &str,
@@ -2459,9 +2488,9 @@ fn failed_spawn_guard(
     gid: u32,
     mut error: String,
 ) -> String {
+    use std::fmt::Write as _;
     let mut blocking_pid = None;
-    let mut sweep = None;
-    if jailer_started {
+    let sweep = if jailer_started {
         // When the API socket already answers, the identified VMM goes
         // first: the peer credentials prove which process it is, and a
         // signed signal beats a blind sweep.
@@ -2481,23 +2510,23 @@ fn failed_spawn_guard(
         // terminate already named one, that pid is the error's name (the
         // reason is kept — a non-root caller keeps the non-root reason).
         let verdict = sweep_jail(&layout.jail_root);
-        sweep = Some(match verdict {
+        Some(match verdict {
             SweepVerdict::Undetermined { pid: None, reason } => SweepVerdict::Undetermined {
                 pid: blocking_pid,
                 reason,
             },
             other => other,
-        });
-    }
+        })
+    } else {
+        None
+    };
     match guard_verdict(jailer_started, sweep) {
         GuardDecision::Remove => {
             let plan = failed_spawn_cleanup_plan(intent, created);
             let failures = remove_created_artifacts(&plan, created.attempt_dir.as_deref());
             if !failures.is_empty() {
-                error.push_str(&format!(
-                    "; cleanup could not remove {}",
-                    failures.join("; ")
-                ));
+                // fmt::Write for `String` is infallible.
+                let _ = write!(error, "; cleanup could not remove {}", failures.join("; "));
             }
         }
         GuardDecision::Keep { pid, reason } => {
@@ -2550,7 +2579,8 @@ pub(super) fn supervisor_failure_message(what: &str, decision: &GuardDecision) -
 /// NAMED in it. Linux glue only; the decision and its wording are pure
 /// and tested.
 #[cfg(target_os = "linux")]
-pub fn supervisor_spawn_failure(spawned: &SpawnedVmm, intent: &str, what: String) -> String {
+pub(super) fn supervisor_spawn_failure(spawned: &SpawnedVmm, intent: &str, what: &str) -> String {
+    use std::fmt::Write as _;
     // The recorded provider identity goes first: a signed signal beats a
     // blind sweep.
     terminate_vmm(spawned.pid);
@@ -2564,15 +2594,17 @@ pub fn supervisor_spawn_failure(spawned: &SpawnedVmm, intent: &str, what: String
         other => other,
     });
     let decision = guard_verdict(true, sweep);
-    let mut message = supervisor_failure_message(&what, &decision);
-    if let GuardDecision::Remove = decision {
+    let mut message = supervisor_failure_message(what, &decision);
+    if decision == GuardDecision::Remove {
         let plan = failed_spawn_cleanup_plan(intent, &spawned.created);
         let failures = remove_created_artifacts(&plan, spawned.created.attempt_dir.as_deref());
         if !failures.is_empty() {
-            message.push_str(&format!(
+            // fmt::Write for `String` is infallible.
+            let _ = write!(
+                message,
                 "; cleanup could not remove {}",
                 failures.join("; ")
-            ));
+            );
         }
     }
     message
@@ -2699,9 +2731,11 @@ fn wait_for_jailer_preflight(child: &mut Child, log_path: &Path) -> Result<(), S
 /// unaffected) it cannot prove the jail empty, so a failed spawn keeps
 /// its artifacts once the jailer was started and the error names the
 /// first unreadable pid.
+// Structural debt (r18-p1b inventory): long provider spawn orchestration; a behavior-preserving split needs its own reviewed brief.
+#[allow(clippy::too_many_lines)]
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
-pub fn spawn(
+pub(super) fn spawn(
     spec: &SpawnSpec,
     state: &Path,
     fc: &Path,
@@ -2833,16 +2867,7 @@ pub fn spawn(
                 &metadata,
                 &identity,
                 2 * 1024 * 1024 * 1024,
-                |path| {
-                    let out = Command::new(&mkfs)
-                        .args(["-F", path.to_str().ok_or("workspace path is not UTF-8")?])
-                        .output()
-                        .map_err(|e| format!("cannot run mkfs.ext4: {e}"))?;
-                    if !out.status.success() {
-                        return Err("workspace-format-failed: mkfs.ext4 failed".into());
-                    }
-                    Ok(())
-                },
+                |path| format_workspace_disk(&mkfs, path),
             )?;
         }
         // (5) the provider manifest: the instance's provider footprint is
