@@ -8,7 +8,8 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Presence {
+#[allow(clippy::redundant_pub_crate)] // binary-internal enrollment state
+pub(super) enum Presence {
     Absent,
     Configured,
 }
@@ -78,7 +79,8 @@ fn probe_path(root: &File, uid: u32, ancestors: &[&CStr], leaf: &CStr) -> io::Re
     }
     exists(&held, leaf)
 }
-pub fn discover() -> io::Result<Presence> {
+#[allow(clippy::redundant_pub_crate)] // binary-internal enrollment guard
+pub(super) fn discover() -> io::Result<Presence> {
     let root = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -101,7 +103,8 @@ pub fn discover() -> io::Result<Presence> {
     }
     Ok(Presence::Absent)
 }
-pub fn require_unconfigured() -> io::Result<()> {
+#[allow(clippy::redundant_pub_crate)] // binary-internal enrollment guard
+pub(super) fn require_unconfigured() -> io::Result<()> {
     match discover()? {
         Presence::Absent => Ok(()),
         Presence::Configured => Err(denied(
