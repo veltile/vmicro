@@ -65,6 +65,20 @@ mod held_peer;
 mod supervisor;
 #[cfg(target_os = "linux")]
 pub(super) use held_peer::ObservedProviderExit;
+#[cfg(target_os = "linux")]
+#[allow(
+    unused_imports,
+    clippy::redundant_pub_crate,
+    reason = "Dormant private host coordinator"
+)]
+pub(crate) use held_peer::PinnedHostChild;
+#[cfg(all(target_os = "linux", test))]
+#[allow(
+    unused_imports,
+    clippy::redundant_pub_crate,
+    reason = "Actual listener fixture only"
+)]
+pub(crate) use held_peer::verify_fixture_parent;
 #[cfg(all(target_os = "linux", test))]
 #[allow(
     unused_imports,

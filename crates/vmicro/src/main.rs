@@ -66,6 +66,8 @@ mod purge_history;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod purge_journal;
 mod receipt_storage;
+#[cfg(any(target_os = "linux", test))]
+mod route_custody;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod transfer;
 #[cfg(any(target_os = "macos", all(test, unix)))]

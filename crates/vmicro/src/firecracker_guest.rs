@@ -305,6 +305,13 @@ impl<'a> HeldRoutePeer<'a> {
     pub(super) const fn boot_discriminator(&self) -> [u8; 16] {
         self.launch.boot_discriminator()
     }
+    /// Existing committed launch schemas do not bind route projection
+    /// bytes to actual guest boot. No runtime path may substitute a caller
+    /// digest, reconstruct from its policy, or promote unmanaged metadata.
+    pub(super) fn committed_route_projection(&self) -> Result<[u8; 32], String> {
+        self.verify()?;
+        Err("HOLD: committed launch has no verified route boot projection".into())
+    }
     pub(super) fn verify(&self) -> Result<(), String> {
         verify(self.launch, &self.provider)
     }
