@@ -1,0 +1,159 @@
+name: Host authority containment
+
+on:
+  push:
+    branches: ['ci/host-authority-p1-proof']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify ordinary unenrolled Linux scope
+        id: preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/host-authority-containment-logs"
+          install -d -m 0700 "$logs"
+          {
+            test "$GITHUB_REF" = refs/heads/ci/host-authority-p1-proof
+            test "$GITHUB_EVENT_NAME" = push
+            git rev-parse HEAD HEAD^{tree}
+            # Verify the reviewed product tree independently of this sole
+            # added workflow using a private temporary index, not the checkout.
+            review_index="$logs/review.index"
+            test ! -e "$review_index"
+            GIT_INDEX_FILE="$review_index" git read-tree HEAD
+            GIT_INDEX_FILE="$review_index" git update-index --force-remove -- .github/workflows/host-authority-containment.yml
+            reviewed_tree="$(GIT_INDEX_FILE="$review_index" git write-tree)"
+            rm "$review_index"
+            printf 'Reviewed product tree: %s\n' "$reviewed_tree"
+            test "$reviewed_tree" = 80f003822f2e1e406d41a471192dfe0e81e1b3a5
+            uname -s -m
+            test "$(id -u)" -ne 0
+            check_parent() {
+              local path="$1" mode
+              test -d "$path"
+              test ! -L "$path"
+              test "$(stat -c %u "$path")" = 0
+              mode="$(stat -c %a "$path")"
+              (( (8#$mode & 07022) == 0 ))
+              test -r "$path"
+              test -x "$path"
+              test ! -w "$path"
+              stat -c '%n uid=%u mode=%a' "$path"
+            }
+            for path in / /etc /var /var/lib /run; do
+              check_parent "$path"
+            done
+            if [[ -e /etc/veltile-compute || -L /etc/veltile-compute ]]; then
+              check_parent /etc/veltile-compute
+            fi
+            for path in /etc/veltile-compute/host-v1.json "/etc/veltile-compute/$(id -u).json" /var/lib/veltile /run/veltile; do
+              if [[ -e "$path" || -L "$path" ]]; then
+                echo "Host authority namespace already present; refusing CI fixture"
+                exit 2
+              fi
+            done
+            test_tmp=""
+            for candidate in /tmp /var/tmp; do
+              if [[ "$(findmnt -n -T "$candidate" -o FSTYPE)" == ext4 ]]; then
+                test_tmp="$(mktemp -d "$candidate/ha-ci.XXXXXX")"
+                break
+              fi
+            done
+            test -n "$test_tmp"
+            test "$(stat -c %a "$test_tmp")" = 700
+            test "$(stat -c %u "$test_tmp")" = "$(id -u)"
+            printf 'TMPDIR=%s\n' "$test_tmp" >> "$GITHUB_ENV"
+            echo "Ordinary nonroot ext4 fixture scope verified"
+          } 2>&1 | tee "$logs/preflight.log"
+
+      - name: Fetch locked dependencies and pinned toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/host-authority-containment-logs"
+          {
+            rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
+            rustc +1.100.1 -vV
+            cargo +1.100.1 --version
+            rustup target add --toolchain 1.100.1 aarch64-unknown-linux-musl
+            cargo +1.100.1 fetch --locked
+
+          } 2>&1 | tee "$logs/toolchain.log"
+
+      - name: Native provider-free checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/host-authority-containment-logs"
+          status=0
+          run_check() {
+            local label="$1" rc=0
+            shift
+            {
+              printf '%q ' "$@"
+              printf '\n'
+              if "$@"; then
+                echo "exit=0"
+              else
+                rc=$?
+                echo "exit=$rc"
+              fi
+            } > "$logs/$label.log" 2>&1
+            if [[ "$rc" != 0 ]]; then status=1; fi
+          }
+          run_check fmt cargo +1.100.1 fmt --all -- --check
+          run_check engine-containment cargo +1.100.1 test --locked --offline -p vmicro --test linux_lifecycle_containment -- --test-threads=1
+          run_check engine-profile cargo +1.100.1 test --locked --offline -p vmicro --bin vmicro host_profile -- --test-threads=1
+          run_check engine-strict cargo +1.100.1 clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
+          exit "$status"
+
+      - name: ARM64 cross checks (compile only)
+        if: ${{ always() && !cancelled() && steps.preflight.outcome == 'success' && steps.toolchain.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/host-authority-containment-logs"
+          sysroot="$(rustc +1.100.1 --print sysroot)"
+          linker="$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          test -x "$linker"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$linker"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C linker-flavor=ld.lld'
+          {
+            cargo +1.100.1 check --locked --offline --workspace --all-targets --all-features --target aarch64-unknown-linux-musl
+            cargo +1.100.1 build --locked --offline -p vmicro --bin vmicro --target aarch64-unknown-linux-musl
+            elf=target/aarch64-unknown-linux-musl/debug/vmicro
+            readelf -hW "$elf"
+            readelf -hW "$elf" | grep -E "Machine:.*AArch64"
+            readelf -lW "$elf"
+            readelf -dW "$elf"
+            if readelf -lW "$elf" | grep INTERP; then exit 3; fi
+            if readelf -dW "$elf" | grep NEEDED; then exit 3; fi
+          } 2>&1 | tee "$logs/arm64-cross.log"
+
+      - name: Upload qualification logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: host-authority-containment-logs
+          path: ${{ runner.temp }}/host-authority-containment-logs/*.log
+          if-no-files-found: error
+          retention-days: 7

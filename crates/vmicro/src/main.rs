@@ -55,6 +55,8 @@ mod firecracker_stop;
 mod firecracker_supervisor;
 #[cfg(all(unix, any(not(target_os = "linux"), test)))]
 mod helper_probe_capture;
+#[cfg(unix)]
+mod host_profile;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hyperv;
@@ -887,6 +889,23 @@ fn run(command: Command) -> u8 {
         eprintln!("firecracker_runtime_refused: {error}");
         return 2;
     }
+    if matches!(
+        &command,
+        Command::Spawn
+            | Command::NativePreflight
+            | Command::Capabilities
+            | Command::Image {
+                command: ImageCommand::Add { .. }
+            }
+    ) && let Err(error) = host_profile::require_unconfigured()
+    {
+        if matches!(&command, Command::Capabilities) {
+            println!("{}", linux_capabilities(Err(error.to_string())));
+            return 0;
+        }
+        eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
     // Only explicit independent image import uses the existing registry
     // setup. Every managed runtime capability and operation is read-only
     // with respect to generic state setup and logging.
@@ -929,6 +948,18 @@ fn run(command: Command) -> u8 {
     if matches!(&command, Command::GuestLogs { .. }) {
         eprintln!("authenticated guest logs unavailable on this host");
         return 131;
+    }
+    #[cfg(unix)]
+    if matches!(
+        &command,
+        Command::Spawn
+            | Command::Image {
+                command: ImageCommand::Add { .. }
+            }
+    ) && let Err(error) = host_profile::require_unconfigured()
+    {
+        eprintln!("runtime_refused: {error}");
+        return 2;
     }
     // Resolve never creates or appends anything: it is the read-only
     // manifest lookup delegated admissions rely on.
@@ -2460,6 +2491,11 @@ fn firecracker_native_preflight(paths: &ResolvedPaths) -> u8 {
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines, clippy::print_stderr)]
 fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
+    if let Err(error) = host_profile::require_unconfigured() {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
+
     if let Err(error) = require_reviewed_linux_growth_architecture() {
         eprintln!("spawn: {error}");
         return 2;
@@ -2516,6 +2552,10 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
         eprintln!("spawn: {error}");
         return 2;
     }
+    if let Err(error) = host_profile::require_unconfigured() {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
     // Refuse unexplained runtime objects before any cache pin/import effect.
     // Recheck the same inventory under the CID guard at actual reservation.
     let inventory = scope.lock_cid_allocation(true).and_then(|guard| {
@@ -2547,6 +2587,10 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
         .revalidate(&hash_file)
         .and_then(|()| prepared.check_bundle(&kernel, &rootfs))
     {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
+    if let Err(error) = host_profile::require_unconfigured() {
         eprintln!("spawn: {error}");
         return 2;
     }
