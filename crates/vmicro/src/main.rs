@@ -843,6 +843,21 @@ fn validate_linux_operands(command: &Command) -> Result<(), &'static str> {
     }
 }
 
+/// Managed Firecracker growth is currently reviewed only on Linux ARM64.
+/// This gate never consults environment, configuration or provider tools;
+/// existing exact owned observations and retirement are separate operations.
+#[cfg(target_os = "linux")]
+fn require_reviewed_linux_growth_architecture() -> Result<(), String> {
+    if cfg!(target_arch = "aarch64") {
+        Ok(())
+    } else {
+        Err(format!(
+            "firecracker_unsupported_target: managed Linux growth is reviewed only for aarch64 (binary target {})",
+            std::env::consts::ARCH
+        ))
+    }
+}
+
 /// Public and supervisor launches use the same real host prerequisites.
 /// This is not an environment override or a validation-only bypass.
 #[cfg(target_os = "linux")]
@@ -854,6 +869,21 @@ fn admit_linux_host(paths: &ResolvedPaths) -> Result<(), String> {
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 fn run(command: Command) -> u8 {
     if let Err(error) = validate_linux_operands(&command) {
+        eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
+    // Capabilities must not probe tools on an unreviewed architecture.
+    // Reject new growth and diagnostic Spawn preflight before configuration,
+    // input, state or provider access. Retained exact operations remain routed.
+    if matches!(
+        &command,
+        Command::Spawn | Command::NativePreflight | Command::Capabilities
+    ) && let Err(error) = require_reviewed_linux_growth_architecture()
+    {
+        if matches!(&command, Command::Capabilities) {
+            println!("{}", linux_capabilities(Err(error)));
+            return 0;
+        }
         eprintln!("firecracker_runtime_refused: {error}");
         return 2;
     }
@@ -2319,6 +2349,7 @@ fn resolved_firecracker_input(
 
 #[cfg(target_os = "linux")]
 fn prepare_firecracker_host(paths: &ResolvedPaths) -> Result<firecracker::HostPreflight, String> {
+    require_reviewed_linux_growth_architecture()?;
     firecracker::preflight_host(
         firecracker::HostPaths {
             firecracker: &firecracker_configured_bin(paths),
@@ -2369,6 +2400,7 @@ fn prepare_firecracker_launch(
     paths: &ResolvedPaths,
     binding: &firecracker_launch_journal::Binding,
 ) -> Result<firecracker::LaunchPreflight, String> {
+    require_reviewed_linux_growth_architecture()?;
     firecracker::preflight_launch(
         firecracker::PreflightPaths {
             state: &paths.state_dir,
@@ -2388,6 +2420,7 @@ fn native_preflight_record(
     paths: &ResolvedPaths,
     input: &[u8],
 ) -> Result<serde_json::Value, String> {
+    require_reviewed_linux_growth_architecture()?;
     let (binding, _kernel, _rootfs, spec) = resolved_firecracker_input(input)?;
     let prepared = prepare_firecracker_launch(paths, &binding)?;
     prepared.revalidate(&hash_file)?;
@@ -2405,6 +2438,10 @@ fn native_preflight_record(
 #[cfg(target_os = "linux")]
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 fn firecracker_native_preflight(paths: &ResolvedPaths) -> u8 {
+    if let Err(error) = require_reviewed_linux_growth_architecture() {
+        eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
     match firecracker_supervisor::read_spec()
         .map_err(|e| e.to_string())
         .and_then(|input| native_preflight_record(paths, &input))
@@ -2423,6 +2460,10 @@ fn firecracker_native_preflight(paths: &ResolvedPaths) -> u8 {
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines, clippy::print_stderr)]
 fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
+    if let Err(error) = require_reviewed_linux_growth_architecture() {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
     let (binding, kernel, rootfs, spec) = match resolved_firecracker_input(input) {
         Ok(value) => value,
         Err(error) => {

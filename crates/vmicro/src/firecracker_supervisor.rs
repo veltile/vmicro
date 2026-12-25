@@ -147,6 +147,10 @@ pub(super) fn worker_entry() -> u8 {
         eprintln!("firecracker_runtime_refused: invalid supervisor arguments");
         return 2;
     }
+    if let Err(error) = crate::require_reviewed_linux_growth_architecture() {
+        eprintln!("firecracker_runtime_refused: supervisor: {error}");
+        return 2;
+    }
     let work = read_spec()
         .map_err(|error| error.to_string())
         .and_then(|input| {
@@ -165,6 +169,10 @@ pub(super) fn worker_entry() -> u8 {
 
 #[allow(clippy::print_stderr)]
 pub(super) fn launch(paths: &ResolvedPaths) -> u8 {
+    if let Err(error) = crate::require_reviewed_linux_growth_architecture() {
+        eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
     let result = read_spec()
         .map_err(|error| error.to_string())
         .and_then(|input| begin(paths, &input));

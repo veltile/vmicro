@@ -53,7 +53,7 @@ test:firecracker_fixtures 69               # real 94 on macos-aarch64; derived: 
 test:firecracker_fixtures 114 linux-x86_64 # Native Linux non-ignored test enumeration; full lane must pass
 test:firecracker_fixtures 114 linux-aarch64 # Derived same Linux cfg; native execution separate
 test:image_manifest 9                      # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
-test:linux_lifecycle_containment 6 linux-x86_64 # Native public CLI refusal and side-effect checks; no hypervisor
+test:linux_lifecycle_containment 7 linux-x86_64 # Native public CLI refusal, architecture gate and side-effect checks; no hypervisor
 test:linux_lifecycle_containment 6 linux-aarch64 # Same native Linux CLI refusals when ARM64 is exercised
 test:instance_cli 53                       # Retain the macOS reference-relay fixture floor; platform-specific modules keep its positive VZ coverage.
 test:instance_cli 69 linux-x86_64          # Linux-specific exact refusal matrix, including mandatory live local socket no-dial tests.

@@ -156,23 +156,33 @@ fn native_preflight_failure_never_creates_state_or_qualifies_runtime() -> std::i
         "generation":"2".repeat(32),"attempt_id":attempt,"disk_id":attempt,
         "vsock_socket":"/unused/rpc.sock","vsock_port_id":1024
     })).map_err(std::io::Error::other)?;
-    let mut child = fixture
-        .vmicro()
-        .arg("native-preflight")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("missing preflight stdin"))?
-        .write_all(&spec)?;
-    let out = child.wait_with_output()?;
+    let mut command = fixture.vmicro();
+    command.arg("native-preflight");
+    let out = if cfg!(target_arch = "aarch64") {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing preflight stdin"))?
+            .write_all(&spec)?;
+        child.wait_with_output()?
+    } else {
+        // Unreviewed hosts refuse before consuming even valid input.
+        command.output()?
+    };
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert_eq!(out.stdout, [] as [u8; 0]);
+    let expected = if cfg!(target_arch = "aarch64") {
+        "firecracker binary is missing"
+    } else {
+        "firecracker_unsupported_target"
+    };
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("firecracker binary is missing"),
+        String::from_utf8_lossy(&out.stderr).contains(expected),
         "{out:?}"
     );
     assert!(!fixture.0.join("state").exists());
@@ -269,5 +279,84 @@ printf '1.19.0\n'
     assert_eq!(value["firecracker_host"]["status"], "unavailable");
     assert!(!fixture.0.join("executed-tool").exists());
     assert!(!fixture.0.join("state").exists());
+    Ok(())
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn refused_with_open_input(
+    fixture: &Fixture,
+    provider: &std::path::Path,
+    verb: &str,
+) -> std::io::Result<()> {
+    use std::time::{Duration, Instant};
+    let mut child = fixture
+        .vmicro()
+        .env("VMICRO_FC_BIN", provider)
+        .arg(verb)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let held_input = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing fixture stdin"))?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut exited = false;
+    while Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The fixture has malformed configuration and cannot launch a VM.
+    // Close only our own test input pipe on failure, never signal a VM.
+    drop(held_input);
+    let output = child.wait_with_output()?;
+    assert!(exited, "{verb}: read input before architecture refusal");
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("firecracker_unsupported_target"));
+    Ok(())
+}
+
+/// The held open input pipe detects any accidental attempt to parse a
+/// direct or internal growth request before the architecture refusal.
+#[cfg(not(target_arch = "aarch64"))]
+#[test]
+fn unsupported_growth_refuses_before_configuration_tools_or_input() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::create()?;
+    let provider = fixture.0.join("firecracker");
+    std::fs::write(&provider, b"#!/bin/sh\nprintf unexpected > executed-tool\n")?;
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700))?;
+    for verb in ["spawn", "__firecracker-supervisor", "native-preflight"] {
+        refused_with_open_input(&fixture, &provider, verb)?;
+    }
+    let output = fixture
+        .vmicro()
+        .env("VMICRO_FC_BIN", &provider)
+        .arg("capabilities")
+        .output()?;
+    assert!(output.status.success() && output.stderr.is_empty());
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(std::io::Error::other)?;
+    assert_eq!(value["managed_firecracker_lifecycle_v2"], false);
+    assert_eq!(value["delegated_spawn"], false);
+    assert_eq!(value["project_flush"], false);
+    assert_eq!(
+        value["managed_firecracker_lifecycle_implementation_v2"],
+        true
+    );
+    assert_eq!(value["firecracker_host"]["status"], "unavailable");
+    assert!(
+        value["firecracker_host"]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("firecracker_unsupported_target"))
+    );
+    assert!(!fixture.0.join("executed-tool").exists());
+    assert!(!fixture.0.join("state").exists());
+    assert_eq!(std::fs::read(fixture.0.join("vmicro.toml"))?, b"not TOML [");
     Ok(())
 }
