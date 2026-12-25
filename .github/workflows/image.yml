@@ -34,6 +34,9 @@ jobs:
       EXPECTED_SHA: ${{ inputs.source_sha }}
       EXPECTED_TREE: ${{ inputs.source_tree }}
       BUILD_LANE: ${{ inputs.lane }}
+      ALPINE_VERSION: "3.25.0"
+      ALPINE_MINIROOTFS_SHA256_AARCH64: "d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672"
+      ALPINE_MINIROOTFS_SHA256_X86_64: "2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568"
     steps:
       - name: Require exact reviewed workflow source
         run: |
@@ -98,7 +101,21 @@ jobs:
       - name: Test rootfs mountpoint packaging
         run: bash guest/micro/test-rootfs-mountpoints.sh
       - name: Test rootfs guest-tool packaging
-        run: bash guest/micro/test-rootfs-guest-tools.sh
+        run: |
+          set -euo pipefail
+          # Use the exact pinned archives required by the real rootless fixture.
+          inputs_dir="$(mktemp -d "$RUNNER_TEMP/veltile-minirootfs.XXXXXX")"
+          chmod 700 "$inputs_dir"
+          branch="${ALPINE_VERSION%.*}"
+          for arch in aarch64 x86_64; do
+            curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --retry 3 --connect-timeout 15 --max-time 120 \
+              "https://dl-cdn.alpinelinux.org/alpine/v$branch/releases/$arch/alpine-minirootfs-$ALPINE_VERSION-$arch.tar.gz" \
+              -o "$inputs_dir/$arch.tar.gz"
+          done
+          printf '%s  %s\n' "$ALPINE_MINIROOTFS_SHA256_AARCH64" "$inputs_dir/aarch64.tar.gz" "$ALPINE_MINIROOTFS_SHA256_X86_64" "$inputs_dir/x86_64.tar.gz" | sha256sum --check --strict
+          bash guest/micro/test-rootfs-guest-tools.sh "$inputs_dir/aarch64.tar.gz" "$inputs_dir/x86_64.tar.gz"
+          # Only successful fixture bytes are handed to the later builder.
+          printf 'VELTILE_MINIROOTFS_DIR=%s\n' "$inputs_dir" >> "$GITHUB_ENV"
       - name: Build static vmagent (both arches)
         run: |
           cargo +1.100.1 build --locked --offline -p guest-agent --release --target aarch64-unknown-linux-musl
@@ -112,9 +129,6 @@ jobs:
         run: python3 -B guest/micro/fetch-reviewed-kernels.py --out kernels
       - name: Build guest images
         env:
-          ALPINE_VERSION: "3.25.0"
-          ALPINE_MINIROOTFS_SHA256_AARCH64: "d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672"
-          ALPINE_MINIROOTFS_SHA256_X86_64: "2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568"
           FETCH_KERNEL_URL_AARCH64: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/linux-lts-7.3.8-r0.apk"
           FETCH_KERNEL_URL_X86_64: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/linux-lts-7.3.8-r0.apk"
           FETCH_KERNEL_SHA256_AARCH64: "c09024b8a0ca86790b02f5f1156aebdcea743a5695c6c6a4d5831b50c5be7a0c"
@@ -135,8 +149,14 @@ jobs:
           }
           verify_kernel arm64 Image "$KERNEL_IMAGE_SHA256_ARM64" KERNEL_IMAGE_SHA256_ARM64
           verify_kernel x86_64 bzImage "$KERNEL_IMAGE_SHA256_X86_64" KERNEL_IMAGE_SHA256_X86_64
-          sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env VMAGENT_BIN=target/aarch64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/arm64/Image" bash guest/micro/build-micro-image.sh arm64
-          sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env VMAGENT_BIN=target/x86_64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/x86_64/bzImage" bash guest/micro/build-micro-image.sh x86_64
+          # Recheck both tested archives before either privileged image build.
+          [[ -n "${VELTILE_MINIROOTFS_DIR:-}" && -d "$VELTILE_MINIROOTFS_DIR" && ! -L "$VELTILE_MINIROOTFS_DIR" ]] || { echo "Missing verified minirootfs directory" >&2; exit 2; }
+          for arch in aarch64 x86_64; do
+            [[ -f "$VELTILE_MINIROOTFS_DIR/$arch.tar.gz" && ! -L "$VELTILE_MINIROOTFS_DIR/$arch.tar.gz" ]] || { echo "Missing verified minirootfs for $arch" >&2; exit 2; }
+          done
+          printf '%s  %s\n' "$ALPINE_MINIROOTFS_SHA256_AARCH64" "$VELTILE_MINIROOTFS_DIR/aarch64.tar.gz" "$ALPINE_MINIROOTFS_SHA256_X86_64" "$VELTILE_MINIROOTFS_DIR/x86_64.tar.gz" | sha256sum --check --strict
+          sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env ALPINE_MINIROOTFS_URL="file://$VELTILE_MINIROOTFS_DIR/aarch64.tar.gz" VMAGENT_BIN=target/aarch64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/arm64/Image" bash guest/micro/build-micro-image.sh arm64
+          sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env ALPINE_MINIROOTFS_URL="file://$VELTILE_MINIROOTFS_DIR/x86_64.tar.gz" VMAGENT_BIN=target/x86_64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/x86_64/bzImage" bash guest/micro/build-micro-image.sh x86_64
       # Never publish a partially built or unverified rootfs as a guest image.
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
