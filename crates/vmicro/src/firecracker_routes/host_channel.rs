@@ -1,7 +1,6 @@
 //! Dormant same-account host-only transaction framing. This is not a guest
 //! protocol, public CLI, provider permission or independent anchor authority.
 #![allow(dead_code, reason = "No admitted host coordinator channel yet")]
-#![allow(clippy::redundant_pub_crate, reason = "Private binary module")]
 
 use std::{
     fs::File,
@@ -205,7 +204,7 @@ pub(crate) struct ExpectedRecords {
     boot: String,
 }
 impl ExpectedRecords {
-    /// Only the journal constructs VerifiedRecordInventory after checking
+    /// Only the journal constructs `VerifiedRecordInventory` after checking
     /// the independently retained external seal, not from received FDs.
     pub(crate) fn from_sealed_pair(
         pin: &crate::firecracker_launch_journal::route_pair::VerifiedRecordInventory,

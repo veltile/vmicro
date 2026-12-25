@@ -336,7 +336,7 @@ pub(crate) struct VerifiedRecordInventory {
     destination_sha256: String,
     boot: String,
 }
-fn identity_parts(pin: Pin, birth: Birth) -> FileIdentityParts {
+const fn identity_parts(pin: Pin, birth: Birth) -> FileIdentityParts {
     (pin.device, pin.inode, pin.mount, birth.seconds, birth.nanos)
 }
 impl VerifiedRecordInventory {
@@ -350,7 +350,7 @@ impl VerifiedRecordInventory {
     }
 }
 
-/// Borrows the original O_EXCL PendingPair and external seal through the
+/// Borrows the original `O_EXCL` `PendingPair` and external seal through the
 /// transport lifetime. All reopened files are read-only; no lock or mutable
 /// FD API escapes. A verified inventory is not boot authority.
 pub(crate) struct VerifiedTransfer<'a, 'scope> {
@@ -398,7 +398,7 @@ impl<'scope> PendingPair<'scope> {
 }
 impl VerifiedTransfer<'_, '_> {
     /// No send method until genuine live authenticated coordinator channel
-    /// can be required by type, rather than accepting arbitrary UnixStream.
+    /// can be required by type, rather than accepting arbitrary `UnixStream`.
     pub(crate) fn verify(&self) -> io::Result<()> {
         let result = (|| -> io::Result<()> {
             self.pending.verify_external(self.retained)?;

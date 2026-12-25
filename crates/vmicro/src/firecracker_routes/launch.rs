@@ -171,7 +171,7 @@ impl HeldFreshLifecyclePair<'_> {
         crate::firecracker_launch_journal::route_fence::require_route_free(&self.second)?;
         Ok(())
     }
-    /// Only the independently rooted ApprovedPairFence may bind this exact
+    /// Only the independently rooted `ApprovedPairFence` may bind this exact
     /// prepared pair. Marker receipt is not boot authorization.
     fn publish_pending(
         &self,
@@ -183,9 +183,7 @@ impl HeldFreshLifecyclePair<'_> {
         if !approved.matches_prepared_pair(
             &a.approved.binding,
             &b.approved.binding,
-            &self.pair.approval.complete_approval_sha256,
-            self.pair.approval.anchor_sequence,
-            self.pair.approval.anchor_digest,
+            &self.pair.approval,
         ) {
             return Err(io::Error::other(
                 "HOLD: per-name fence approval differs from exact prepared pair",

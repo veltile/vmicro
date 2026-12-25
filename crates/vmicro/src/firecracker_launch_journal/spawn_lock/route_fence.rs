@@ -1,12 +1,12 @@
 //! Per-name route fence on the actual engine lifecycle namespace. Every
-//! ordinary provider effect checks its exact marker while holding the same
-//! LifecycleGuard. An unrelated machine no longer races a global scan.
+//! future provider effect must check its exact marker while holding the same
+//! `LifecycleGuard`. The marker is targeted rather than a global scan.
 #![allow(
     dead_code,
     reason = "Private route fence pending reviewed production authority and entry integration"
 )]
 #![allow(clippy::redundant_pub_crate, reason = "Private binary module")]
-use super::{Identity, LifecycleGuard, hold, require_absent_leaf};
+use super::{Identity, LifecycleGuard, hold, require_absent_leaf, route_pair::ApprovalPin};
 use crate::firecracker_launch_journal::{Binding, component, publish_record, read_record};
 use serde::Serialize;
 use std::{ffi::CString, fs::File, io, os::unix::fs::MetadataExt as _};
@@ -56,15 +56,15 @@ impl ApprovedPairFence {
         &self,
         source: &Binding,
         destination: &Binding,
-        complete_approval_sha256: &str,
-        anchor_sequence: u32,
-        anchored_digest: [u8; 32],
+        approval: &ApprovalPin,
     ) -> bool {
+        let expected_approval_sha256 = approval.complete_approval_sha256.as_str();
+        let expected_anchor_digest = approval.anchor_digest;
         &self.source == source
             && &self.destination == destination
-            && self.approval_sha256 == complete_approval_sha256
-            && self.anchor_sequence == anchor_sequence
-            && self.anchored_digest == anchored_digest
+            && self.approval_sha256 == expected_approval_sha256
+            && self.anchor_sequence == approval.anchor_sequence
+            && self.anchored_digest == expected_anchor_digest
     }
 }
 
@@ -75,7 +75,7 @@ struct PairFenceRecord<'a> {
     approval: &'a ApprovedPairFence,
 }
 
-/// Retains exact per-name O_EXCL marker descriptors and both original sorted
+/// Retains exact per-name `O_EXCL` marker descriptors and both original sorted
 /// lifecycle guards through any future independent outer checkpoint. Drop or
 /// partial failure leaves HOLD; no cleanup, adoption or provider operation.
 pub(crate) struct PendingFences<'a, 'state> {
