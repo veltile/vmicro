@@ -2,6 +2,7 @@
 """Fail-closed kernel pin/producer regressions; no network or VM."""
 import importlib.util
 import io
+import os
 from pathlib import Path
 import re
 import stat
@@ -197,7 +198,23 @@ class Workflow(unittest.TestCase):
         workflow = (p.HERE.parent.parent / ".github/workflows/image.yml").read_text()
         self.assertNotIn("gh run list", workflow)
         self.assertNotIn("actions/download-artifact", workflow)
-        self.assertIn("github.event.workflow_run.id == " + str(k["run_id"]), workflow)
+        # A reviewed manual dispatch replaces the old automatic kernel-run trigger.
+        # Keep kernel provenance independent of image workflow dispatch.
+        triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["workflow_dispatch"])
+        self.assertNotIn("github.event.workflow_run", workflow)
+        self.assertIn("ref: ${{ inputs.source_sha }}", workflow)
+        for name, field in (("EXPECTED_REF", "ref"), ("EXPECTED_SHA", "source_sha"),
+                            ("EXPECTED_TREE", "source_tree"), ("BUILD_LANE", "lane")):
+            self.assertIn(f"{name}: ${{{{ inputs.{field} }}}}", workflow)
+        gate = self.step_script(workflow, "Require exact reviewed workflow source")
+        checkout = self.step_script(workflow, "Verify checkout and install pinned Rust toolchain")
+        self.assertLess(workflow.index("name: Require exact reviewed workflow source"),
+                        workflow.index("uses: actions/checkout@"))
+        self.assertLess(workflow.index("name: Verify checkout and install pinned Rust toolchain"),
+                        workflow.index("name: Test reviewed kernel input verification"))
+        self.check_dispatch_gate(gate)
+        self.check_checkout_gate(checkout)
         for arch, item in k["artifacts"].items():
             self.assertIn(f'KERNEL_IMAGE_SHA256_{arch.upper()}: "{item["image_sha256"]}"', workflow)
         self.assertIn("python3 -B guest/micro/test-reviewed-kernels.py", workflow)
@@ -206,6 +223,93 @@ class Workflow(unittest.TestCase):
         checks = list(re.finditer(r"^          verify_kernel (arm64|x86_64) ", workflow, re.MULTILINE))
         self.assertEqual(len(checks), 2)
         self.assertLess(checks[-1].start(), workflow.index("sudo --preserve-env"))
+
+    @staticmethod
+    def step_script(workflow, name):
+        match = re.search(r"^      - name: " + re.escape(name) +
+                          r"\n        run: \|\n((?:          .*\n)+)", workflow, re.MULTILINE)
+        if match is None:
+            raise AssertionError(f"missing executable workflow step: {name}")
+        return "\n".join(line[10:] for line in match[1].splitlines())
+
+    def check_dispatch_gate(self, gate):
+        source, tree = "1" * 40, "2" * 40
+        ref = "refs/heads/qualification/test"
+        env = dict(os.environ, GITHUB_REPOSITORY="veltile/vmicro",
+                   GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF=ref,
+                   GITHUB_REF_TYPE="branch", GITHUB_SHA=source,
+                   GITHUB_REF_PROTECTED="false", EXPECTED_REF=ref, EXPECTED_SHA=source,
+                   EXPECTED_TREE=tree, BUILD_LANE="qualification")
+        for changes, expected in (
+            ({}, 0),
+            ({"GITHUB_REPOSITORY": "foreign/repo"}, 2),
+            ({"GITHUB_EVENT_NAME": "workflow_run"}, 2),
+            ({"GITHUB_EVENT_NAME": "push"}, 2),
+            ({"GITHUB_REF": "refs/heads/stale"}, 2),
+            ({"GITHUB_REF_TYPE": "tag"}, 2),
+            ({"GITHUB_SHA": "3" * 40}, 2),
+            ({"EXPECTED_SHA": "0" * 40, "GITHUB_SHA": "0" * 40}, 2),
+            ({"EXPECTED_TREE": "0" * 40}, 2),
+            ({"EXPECTED_TREE": "bad"}, 2),
+            ({"BUILD_LANE": "unknown"}, 2),
+            ({"BUILD_LANE": "protected-candidate", "GITHUB_REF_PROTECTED": "true"}, 2),
+            ({"BUILD_LANE": "protected-candidate", "EXPECTED_REF": "refs/heads/main",
+              "GITHUB_REF": "refs/heads/main"}, 2),
+            ({"BUILD_LANE": "protected-candidate", "EXPECTED_REF": "refs/heads/main",
+              "GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true"}, 0),
+        ):
+            with self.subTest(dispatch=changes):
+                actual = subprocess.run(["bash", "-c", gate], env=dict(env, **changes),
+                                        capture_output=True, timeout=5)
+                self.assertEqual(actual.returncode, expected, actual.stderr.decode())
+
+    def check_checkout_gate(self, checkout):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo, bin_dir = root / "repo", root / "bin"
+            repo.mkdir()
+            bin_dir.mkdir()
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            clean_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
+
+            def git(*argv):
+                return subprocess.check_output(
+                    ["git", "-c", "init.templateDir=", "-c", "core.hooksPath=/dev/null",
+                     "-c", "commit.gpgSign=false", *argv], cwd=repo, env=clean_env,
+                    timeout=5, stderr=subprocess.STDOUT).decode().strip()
+            git("init", "-q")
+            (repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.100.1"\n')
+            git("add", "rust-toolchain.toml")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "fixture")
+            source, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+            marker = root / "tool-calls"
+            # Run the exact checkout step. Only network/toolchain effects are fixture stubs.
+            for name in ("rustup", "cargo"):
+                tool = bin_dir / name
+                tool.write_text('#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$TOOL_CALLS"\n')
+                tool.chmod(0o700)
+            env = dict(clean_env, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                       EXPECTED_SHA=source, EXPECTED_TREE=tree, TOOL_CALLS=str(marker))
+            for changes, dirty, ready in (({}, False, True),
+                                          ({"EXPECTED_SHA": "3" * 40}, False, False),
+                                          ({"EXPECTED_TREE": "4" * 40}, False, False),
+                                          ({}, True, False)):
+                with self.subTest(checkout=changes, dirty=dirty):
+                    if marker.exists():
+                        marker.unlink()
+                    if dirty:
+                        (repo / "foreign").write_text("unexpected")
+                    actual = subprocess.run(["bash", "-c", checkout], env=dict(env, **changes),
+                                            cwd=repo, capture_output=True, timeout=5)
+                    if ready:
+                        self.assertEqual(actual.returncode, 0, actual.stderr.decode())
+                        self.assertEqual(marker.read_text().splitlines(), [
+                            f"{bin_dir / 'rustup'} toolchain install 1.100.1 --profile minimal --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl",
+                            f"{bin_dir / 'cargo'} +1.100.1 fetch --locked"])
+                    else:
+                        self.assertNotEqual(actual.returncode, 0)
+                        self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":
