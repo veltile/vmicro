@@ -1,9 +1,25 @@
 name: guest-image
 on:
-  workflow_run:
-    workflows: [micro-kernel]
-    types: [completed]
+  # Kernel input is pinned, so a changed kernel never auto-builds an image.
   workflow_dispatch:
+    inputs:
+      ref:
+        description: Exact reviewed refs/heads/... workflow ref
+        required: true
+        type: string
+      source_sha:
+        description: Exact reviewed vmicro commit SHA (full lowercase 40 hex)
+        required: true
+        type: string
+      source_tree:
+        description: Exact reviewed vmicro Git tree SHA (full lowercase 40 hex)
+        required: true
+        type: string
+      lane:
+        description: Build-only qualification or protected candidate (never publication)
+        required: true
+        type: choice
+        options: [qualification, protected-candidate]
 
 permissions:
   actions: read
@@ -11,24 +27,45 @@ permissions:
 
 jobs:
   build:
-    # A newly rebuilt kernel must be reviewed and re-pinned; never substitute it
-    # for this known input on an unrelated successful workflow_run.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.id == 49032605921)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      EXPECTED_REF: ${{ inputs.ref }}
+      EXPECTED_SHA: ${{ inputs.source_sha }}
+      EXPECTED_TREE: ${{ inputs.source_tree }}
+      BUILD_LANE: ${{ inputs.lane }}
     steps:
-      - uses: actions/checkout@v5
-      # The shipped vmagent is built by the repository's pinned toolchain
-      # (rust-toolchain.toml, 1.100.1) — not a floating stable.
-      - uses: dtolnay/rust-toolchain@master
+      - name: Require exact reviewed workflow source
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == veltile/vmicro &&
+             "$GITHUB_EVENT_NAME" == workflow_dispatch &&
+             "$GITHUB_REF" == "$EXPECTED_REF" &&
+             "$GITHUB_REF_TYPE" == branch &&
+             "$GITHUB_SHA" == "$EXPECTED_SHA" ]] || exit 2
+          case "$BUILD_LANE" in
+            qualification) ;;
+            protected-candidate)
+              [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REF_PROTECTED" == true ]] || exit 2
+              ;;
+            *) exit 2 ;;
+          esac
+          for pin in "$EXPECTED_SHA" "$EXPECTED_TREE"; do
+            [[ "$pin" =~ ^[0-9a-f]{40}$ && "$pin" != 0000000000000000000000000000000000000000 ]] || exit 2
+          done
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          toolchain: 1.100.1
-          targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
-      - name: Install musl targets for the pinned toolchain
-        run: rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - name: Verify checkout and install pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test -z "$(git status --porcelain)"
+          test "$(grep -c '^channel = "1.100.1"$' rust-toolchain.toml)" = 1
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
+          cargo +1.100.1 fetch --locked
       - name: Install musl tools and image deps
         run: |
           sudo apt-get update
@@ -49,10 +86,10 @@ jobs:
             exit 2
           fi
           export TMPDIR="$test_tmp"
-          timeout --signal=TERM --kill-after=10s 12m cargo test --locked -- --show-output 2>&1 | tee guest-image-test.log
+          timeout --signal=TERM --kill-after=10s 12m cargo +1.100.1 test --locked --offline -- --show-output 2>&1 | tee guest-image-test.log
       - name: Upload test log
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: guest-image-test-log
           path: guest-image-test.log
@@ -60,10 +97,12 @@ jobs:
           retention-days: 7
       - name: Test rootfs mountpoint packaging
         run: bash guest/micro/test-rootfs-mountpoints.sh
+      - name: Test rootfs guest-tool packaging
+        run: bash guest/micro/test-rootfs-guest-tools.sh
       - name: Build static vmagent (both arches)
         run: |
-          cargo build -p guest-agent --release --target aarch64-unknown-linux-musl
-          cargo build -p guest-agent --release --target x86_64-unknown-linux-musl
+          cargo +1.100.1 build --locked --offline -p guest-agent --release --target aarch64-unknown-linux-musl
+          cargo +1.100.1 build --locked --offline -p guest-agent --release --target x86_64-unknown-linux-musl
           sha256sum target/*/release/vmagent
       - name: Test reviewed kernel input verification
         run: python3 -B guest/micro/test-reviewed-kernels.py
@@ -99,9 +138,9 @@ jobs:
           sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env VMAGENT_BIN=target/aarch64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/arm64/Image" bash guest/micro/build-micro-image.sh arm64
           sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env VMAGENT_BIN=target/x86_64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/x86_64/bzImage" bash guest/micro/build-micro-image.sh x86_64
       # Never publish a partially built or unverified rootfs as a guest image.
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: micro-guest-images
+          name: micro-guest-images-${{ inputs.lane }}
           path: |
             out-arm64/**
             out-x86_64/**
