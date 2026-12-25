@@ -55,7 +55,9 @@ test:firecracker_fixtures 114 linux-aarch64 # Derived same Linux cfg; native exe
 test:image_manifest 9                      # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:linux_lifecycle_containment 6 linux-x86_64 # Native public CLI refusal and side-effect checks; no hypervisor
 test:linux_lifecycle_containment 6 linux-aarch64 # Same native Linux CLI refusals when ARM64 is exercised
-test:instance_cli 53                       # real 57 on macos-aarch64 (4 tests #[cfg(target_os = "macos")]); derived: 53 on linux-x86_64 (the R3-F7 lifecycle test added in the R3-F7 round is #[cfg(target_os = "macos")] since R3-F9 — it drives the purge journal and the VZ runtime — and the R4 historical-managed-stop refusal joins them, macOS only — leaving 57 minus the 4 macos-gated tests)
+test:instance_cli 53                       # Retain the macOS reference-relay fixture floor; platform-specific modules keep its positive VZ coverage.
+test:instance_cli 69 linux-x86_64          # Linux-specific exact refusal matrix, including mandatory live local socket no-dial tests.
+test:instance_cli 69 linux-aarch64         # Same Linux test cfg; native ARM64 execution remains separate.
 test:spawn 9                               # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:stop_cli_arguments 1                  # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
 test:windows_cli_frontend 4 windows-x86_64 # whole file is #![cfg(windows)]: 0 tests on macos/linux; Windows host CLI only; the R4 rv2-fixups __hyperv-bridge protected-state refusal case is Windows-only like the rest of the file

@@ -755,6 +755,231 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     }
 
+    #[cfg(target_os = "linux")]
+    mod native_loopback_control {
+        //! Independent kernel capability control. Never call the product
+        //! socket, address, bind, connect, accept or framing helpers here.
+        use std::io;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(super) enum Stage {
+            Socket,
+            Setup,
+            Connect,
+        }
+
+        #[derive(Debug)]
+        pub(super) struct Failure {
+            pub(super) stage: Stage,
+            pub(super) error: io::Error,
+        }
+
+        impl Failure {
+            const fn at(stage: Stage, error: io::Error) -> Self {
+                Self { stage, error }
+            }
+
+            pub(super) fn unavailable(&self) -> bool {
+                matches!(
+                    (self.stage, self.error.raw_os_error()),
+                    (Stage::Socket, Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT
+                        | libc::ENOENT | libc::EPERM | libc::EACCES))
+                    // A fresh raw listener is bound and listening here.
+                    // Hosted kernels may lack CID_LOCAL despite AF_VSOCK.
+                    | (Stage::Connect, Some(libc::ENETUNREACH))
+                )
+            }
+        }
+
+        fn socket() -> Result<OwnedFd, Failure> {
+            // SAFETY: raw socket takes no pointers, returns an owned fd.
+            // Use the native base socket type, not an extra flag combination
+            // that could be denied independently of AF_VSOCK support.
+            let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM, 0) };
+            if fd < 0 {
+                return Err(Failure::at(Stage::Socket, io::Error::last_os_error()));
+            }
+            // SAFETY: successful socket created an independently owned fd.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            // SAFETY: fd is owned; these fcntl calls use scalar arguments.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0
+                || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+                || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(Failure::at(Stage::Setup, io::Error::last_os_error()));
+            }
+            Ok(owned)
+        }
+
+        fn address(cid: u32, port: u32) -> libc::sockaddr_vm {
+            // SAFETY: the Linux UAPI sockaddr_vm is an all-integer struct;
+            // zero initializes reserved fields independently of product code.
+            let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+            addr.svm_family = libc::sa_family_t::try_from(libc::AF_VSOCK).expect("AF_VSOCK fits");
+            addr.svm_cid = cid;
+            addr.svm_port = port;
+            addr
+        }
+
+        fn address_len() -> libc::socklen_t {
+            libc::socklen_t::try_from(size_of::<libc::sockaddr_vm>())
+                .expect("sockaddr_vm length fits")
+        }
+
+        fn bind(fd: &OwnedFd, port: u32) -> io::Result<()> {
+            let addr = address(libc::VMADDR_CID_ANY, port);
+            // SAFETY: fd and independent UAPI address are live.
+            let rc = unsafe { libc::bind(fd.as_raw_fd(), (&raw const addr).cast(), address_len()) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        fn start_listen(fd: OwnedFd) -> Result<OwnedFd, Failure> {
+            // SAFETY: fd owns the previously bound raw listener.
+            if unsafe { libc::listen(fd.as_raw_fd(), 1) } != 0 {
+                return Err(Failure::at(Stage::Setup, io::Error::last_os_error()));
+            }
+            Ok(fd)
+        }
+
+        fn listener() -> Result<(OwnedFd, u32), Failure> {
+            // Separate free-port sweep from the product fixture.
+            for port in 30550..30600 {
+                let fd = socket()?;
+                match bind(&fd, port) {
+                    Ok(()) => return Ok((start_listen(fd)?, port)),
+                    Err(error) if error.raw_os_error() == Some(libc::EADDRINUSE) => (),
+                    Err(error) => return Err(Failure::at(Stage::Setup, error)),
+                }
+            }
+            Err(Failure::at(
+                Stage::Setup,
+                io::Error::new(io::ErrorKind::AddrInUse, "no free raw vsock control port"),
+            ))
+        }
+
+        fn poll_ready(fd: &OwnedFd, events: libc::c_short) -> io::Result<()> {
+            let mut pollfd = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events,
+                revents: 0,
+            };
+            // SAFETY: one writable pollfd for the fixed five-second bound.
+            let result = unsafe { libc::poll(&raw mut pollfd, 1, 5000) };
+            match result {
+                1 => Ok(()),
+                0 => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "raw vsock control timed out",
+                )),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+
+        fn socket_error(fd: &OwnedFd) -> io::Result<i32> {
+            let mut value: libc::c_int = 0;
+            let mut length =
+                libc::socklen_t::try_from(size_of_val(&value)).expect("int fits socklen");
+            // SAFETY: fd is held; both outputs are initialized and writable.
+            let result = unsafe {
+                libc::getsockopt(
+                    fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&raw mut value).cast(),
+                    &raw mut length,
+                )
+            };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if usize::try_from(length).ok() != Some(size_of_val(&value)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "raw SO_ERROR size differs",
+                ));
+            }
+            Ok(value)
+        }
+
+        fn start_dial(fd: &OwnedFd, port: u32) -> io::Result<()> {
+            let addr = address(libc::VMADDR_CID_LOCAL, port);
+            // SAFETY: fd and independent UAPI address are live.
+            let rc =
+                unsafe { libc::connect(fd.as_raw_fd(), (&raw const addr).cast(), address_len()) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        fn dial(fd: &OwnedFd, port: u32) -> Result<(), Failure> {
+            match start_dial(fd, port) {
+                Ok(()) => (),
+                Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => (),
+                Err(error) => return Err(Failure::at(Stage::Connect, error)),
+            }
+            // Timeout and syscall/shape failures are setup failures, never
+            // classified as capability absence.
+            poll_ready(fd, libc::POLLOUT).map_err(|error| Failure::at(Stage::Setup, error))?;
+            let error = socket_error(fd).map_err(|error| Failure::at(Stage::Setup, error))?;
+            if error != 0 {
+                return Err(Failure::at(
+                    Stage::Connect,
+                    io::Error::from_raw_os_error(error),
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn check() -> Result<(), Failure> {
+            let (listener, port) = listener()?;
+            let client = socket()?;
+            dial(&client, port)?;
+            poll_ready(&listener, libc::POLLIN)
+                .map_err(|error| Failure::at(Stage::Setup, error))?;
+            // SAFETY: raw listener is held and nonblocking; no address output.
+            let accepted = unsafe {
+                libc::accept4(
+                    listener.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                )
+            };
+            if accepted < 0 {
+                return Err(Failure::at(Stage::Setup, io::Error::last_os_error()));
+            }
+            // SAFETY: accept4 returned a new independently owned descriptor.
+            drop(unsafe { OwnedFd::from_raw_fd(accepted) });
+            Ok(())
+        }
+
+        #[test]
+        fn absence_classifier_is_stage_specific_and_not_a_general_error_skip() {
+            let unavailable = |stage, errno| {
+                Failure::at(stage, io::Error::from_raw_os_error(errno)).unavailable()
+            };
+            assert!(unavailable(Stage::Socket, libc::EAFNOSUPPORT));
+            assert!(unavailable(Stage::Socket, libc::EPERM));
+            assert!(unavailable(Stage::Connect, libc::ENETUNREACH));
+            for (stage, errno) in [
+                (Stage::Setup, libc::EPERM),
+                (Stage::Socket, libc::ENETUNREACH),
+                (Stage::Connect, libc::EPERM),
+                (Stage::Connect, libc::ECONNREFUSED),
+                (Stage::Connect, libc::ETIMEDOUT),
+                (Stage::Setup, libc::ENETUNREACH),
+            ] {
+                assert!(!unavailable(stage, errno));
+            }
+        }
+    }
+
     /// The kernel-facing half of the listen mode, exercised end to end on a
     /// host that actually has `AF_VSOCK` (a linux guest or a CI runner with
     /// the vsock kernel module): listen on a free port (the test sweeps a
@@ -762,17 +987,18 @@ mod tests {
     /// the local loopback transport (`VMADDR_CID_LOCAL` = 1 reaches a
     /// listener on the same host), assert the accepted fd is close-on-exec
     /// (`fcntl(F_GETFD)`), serve one scripted PING through `serve_stream`,
-    /// close, and accept a second connection. A host without vsock fails
-    /// the listen with `EAFNOSUPPORT`/`EPROTONOSUPPORT`/`ENOENT`: the test
-    /// prints one SKIP line and returns. Every cross-thread step is bounded
+    /// close, and accept a second connection. A separate raw kernel control
+    /// first proves local-CID support; recognized raw unavailability reports
+    /// `NOT_RUN` before any product dial. A dedicated native qualification lane
+    /// sets `VELTILE_REQUIRE_AF_VSOCK_LOOPBACK=1` to require actual transport.
+    /// Every cross-thread step is bounded
     /// by a deadline (`recv_timeout`, `poll`, a socket read timeout), so it
     /// cannot hang.
     // Test fixture: the whole loopback scenario is one end-to-end sequence
     // (listen, dial, accept, serve, second dial) whose phases depend on the
     // previous phase's connection state, so the test stays whole; a fixture
-    // failure must fail the test loudly (the `panic!`), and the SKIP line
-    // is the test's evidence that this kernel lacks `AF_VSOCK` (stdout is
-    // captured by the test harness).
+    // failure must fail loudly. Capture the explicit raw-control verdict
+    // with --show-output/--nocapture to distinguish native qualification.
     #[allow(clippy::too_many_lines, clippy::panic, clippy::print_stdout)]
     #[cfg(target_os = "linux")]
     #[test]
@@ -794,28 +1020,31 @@ mod tests {
         /// enough that a wedged dial or serve fails instead of hanging.
         const DEADLINE: Duration = Duration::from_secs(5);
 
-        // The errnos of a kernel without vsock at socket()/bind(): no such
-        // address family or protocol, or the vsock device missing.
-        fn no_vsock(error: &io::Error) -> bool {
-            matches!(
-                error.raw_os_error(),
-                Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::ENOENT)
-            )
+        if let Err(failure) = native_loopback_control::check() {
+            assert!(
+                failure.unavailable(),
+                "unexpected raw AF_VSOCK control failure: {failure:?}"
+            );
+            assert_ne!(
+                std::env::var_os("VELTILE_REQUIRE_AF_VSOCK_LOOPBACK").as_deref(),
+                Some(std::ffi::OsStr::new("1")),
+                "native AF_VSOCK loopback required but unavailable: {failure:?}"
+            );
+            println!(
+                "VSOCK_NATIVE_LOOPBACK=NOT_RUN raw_stage={:?} errno={:?}; no product dial",
+                failure.stage,
+                failure.error.raw_os_error()
+            );
+            return;
         }
-
-        // Take the first free candidate port. A host without AF_VSOCK
-        // answers listen_host with one of the no-vsock errnos; the test
-        // skips there instead of failing (or hanging).
+        println!("VSOCK_NATIVE_LOOPBACK_CONTROL=AVAILABLE");
+        // After the independent control passes, no product error is a skip.
         let mut found = None;
         for candidate in TEST_PORT_FIRST..TEST_PORT_FIRST + TEST_PORT_COUNT {
             match listen_host(candidate) {
                 Ok(listener) => {
                     found = Some((listener, candidate));
                     break;
-                }
-                Err(error) if no_vsock(&error) => {
-                    println!("skip: AF_VSOCK is not available in this kernel ({error})");
-                    return;
                 }
                 Err(error) if error.raw_os_error() == Some(libc::EADDRINUSE) => {}
                 Err(error) => panic!("listen_host({candidate}) failed: {error}"),
@@ -927,6 +1156,7 @@ mod tests {
             .expect("accept the second loopback connection");
         drop(dialed_again);
         drop(second);
+        println!("VSOCK_NATIVE_LOOPBACK=PASS");
     }
 
     /// The serve-loop test harness of tests/handler.rs in unit form:

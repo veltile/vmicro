@@ -674,8 +674,15 @@ fn proc_stat_parsing_survives_hostile_comms() {
 #[cfg(unix)]
 #[test]
 fn api_socket_probe_reflects_listener_presence() {
+    use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
-    let root = std::env::temp_dir().join(format!("vmicro-fc-probe-fixture-{}", std::process::id()));
+    // Darwin's temp directory commonly comes through /var -> /private/var.
+    // Build the positive fixture from its canonical root, not an alias:
+    // the production probe intentionally rejects aliased parent paths.
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("fc-probe-fixture-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let socket = root.join("firecracker.socket");
@@ -685,7 +692,18 @@ fn api_socket_probe_reflects_listener_presence() {
         firecracker::ApiProbe::Answering,
         "a live API listener means the VMM is still serving"
     );
+    let alias = root.join("alias");
+    symlink(&root, &alias).unwrap();
+    assert!(matches!(
+        firecracker::probe_api_socket(&alias.join("firecracker.socket")),
+        firecracker::ApiProbe::Unknown(_)
+    ));
     drop(listener);
+    assert_eq!(
+        firecracker::probe_api_socket(&socket),
+        firecracker::ApiProbe::Silent,
+        "the same real but non-listening socket is silent"
+    );
     std::fs::remove_file(&socket).unwrap();
     assert_eq!(
         firecracker::probe_api_socket(&socket),
@@ -698,6 +716,31 @@ fn api_socket_probe_reflects_listener_presence() {
         firecracker::ApiProbe::Unknown(_)
     ));
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// A missing socket in an exact directory is silent; the same missing
+/// leaf through a directory alias is unknown, even without a real listener.
+#[test]
+fn api_socket_probe_requires_canonical_fixture_parent() {
+    use std::os::unix::fs::symlink;
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("fc-probe-parent-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let directory = root.join("actual");
+    std::fs::create_dir(&directory).unwrap();
+    let alias = root.join("alias");
+    symlink(&directory, &alias).unwrap();
+    assert_eq!(
+        firecracker::probe_api_socket(&directory.join("absent")),
+        firecracker::ApiProbe::Silent
+    );
+    assert!(matches!(
+        firecracker::probe_api_socket(&alias.join("absent")),
+        firecracker::ApiProbe::Unknown(_)
+    ));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// D6: the supervisor allocates the smallest free guest CID under the

@@ -13,6 +13,7 @@ jobs:
   build:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       # The shipped vmagent is built by the repository's pinned toolchain
@@ -28,7 +29,30 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu cpio curl xz-utils e2fsprogs qemu-utils
       - name: Test
-        run: cargo test --locked
+        run: |
+          set -o pipefail
+          # Keep test-only state on a supported, short ext-family path.
+          test_tmp=""
+          for candidate in /tmp /var/tmp; do
+            if [[ "$(stat -f -c %t "$candidate")" == ef53 ]]; then
+              test_tmp="$(mktemp -d "$candidate/vmci.XXXXXX")"
+              break
+            fi
+          done
+          if [[ -z "$test_tmp" ]]; then
+            echo "No short ext-family fixture root available" | tee guest-image-test.log
+            exit 2
+          fi
+          export TMPDIR="$test_tmp"
+          timeout --signal=TERM --kill-after=10s 12m cargo test --locked -- --show-output 2>&1 | tee guest-image-test.log
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: guest-image-test-log
+          path: guest-image-test.log
+          if-no-files-found: warn
+          retention-days: 7
       - name: Test rootfs mountpoint packaging
         run: bash guest/micro/test-rootfs-mountpoints.sh
       - name: Build static vmagent (both arches)
