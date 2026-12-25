@@ -139,7 +139,7 @@ fn parse_args() -> Result<Options, UsageEnd> {
     let mut hyper_vmid: Option<[u8; 16]> = None;
     let mut hyper_service: Option<[u8; 16]> = None;
     let mut hyper_mode = false;
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     while let Some(arg) = args.next() {
         let name = arg.to_string_lossy().into_owned();
         match name.as_str() {
@@ -245,7 +245,7 @@ fn take_hyper_id(
 /// `transport`: the optional port follows the shared flag rule, and off
 /// linux the mode itself is refused up front.
 fn take_vsock_transport(
-    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    args: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>,
     flag: &str,
     transport: &mut Option<Transport>,
 ) -> Result<(), UsageEnd> {
@@ -256,7 +256,8 @@ fn take_vsock_transport(
     }
     // Optional port: a following non-flag argument is the port; a flag
     // (or end of argv) selects the default bridge port.
-    let port = vsock::parse_optional_port(args.next().as_deref())
+    let port_arg = args.next_if(|value| !value.as_encoded_bytes().starts_with(b"-"));
+    let port = vsock::parse_optional_port(port_arg.as_deref())
         .map_err(|message| UsageEnd::Error(format!("vmagent: {flag} {message}\n{USAGE}")))?;
     *transport = Some(if flag == "--vsock-listen" {
         Transport::VsockListen(port)
@@ -411,6 +412,12 @@ fn hypervsock_mode(agent: &Agent, vmid: [u8; 16], service: [u8; 16]) -> ExitCode
 /// The per-connection modes (`--listen`, `--vsock-listen`) drop the broken
 /// connection and keep serving — each one is a fresh frame boundary.
 fn vsock_mode(agent: &Agent, port: u32, forwards: &[forward::Forward]) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    let mut shutdown = guest_agent::shutdown::ManagedShutdown::from_boot(
+        agent,
+        forwards.is_empty(),
+        guest_agent::shutdown::GuestShutdownProfile::AppleVz,
+    );
     let mut forwards_started = false;
     loop {
         let stream = match vsock::connect_host(port) {
@@ -423,6 +430,14 @@ fn vsock_mode(agent: &Agent, port: u32, forwards: &[forward::Forward]) -> ExitCo
                 return console_mode(agent);
             }
         };
+        #[cfg(target_os = "linux")]
+        if let Some(shutdown) = &mut shutdown {
+            let code = shutdown.serve(agent, stream);
+            if code != 0 {
+                return transport_end("managed VZ vsock", format_args!("serve code {code}"), code);
+            }
+            continue;
+        }
         if !forwards_started {
             forwards_started = true;
             for item in forwards {
@@ -530,6 +545,19 @@ fn vsock_listen_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) 
             return console_mode(agent);
         }
     };
+    #[cfg(target_os = "linux")]
+    if let Some(mut shutdown) = guest_agent::shutdown::ManagedShutdown::from_boot(
+        agent,
+        forwards.is_empty(),
+        guest_agent::shutdown::GuestShutdownProfile::Firecracker,
+    ) {
+        for (_, stream) in (Accepted {
+            listener: &listener,
+        }) {
+            shutdown.serve(agent, stream);
+        }
+        return transport_end("managed vsock", format_args!("listener ended"), 0);
+    }
     // The transport is up: start the forward listeners here, the same
     // point the dial mode reaches after its first successful connection.
     for item in forwards {

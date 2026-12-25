@@ -6,6 +6,21 @@ use super::{
 };
 use std::{fs, path::PathBuf};
 
+#[cfg(target_os = "linux")]
+mod transaction;
+#[cfg(all(target_os = "linux", test))]
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "private integration fixture accessed by launch journal tests"
+)]
+pub(crate) use transaction::exercise_fixture;
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Private Linux retirement preflight consumed by the CLI"
+)]
+pub(super) use transaction::{purge_generation, read_completed};
+
 /// The caller holds the lifecycle lock across admission and spawn. An
 /// owner-less create can never bind to a completed retirement, so a scoped
 /// history refuses it fail-closed: the retirement lockout must not be
@@ -16,6 +31,7 @@ use std::{fs, path::PathBuf};
 // Structural debt (r11-s3 inventory): the helper signature mirrors the scenario table; reshaping deferred to a dedicated brief.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::redundant_pub_crate)]
+#[cfg(test)]
 pub(super) fn admit_create(
     name: &str,
     owner: Option<&str>,
@@ -300,24 +316,33 @@ mod tests {
                 fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
                 restrict_fixture_files(&d);
             }
-            let cmd = crate::Command::Purge {
-                name: "demo".into(),
-                generation: "acbd".into(),
-                attempt: Some(attempt.into()),
-                owner: Some("owner".into()),
-                disk_id: Some(disk.into()),
-                flush_guest: false,
-            };
-            assert_eq!(crate::run_resolved(cmd, &resolved()), 0);
-            assert_eq!(crate::status("demo", &paths), 129);
+            // Old pathname-shaped records cannot authorize the new Linux
+            // retirement route, even when the request asks for a flush.
+            for flush_guest in [false, true] {
+                let cmd = crate::Command::Purge {
+                    name: "demo".into(),
+                    generation: "acbd".into(),
+                    attempt: Some(attempt.into()),
+                    owner: Some("owner".into()),
+                    disk_id: Some(disk.into()),
+                    flush_guest,
+                };
+                assert_ne!(crate::run_resolved(cmd, &resolved()), 0);
+                assert_eq!(fs::read(&workspace).unwrap(), b"disk");
+                assert_eq!(
+                    fs::read_to_string(slot.join("provider.json")).unwrap(),
+                    manifest("acbd")
+                );
+                assert_eq!(fs::read_to_string(&receipt).unwrap(), body.to_string());
+                assert!(Proof::verified("demo", &paths).is_err());
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            fs::remove_dir_all(&slot).unwrap();
-            assert!(proof.publish(&paths).is_err());
-            fs::remove_file(&workspace).unwrap();
-            proof.publish(&paths).unwrap();
-        }
+        // Pure legacy-proof fixture: simulate pre-existing cleanup to exercise
+        // the historical receipt parser without calling a provider/Purge.
+        fs::remove_dir_all(&slot).unwrap();
+        assert!(proof.publish(&paths).is_err());
+        fs::remove_file(&workspace).unwrap();
+        proof.publish(&paths).unwrap();
         assert!(Proof::verified("demo", &paths).unwrap().matches(&target));
         let next = "cccccccccccccccccccccccccccccccc";
         assert!(admit_create("demo", Some("owner"), "abcd", next, next, &paths).is_ok());

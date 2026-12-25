@@ -5,17 +5,25 @@
 Local microVM runner: boots and controls small, short-lived VMs for safe AI
 agent work. The providers are at different stages:
 
-- **macOS** — Virtualization.framework (VZ) via a small Swift helper; live-verified.
-- **Windows** — Hyper-V provider implemented and host-probed; live checks need a real Hyper-V host.
-- **Linux** — Firecracker provider implemented and host-probed; live checks need a real KVM host. The jailer chroots every VMM into a per-attempt jail under the state directory. A fail-closed failure guard stops what a failed spawn may have left running and removes its artifacts when a `/proc` sweep proves the jail empty, so the same command can be retried; otherwise the jail is kept and the error names the PID — and a non-root caller never gets a removal once the jailer was started. `purge` removes the jail and workspace only behind the stop-receipt checks.
+- **macOS:** native Apple Virtualization through a Swift helper. The managed path
+  uses authenticated guest quiescence, exact helper/control custody and durable
+  terminal evidence. Modern Resume and Purge require linked records.
+- **Linux:** pinned Firecracker/jailer, immutable per-attempt launch history, held
+  pidfd/peer identity, guest shutdown acknowledgement and actual supervised child
+  exit. The root image is read-only; a separate workspace is retained across
+  Resume. Purge retires every proven attempt and its workspace through a typed,
+  recoverable ledger. Unknown artifacts or uncertain process state are retained;
+  there is no name-based cleanup, recursive fallback or forced-success result.
+- **Windows:** Hyper-V and protected NTFS components are under development;
+  the native runtime remains unqualified and gated.
 
-The guest control path is the **vmcrate serial control protocol**: a
-length-prefixed protocol over the VM's serial console (PING/EXEC in v1).
-`crates/micro-rpc` implements the host side. The Rust agent in
-`crates/guest-agent` (`vmagent`) implements the guest side and runs as PID 1
-in the micro guest image. `guest/agent-linux-x86_64/serial_relay.py` remains
-the Python reference peer for the test suites. Spec:
-[`docs/protocol.md`](docs/protocol.md).
+The Rust guest agent (`vmagent`) runs as PID 1. `crates/micro-rpc` implements
+framed, versioned control, including negotiated exact Exec results, guest
+shutdown and bounded agent logs where admitted. Native transports remain
+provider-specific. The serial Python peer under `guest/` is a test reference,
+not the shipped guest runtime.
+
+Spec: [`docs/protocol.md`](docs/protocol.md).
 
 ## Relationship to vmcrate
 
@@ -27,33 +35,25 @@ from the `VMCRATE_MICRO_SHA256` environment variable, checked against the
 resolved file before invocation. The two
 repositories have no Rust dependency between them. A checksum mismatch fails
 closed. That contract is drafted in
-[`docs/contract.md`](docs/contract.md) (**DRAFT, pending architect
-review**). The boundary decision is vmcrate ADR-0006,
+[`docs/contract.md`](docs/contract.md) (historical baseline and current managed-contract notes). The boundary decision is vmcrate ADR-0006,
 `../vmcrate/docs/adr/0006-micro-runtime-boundary.md`.
 
 ## Status
 
-Implemented. `crates/vmicro` is the host CLI with the verbs `capabilities`,
-`spawn`, `exec`, `copy-in`, `export-diff`, `stats`, `stop`, `purge`,
-`status`, and `image add`/`image resolve`
-(`crates/vmicro/src/main.rs`, `enum Command`). Providers and their
-verification posture:
+The engine host CLI includes `capabilities`, `spawn`, `exec`, `guest-logs`,
+`status`, `stats`, `stop`, `purge`, `native-preflight` (Linux) and `image add` /
+`image resolve`. Raw transfer commands are not enabled for managed strict
+Linux runs. Read-only diagnostics, dynamic host admission and provider effects
+are distinct; an unsupported feature is not silently translated into another
+provider or a less restrictive operation.
 
-- **macOS — Virtualization.framework (VZ) via the Swift helper**
-  (`helpers/vz-micro`): implemented; lifecycle live-verified with vmcrate
-  on 2026-12-19 (`apply`, `status`, `exec`, `stats`, `stop`, `destroy` on
-  the vmcrate `dbc9e7e` + vmicro `391b320` pair; see vmcrate's support
-  matrix), with earlier live boot evidence in `docs/contract.md` and
-  `docs/vz-helper.md`.
-- **Linux — Firecracker** (`crates/vmicro/src/firecracker.rs`):
-  implemented; host-probed by unit and fixture tests
-  (`crates/vmicro/tests/firecracker_fixtures.rs`) and exercised only in a
-  disposable nested-KVM laboratory during development, as root — never run
-  on a production KVM host, and live checks still need one.
-- **Windows — Hyper-V** (`crates/vmicro/src/hyperv.rs`): implemented;
-  compile-probed and host-probed only
-  (`crates/vmicro/tests/windows_cli_frontend.rs` plus the `hyperv` model
-  tests), never run live — live checks need a real Hyper-V host.
+Prior exact pairs completed actual Apple VZ on Mac (`f882b158`/`f469dee7`)
+and nested Linux ARM64 Firecracker/KVM (`093bc3fe`/`a4d91d8f`) lifecycle
+acceptance; these are not proof of the integrated pair. The stricter Mac modern
+Resume change has native fixture proof and needs exact live requalification.
+Bare-metal Linux, Windows Hyper-V, native NTFS and live guest routing remain
+unqualified. The paired vmcrate support matrix records exact source and scope;
+validation-only packages are not releases.
 
 Supporting crates:
 
@@ -78,7 +78,7 @@ Supporting crates:
     crates/micro-rpc/     serial control protocol v1/v2 framing + dialers
     crates/guest-agent/   vmagent — in-VM guest agent, PID 1 of the micro image
     guest/                micro image recipe + python reference relay
-    docs/contract.md      vmcrate<->vmicro CLI/exit-code contract (DRAFT)
+    docs/contract.md      vmcrate<->vmicro CLI/exit-code contract
     docs/protocol.md      protocol v1 spec + v2 additions
     .github/workflows/    CI (fmt, clippy, tests on ubuntu + macOS)
 

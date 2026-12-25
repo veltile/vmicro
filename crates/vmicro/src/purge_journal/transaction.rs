@@ -230,9 +230,11 @@ impl LockedPurgeJournal {
         state_dir: &Path,
         binding: &PurgeBinding,
         flushed: bool,
+        custody: VzCustody<'_>,
     ) -> io::Result<()> {
         let scope = &self.0;
         let (pending, fence, pending_bytes) = self.read_pending(state_dir, binding)?;
+        custody.recheck(scope, binding, fence.stamp.directory)?;
         if flushed && !fence.flushed {
             return Err(invalid_journal(
                 "purge retry cannot change its flush requirement",
@@ -251,7 +253,7 @@ impl LockedPurgeJournal {
         let prepared = scope.read_checkpoint(PurgePhase::Prepared, name, &binding.generation)?;
         let completed = scope.read_checkpoint(PurgePhase::Completed, name, &binding.generation)?;
         if completed.is_some() {
-            return self.release_completed(state_dir, binding);
+            return self.release_completed(state_dir, binding, custody);
         }
         let slot = match open_directory_at(&scope.state_root, &scope.name) {
             Ok(slot) => {
@@ -327,11 +329,16 @@ impl LockedPurgeJournal {
             leaf_snapshots: fence.leaves,
             flushed: fence.flushed,
         };
-        proof.complete(state_dir)?;
-        self.release_completed(state_dir, binding)
+        proof.complete_bound(state_dir, custody)?;
+        self.release_completed(state_dir, binding, custody)
     }
 
-    fn release_completed(&self, state_dir: &Path, binding: &PurgeBinding) -> io::Result<()> {
+    fn release_completed(
+        &self,
+        state_dir: &Path,
+        binding: &PurgeBinding,
+        custody: VzCustody<'_>,
+    ) -> io::Result<()> {
         let scope = &self.0;
         let (pending, fence, pending_bytes) = self.read_pending(state_dir, binding)?;
         let name = scope.name.to_str().map_err(io::Error::other)?;
@@ -359,6 +366,7 @@ impl LockedPurgeJournal {
             fence.flushed,
             |locks| verify_named(locks, &pending_name, &pending, &pending_bytes),
         )?;
+        custody.recheck(scope, binding, fence.stamp.directory)?;
         if unsafe { libc::unlinkat(scope.locks.as_raw_fd(), pending_name.as_ptr(), 0) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -367,8 +375,433 @@ impl LockedPurgeJournal {
     }
 }
 
-// Re-exported by `purge_journal` toward the crate root; `pub(crate)` is the
-// narrowest visibility that spans that chain.
+/// Production has exactly one constructor. Legacy injected interruption tests
+/// alone may exercise storage mechanics without fabricating a guest receipt.
+#[derive(Clone, Copy)]
+enum VzCustody<'a> {
+    Confirmed(&'a super::vz_completion::Evidence),
+    #[cfg(test)]
+    SyntheticFixture,
+}
+
+impl VzCustody<'_> {
+    fn recheck(
+        self,
+        scope: &HistoryScope,
+        binding: &PurgeBinding,
+        slot: DirectoryIdentity,
+    ) -> io::Result<()> {
+        match self {
+            Self::Confirmed(evidence) => evidence.recheck(scope, binding, slot),
+            #[cfg(test)]
+            Self::SyntheticFixture => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VzProgress {
+    Fresh(DirectoryIdentity),
+    Pending(DirectoryIdentity),
+    Completed(DirectoryIdentity),
+}
+
+impl VzProgress {
+    const fn directory(self) -> DirectoryIdentity {
+        match self {
+            Self::Fresh(id) | Self::Pending(id) | Self::Completed(id) => id,
+        }
+    }
+}
+
+impl LockedPurgeJournal {
+    fn vz_progress(&self, state_dir: &Path, binding: &PurgeBinding) -> io::Result<VzProgress> {
+        let scope = &self.0;
+        verify_namespace_paths(state_dir, scope)?;
+        scope.require_no_singleton()?;
+        let pending_name =
+            CString::new(format!("{}.purge-pending", binding.name)).map_err(invalid_journal)?;
+        match open_at(&scope.locks, &pending_name, libc::O_RDONLY, 0) {
+            Ok(_) => {
+                let (_, fence, _) = self.read_pending(state_dir, binding)?;
+                if !fence.flushed {
+                    return Err(invalid_journal("old purge fence has no confirmed flush"));
+                }
+                return Ok(VzProgress::Pending(fence.stamp.directory));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let prepared =
+            scope.read_checkpoint(PurgePhase::Prepared, &binding.name, &binding.generation)?;
+        let completed =
+            scope.read_checkpoint(PurgePhase::Completed, &binding.name, &binding.generation)?;
+        match (prepared, completed) {
+            (None, None) => {
+                let slot = open_directory_at(&scope.state_root, &scope.name)?;
+                Ok(VzProgress::Fresh(purge_history::private_directory(&slot)?))
+            }
+            (Some(prepared), Some(completed))
+                if prepared.record.stamp == completed.record.stamp
+                    && &completed.record.stamp.binding == binding =>
+            {
+                Ok(VzProgress::Completed(completed.record.stamp.directory))
+            }
+            _ => Err(invalid_journal(
+                "partial or mismatched VZ purge history without its fence",
+            )),
+        }
+    }
+
+    fn confirm_vz_ctl_absent(
+        &self,
+        directory: DirectoryIdentity,
+        progress: VzProgress,
+    ) -> io::Result<()> {
+        let scope = &self.0;
+        let slot = match open_directory_at(&scope.state_root, &scope.name) {
+            Ok(slot) => slot,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && !matches!(progress, VzProgress::Fresh(_)) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if purge_history::private_directory(&slot)? != directory
+            || matches!(progress, VzProgress::Completed(_))
+        {
+            return Err(invalid_journal(
+                "managed VZ purge slot identity or absence changed",
+            ));
+        }
+        match open_at(&slot, c"ctl", libc::O_RDONLY, 0) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => Err(invalid_journal(
+                "VZ control scope remains; preserve managed slot",
+            )),
+        }
+    }
+
+    fn finish_vz_completion(
+        &self,
+        state_dir: &Path,
+        binding: &PurgeBinding,
+        directory: DirectoryIdentity,
+        evidence: &super::vz_completion::Evidence,
+    ) -> io::Result<String> {
+        use super::vz_completion::Completion;
+        let scope = &self.0;
+        verify_namespace_paths(state_dir, scope)?;
+        scope.require_no_singleton()?;
+        let prepared = scope
+            .read_checkpoint(PurgePhase::Prepared, &binding.name, &binding.generation)?
+            .ok_or_else(|| invalid_journal("durable prepared record missing"))?;
+        let completed = scope
+            .read_checkpoint(PurgePhase::Completed, &binding.name, &binding.generation)?
+            .ok_or_else(|| invalid_journal("durable completed record missing"))?;
+        let stamp = &completed.record.stamp;
+        if prepared.record.stamp != *stamp
+            || &stamp.binding != binding
+            || stamp.directory != directory
+        {
+            return Err(invalid_journal(
+                "completion does not bind the exact retired VZ slot",
+            ));
+        }
+        purge_guard::verify_completed_slot(state_dir, stamp, &scope.held_lock, true)?;
+        let prepared_sha256 = raw_checkpoint_hash(
+            scope,
+            PurgePhase::Prepared,
+            &binding.generation,
+            &prepared.file,
+        )?;
+        let completed_sha256 = raw_checkpoint_hash(
+            scope,
+            PurgePhase::Completed,
+            &binding.generation,
+            &completed.file,
+        )?;
+        sync_released_scope(scope)?;
+        verify_namespace_paths(state_dir, scope)?;
+        purge_guard::verify_completed_slot(state_dir, stamp, &scope.held_lock, true)?;
+        evidence.recheck(scope, binding, directory)?;
+        stable_checkpoint_hash(
+            scope,
+            PurgePhase::Prepared,
+            &binding.generation,
+            &prepared.file,
+            &prepared_sha256,
+        )?;
+        stable_checkpoint_hash(
+            scope,
+            PurgePhase::Completed,
+            &binding.generation,
+            &completed.file,
+            &completed_sha256,
+        )?;
+        serde_json::to_string(&Completion {
+            schema: "veltile.dev/vz-purge-completion/v1",
+            binding,
+            prepared_sha256,
+            completed_sha256,
+            hashes: evidence.hashes(),
+        })
+        .map_err(invalid_journal)
+    }
+}
+
+fn sync_released_scope(scope: &HistoryScope) -> io::Result<()> {
+    scope.scope.sync_all()?;
+    scope.receipts.sync_all()?;
+    scope.locks.sync_all()?;
+    scope.state_root.sync_all()
+}
+
+fn stable_checkpoint_hash(
+    scope: &HistoryScope,
+    phase: PurgePhase,
+    generation: &str,
+    file: &File,
+    expected: &str,
+) -> io::Result<()> {
+    if raw_checkpoint_hash(scope, phase, generation, file)? != expected {
+        return Err(invalid_journal(
+            "purge checkpoint bytes changed before completion",
+        ));
+    }
+    Ok(())
+}
+
+fn raw_checkpoint_hash(
+    scope: &HistoryScope,
+    phase: PurgePhase,
+    generation: &str,
+    file: &File,
+) -> io::Result<String> {
+    use std::io::{Seek, SeekFrom};
+    (&*file).seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return Err(invalid_journal("purge checkpoint size is unconfirmed"));
+    }
+    file.sync_all()?;
+    verify_named(&scope.scope, &phase.file_name(generation)?, file, &bytes)?;
+    Ok(crate::sha256_hex(&bytes))
+}
+
+/// Read-only first half of managed Resume admission. The Swift helper
+/// independently repeats the exact linked proof under its lifecycle lock
+/// before it can reserve a new attempt. The returned predecessor is pinned
+/// in the internal spawn spec; a newer pointer cannot be silently adopted.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn managed_vz_resume_preflight(
+    state_dir: &Path,
+    next: &PurgeBinding,
+) -> io::Result<String> {
+    next.validate(&next.name, &next.generation)?;
+    let journal = LockedPurgeJournal::lock(state_dir, &next.name)?;
+    let scope = &journal.0;
+    verify_namespace_paths(state_dir, scope)?;
+    let (prior, pointer, bytes) = managed_resume_predecessor(scope, next)?;
+    require_fresh_vz_resume_attempt(scope, next)?;
+    let target = purge_guard::PurgeTarget {
+        name: &prior.name,
+        generation: &prior.generation,
+        attempt: Some(&prior.attempt_id),
+        owner: Some(&prior.owner_run_id),
+        disk_id: Some(&prior.disk_id),
+        flushed: true,
+    };
+    let before = purge_guard::snapshot_purge_stop(state_dir, &target)?;
+    let directory =
+        purge_guard::verified_scoped_slot(state_dir, &prior, &before, &scope.held_lock, true)?;
+    journal.confirm_vz_ctl_absent(directory, VzProgress::Fresh(directory))?;
+    let slot = open_directory_at(&scope.state_root, &scope.name)?;
+    if purge_history::private_directory(&slot)? != directory {
+        return Err(invalid_journal("managed VZ Resume slot changed"));
+    }
+    let overlay = open_at(&slot, c"overlay.img", libc::O_RDONLY, 0)?;
+    let overlay_id = managed_resume_overlay_identity(&overlay, directory.device)?;
+    let evidence = super::vz_completion::Evidence::open(scope, &prior, directory)?;
+    evidence.recheck(scope, &prior, directory)?;
+    verify_namespace_paths(state_dir, scope)?;
+    verify_named(&scope.scope, c"resume.json", &pointer, &bytes)?;
+    if purge_guard::verified_scoped_slot(state_dir, &prior, &before, &scope.held_lock, true)?
+        != directory
+    {
+        return Err(invalid_journal("managed VZ Resume slot changed"));
+    }
+    journal.confirm_vz_ctl_absent(directory, VzProgress::Fresh(directory))?;
+    let named_slot = open_directory_at(&scope.state_root, &scope.name)?;
+    let named_overlay = open_at(&named_slot, c"overlay.img", libc::O_RDONLY, 0)?;
+    if purge_history::private_directory(&named_slot)? != directory
+        || managed_resume_overlay_identity(&overlay, directory.device)? != overlay_id
+        || managed_resume_overlay_identity(&named_overlay, directory.device)? != overlay_id
+    {
+        return Err(invalid_journal("managed VZ Resume overlay changed"));
+    }
+    require_fresh_vz_resume_attempt(scope, next)?;
+    Ok(prior.attempt_id)
+}
+
+fn managed_resume_predecessor(
+    scope: &HistoryScope,
+    next: &PurgeBinding,
+) -> io::Result<(PurgeBinding, File, Vec<u8>)> {
+    scope.require_no_singleton()?;
+    purge_history::require_no_pending_in_locks(&scope.locks, &next.name)?;
+    for phase in [PurgePhase::Prepared, PurgePhase::Completed] {
+        if scope
+            .read_checkpoint(phase, &next.name, &next.generation)?
+            .is_some()
+        {
+            return Err(invalid_journal(
+                "managed VZ Resume cannot reuse a purging or retired generation",
+            ));
+        }
+    }
+    let pointer = open_at(&scope.scope, c"resume.json", libc::O_RDONLY, 0)?;
+    purge_history::private_file(&pointer)?;
+    let mut bytes = Vec::new();
+    (&pointer).take(4097).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > 4096 {
+        return Err(invalid_journal("managed VZ Resume pointer size is invalid"));
+    }
+    let reference: crate::ResumeReceiptRef =
+        serde_json::from_slice(&bytes).map_err(invalid_journal)?;
+    if reference.attempt_id == next.attempt_id {
+        return Err(invalid_journal(
+            "managed VZ Resume requires a fresh attempt",
+        ));
+    }
+    let prior = PurgeBinding {
+        attempt_id: reference.attempt_id,
+        ..next.clone()
+    };
+    prior.validate(&prior.name, &prior.generation)?;
+    Ok((prior, pointer, bytes))
+}
+
+fn managed_resume_overlay_identity(file: &File, device: u64) -> io::Result<DirectoryIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid takes no arguments.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.uid() != uid
+        || meta.dev() != device
+        || meta.ino() == 0
+        || meta.nlink() != 1
+        || meta.size() == 0
+        || meta.mode() & 0o022 != 0
+    {
+        return Err(invalid_journal(
+            "managed VZ Resume overlay is not an owned nonempty regular file",
+        ));
+    }
+    Ok(DirectoryIdentity {
+        device,
+        inode: meta.ino(),
+    })
+}
+
+fn require_fresh_vz_resume_attempt(scope: &HistoryScope, next: &PurgeBinding) -> io::Result<()> {
+    let absent = |parent: &File, leaf: &str| -> io::Result<()> {
+        let leaf = CString::new(leaf).map_err(invalid_journal)?;
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: parent is held, leaf is NUL-terminated, output is writable.
+        if unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                leaf.as_ptr(),
+                metadata.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+        {
+            return Err(invalid_journal(
+                "managed VZ Resume attempt already has evidence",
+            ));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
+        Ok(())
+    };
+    let leaf = format!("{}.json", next.attempt_id);
+    absent(&scope.scope, &leaf)?;
+    // Managed Resume never adopts coexisting generation-only/flat history.
+    absent(&scope.receipts, &format!("{}.json", next.name))?;
+    for (namespace, suffixes) in [
+        (c"terminals", &[".json"][..]),
+        (c"vz-stop", &[".intent.json", ".flush.json"][..]),
+    ] {
+        let namespace = open_directory_at(&scope.state_root, namespace)?;
+        absent(&namespace, &format!("{}.json", next.name))?;
+        let dir = open_directory_at(&namespace, &scope.name)?;
+        for candidate in [&namespace, &dir] {
+            if purge_history::private_directory(candidate)?.device != scope.context.root.device {
+                return Err(invalid_journal(
+                    "managed VZ Resume evidence crossed filesystem",
+                ));
+            }
+        }
+        for suffix in suffixes {
+            absent(&dir, &format!("{}{suffix}", next.attempt_id))?;
+        }
+    }
+    Ok(())
+}
+
+/// The only managed VZ purge command. It never invokes Stop or a provider.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn managed_vz_purge(
+    state_dir: &Path,
+    binding: &PurgeBinding,
+    flushed: bool,
+) -> io::Result<String> {
+    if !flushed {
+        return Err(invalid_journal(
+            "managed VZ purge requires --flush-guest and exact confirmed evidence",
+        ));
+    }
+    binding.validate(&binding.name, &binding.generation)?;
+    let journal = LockedPurgeJournal::lock(state_dir, &binding.name)?;
+    let progress = journal.vz_progress(state_dir, binding)?;
+    let directory = progress.directory();
+    journal.confirm_vz_ctl_absent(directory, progress)?;
+    let evidence = super::vz_completion::Evidence::open(&journal.0, binding, directory)?;
+    evidence.recheck(&journal.0, binding, directory)?;
+    let custody = VzCustody::Confirmed(&evidence);
+    match progress {
+        VzProgress::Fresh(_) => {
+            let target = purge_guard::PurgeTarget {
+                name: &binding.name,
+                generation: &binding.generation,
+                attempt: Some(&binding.attempt_id),
+                owner: Some(&binding.owner_run_id),
+                disk_id: Some(&binding.disk_id),
+                flushed: true,
+            };
+            let before = purge_guard::snapshot_purge_stop(state_dir, &target)?;
+            journal
+                .prepare_transaction_with_flush(state_dir, binding, &before, true, |file, _| {
+                    file.sync_all()
+                })?
+                .complete_bound(state_dir, custody)?;
+            journal.release_completed(state_dir, binding, custody)?;
+        }
+        VzProgress::Pending(_) => journal.continue_pending(state_dir, binding, true, custody)?,
+        VzProgress::Completed(_) => {}
+    }
+    journal.finish_vz_completion(state_dir, binding, directory, &evidence)
+}
+
+#[cfg(test)]
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) fn execute(
     state_dir: &Path,
@@ -377,25 +810,32 @@ pub(crate) fn execute(
     flushed: bool,
 ) -> io::Result<()> {
     let journal = LockedPurgeJournal::lock(state_dir, &binding.name)?;
+    let custody = VzCustody::SyntheticFixture;
     journal
         .prepare_transaction_with_flush(state_dir, binding, before, flushed, |file, _| {
             file.sync_all()
         })?
-        .complete(state_dir)?;
-    journal.release_completed(state_dir, binding)
+        .complete_bound(state_dir, custody)?;
+    journal.release_completed(state_dir, binding, custody)
 }
 
 // Re-exported by `purge_journal` toward the crate root; `pub(crate)` is the
 // narrowest visibility that spans that chain.
 #[allow(clippy::redundant_pub_crate)]
+#[cfg(test)]
 pub(crate) fn retry(state_dir: &Path, binding: &PurgeBinding, flushed: bool) -> io::Result<()> {
-    LockedPurgeJournal::lock(state_dir, &binding.name)?
-        .continue_pending(state_dir, binding, flushed)
+    LockedPurgeJournal::lock(state_dir, &binding.name)?.continue_pending(
+        state_dir,
+        binding,
+        flushed,
+        VzCustody::SyntheticFixture,
+    )
 }
 
 // Re-exported by `purge_journal` toward the crate root; `pub(crate)` is the
 // narrowest visibility that spans that chain.
 #[allow(clippy::redundant_pub_crate)]
+#[cfg(test)]
 pub(crate) fn acknowledge_completed(
     state_dir: &Path,
     binding: &PurgeBinding,

@@ -1,0 +1,81 @@
+name: Windows native host fixtures
+
+on:
+  push:
+    branches: [main, 'rc/**']
+  pull_request:
+    branches: [main, 'rc/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-native-fixtures:
+    name: Windows ${{ matrix.arch }} local fixtures (not Hyper-V)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            arch: X64
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            arch: ARM64
+            target: aarch64-pc-windows-msvc
+    env:
+      EXPECTED_RUNNER_ARCH: ${{ matrix.arch }}
+      EXPECTED_RUST_HOST: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install and verify the pinned native Rust toolchain
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ARCH -ne $env:EXPECTED_RUNNER_ARCH) {
+            throw "Expected a native $env:EXPECTED_RUNNER_ARCH runner, got $env:RUNNER_ARCH"
+          }
+          $pin = [regex]::Match((Get-Content rust-toolchain.toml -Raw), '(?m)^channel\s*=\s*"([^"]+)"\s*$')
+          if (!$pin.Success) {
+            throw 'No pinned Rust release in rust-toolchain.toml'
+          }
+          $toolchain = "$($pin.Groups[1].Value)-$env:EXPECTED_RUST_HOST"
+          rustup toolchain install "$toolchain" --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Native toolchain installation failed' }
+          $compiler = rustc "+$toolchain" -vV
+          if ($LASTEXITCODE -ne 0 -or $compiler -notcontains "host: $env:EXPECTED_RUST_HOST") {
+            throw "The Rust compiler did not report native host $env:EXPECTED_RUST_HOST"
+          }
+          "WINDOWS_TEST_TOOLCHAIN=$toolchain" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+      - name: Run native local fixtures and reject an empty or skipped suite
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          function Invoke-Fixtures {
+            param([string[]] $CargoArgs, [int] $Minimum)
+            $lines = @(& cargo "+$env:WINDOWS_TEST_TOOLCHAIN" @CargoArgs 2>&1 | ForEach-Object { "$_" })
+            $exit = $LASTEXITCODE
+            $lines | Add-Content -Path 'windows-native-fixtures.log' -Encoding utf8
+            $lines | Write-Output
+            $summary = [regex]::Matches(($lines -join [Environment]::NewLine), '(?m)^test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored;')
+            if ($exit -ne 0 -or $summary.Count -ne 1 -or [int]$summary[0].Groups[1].Value -lt $Minimum) {
+              throw "Fixture command failed or ran fewer than $Minimum tests"
+            }
+          }
+          Invoke-Fixtures -CargoArgs @('test', '--locked', '-p', 'vmicro', '--test', 'windows_cli_frontend', '--', '--test-threads=1') -Minimum 4
+          Invoke-Fixtures -CargoArgs @('test', '--locked', '-p', 'vmicro', '--bin', 'vmicro', 'hyperv::', '--', '--test-threads=1') -Minimum 15
+      - name: Upload local fixture output
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-native-fixtures-${{ matrix.arch }}
+          path: windows-native-fixtures.log
+          if-no-files-found: ignore
+          retention-days: 7

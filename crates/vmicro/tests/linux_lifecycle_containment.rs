@@ -1,0 +1,273 @@
+//! Public CLI regression for actual Linux runtime refusal without qualified host.
+#![cfg(target_os = "linux")]
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Stdio;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
+const REFUSAL: &str = "firecracker_runtime_refused";
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn create() -> std::io::Result<Self> {
+        let serial = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "vmicro-linux-containment-{}-{serial}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path)?;
+        // Malformed configuration is read-only and refuses before generic log
+        // or state creation; no provider call is reached.
+        std::fs::write(path.join("vmicro.toml"), b"not TOML [")?;
+        Ok(Self(path))
+    }
+
+    fn vmicro(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vmicro"));
+        command
+            .env("VMICRO_CONFIG", self.0.join("vmicro.toml"))
+            .env("VMICRO_STATE_DIR", self.0.join("state"))
+            .env("VMICRO_FC_BIN", "/unqualified/firecracker")
+            .env("VMICRO_VZ_HELPER", "/unqualified/vz-helper")
+            .current_dir(&self.0);
+        command
+    }
+
+    fn assert_refused(&self, args: &[&str]) -> std::io::Result<()> {
+        let output = self.vmicro().args(args).output()?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(REFUSAL),
+            "{args:?}: {output:?}"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn runtime_verbs_refuse_without_qualified_host_or_state_creation() {
+    let fixture = Fixture::create().unwrap();
+    for args in [
+        vec!["spawn"],
+        vec!["__firecracker-supervisor"],
+        vec!["stop", "--name", "example", "--flush-guest"],
+        vec!["purge", "--name", "example", "--generation", "aa"],
+        vec!["exec", "--name", "example", "--", "true"],
+        vec!["stats", "--name", "example"],
+        vec!["status", "--name", "example", "--read-only"],
+        vec!["copy-in", "--name", "example", "--src", "input"],
+        vec!["export-diff", "--name", "example", "--out", "output"],
+    ] {
+        fixture.assert_refused(&args).unwrap();
+    }
+    assert!(!fixture.0.join("state").exists());
+    assert!(!fixture.0.join("output").exists());
+}
+
+#[test]
+fn fully_bound_stop_and_purge_cannot_consume_existing_state() {
+    let fixture = Fixture::create().unwrap();
+    let slot = fixture.0.join("state/example");
+    std::fs::create_dir_all(&slot).unwrap();
+    std::fs::write(slot.join("instance.json"), b"state marker").unwrap();
+    std::fs::write(slot.join("provider.json"), b"provider marker").unwrap();
+
+    for verb in ["stop", "purge"] {
+        let mut args = vec![
+            verb,
+            "--name",
+            "example",
+            "--generation",
+            "22222222222222222222222222222222",
+            "--owner",
+            "p1111111111111111111111111111111111111111111111111111111111111111",
+            "--attempt",
+            "0123456789abcdef0123456789abcdef",
+            "--flush-guest",
+        ];
+        if verb == "purge" {
+            args.extend(["--disk-id", "33333333333333333333333333333333"]);
+        }
+        fixture.assert_refused(&args).unwrap();
+    }
+
+    assert_eq!(
+        std::fs::read(slot.join("instance.json")).unwrap(),
+        b"state marker"
+    );
+    assert_eq!(
+        std::fs::read(slot.join("provider.json")).unwrap(),
+        b"provider marker"
+    );
+    assert_eq!(
+        std::fs::read_dir(fixture.0.join("state")).unwrap().count(),
+        1
+    );
+}
+
+#[test]
+fn capabilities_make_no_positive_runtime_claims() {
+    let fixture = Fixture::create().unwrap();
+    let output = fixture.vmicro().arg("capabilities").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["delegated_spawn"], false);
+    assert_eq!(value["project_flush"], false);
+    assert_eq!(value["managed_firecracker_lifecycle_v2"], false);
+    assert_eq!(
+        value["managed_firecracker_lifecycle_implementation_v2"],
+        true
+    );
+    assert_eq!(
+        value["helpers"],
+        serde_json::json!({"process_identity":false,"disk_id":false,"intent":false})
+    );
+    assert_eq!(value["firecracker_host"]["status"], "unavailable");
+    assert!(!fixture.0.join("state").exists());
+}
+
+#[test]
+fn native_preflight_failure_never_creates_state_or_qualifies_runtime() -> std::io::Result<()> {
+    let fixture = Fixture::create()?;
+    std::fs::write(fixture.0.join("vmicro.toml"), b"")?;
+    let image = fixture.0.join("image");
+    std::fs::create_dir(&image)?;
+    std::fs::write(image.join("vmlinux"), b"kernel")?;
+    std::fs::write(image.join("rootfs.ext4"), b"image")?;
+    let attempt = "3".repeat(32);
+    let spec = serde_json::to_vec(&serde_json::json!({
+        "name":"example","intent":"create","cpu":1,"memory_mb":128,
+        "image":image,"image_digest":"sha256:92125516eb0df65f6641bb31804342c60f7b5c3edfc5996a72b024ef0e1a7b53",
+        "owner_run_id":format!("p{}", "1".repeat(64)),
+        "generation":"2".repeat(32),"attempt_id":attempt,"disk_id":attempt,
+        "vsock_socket":"/unused/rpc.sock","vsock_port_id":1024
+    })).map_err(std::io::Error::other)?;
+    let mut child = fixture
+        .vmicro()
+        .arg("native-preflight")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("missing preflight stdin"))?
+        .write_all(&spec)?;
+    let out = child.wait_with_output()?;
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(out.stdout, [] as [u8; 0]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("firecracker binary is missing"),
+        "{out:?}"
+    );
+    assert!(!fixture.0.join("state").exists());
+    fixture.assert_refused(&["spawn"])?;
+    let caps = fixture.vmicro().arg("capabilities").output()?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&caps.stdout).map_err(std::io::Error::other)?;
+    assert_eq!(value["managed_firecracker_lifecycle_v2"], false);
+    assert_eq!(
+        value["managed_firecracker_lifecycle_implementation_v2"],
+        true
+    );
+    assert!(!fixture.0.join("state").exists());
+    Ok(())
+}
+
+#[test]
+fn exact_existing_routes_do_not_require_launch_tools_or_create_namespace() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::create()?;
+    std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(fixture.0.join("vmicro.toml"), b"")?;
+    let owner = format!("p{}", "1".repeat(64));
+    let attempt = "2".repeat(32);
+    let generation = "3".repeat(32);
+    let disk = "4".repeat(32);
+    let mut args = vec![
+        "stop",
+        "--name",
+        "unknown",
+        "--owner",
+        &owner,
+        "--attempt",
+        &attempt,
+        "--generation",
+        &generation,
+        "--flush-guest",
+    ];
+    let stop = fixture.vmicro().args(&args).output()?;
+    assert_eq!(stop.status.code(), Some(1), "{stop:?}");
+    assert!(String::from_utf8_lossy(&stop.stderr).contains("stop:"));
+    args[0] = "purge";
+    args.extend(["--disk-id", &disk]);
+    let purge = fixture.vmicro().args(&args).output()?;
+    assert_eq!(purge.status.code(), Some(1), "{purge:?}");
+    assert!(String::from_utf8_lossy(&purge.stderr).contains("purge:"));
+    let status = fixture
+        .vmicro()
+        .args(["status", "--name", "unknown", "--read-only"])
+        .output()?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&status.stdout).map_err(std::io::Error::other)?;
+    // Only a supported private ext-family root may prove absence. Any
+    // other filesystem or custody error reports process_unknown instead.
+    assert!(matches!(
+        value["state"].as_str(),
+        Some("absent" | "process_unknown")
+    ));
+    assert!(!fixture.0.join("state").exists());
+    Ok(())
+}
+
+#[test]
+fn configured_but_unpinned_tools_never_execute_or_advertise_growth() -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::create()?;
+    std::fs::write(fixture.0.join("vmicro.toml"), b"")?;
+    let firecracker = fixture.0.join("firecracker");
+    let jailer = fixture.0.join("jailer");
+    for path in [&firecracker, &jailer] {
+        std::fs::write(
+            path,
+            b"#!/bin/sh
+printf 'unexpected' > executed-tool
+printf '1.19.0\n'
+",
+        )?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let mut command = fixture.vmicro();
+    command
+        .env("VMICRO_FC_BIN", &firecracker)
+        .env("VMICRO_FC_JAILER", &jailer)
+        .env("VMICRO_FC_SHA256", "0".repeat(64));
+    let output = command.arg("capabilities").output()?;
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(std::io::Error::other)?;
+    assert_eq!(value["managed_firecracker_lifecycle_v2"], false);
+    assert_eq!(
+        value["managed_firecracker_lifecycle_implementation_v2"],
+        true
+    );
+    assert_eq!(value["firecracker_host"]["status"], "unavailable");
+    assert!(!fixture.0.join("executed-tool").exists());
+    assert!(!fixture.0.join("state").exists());
+    Ok(())
+}

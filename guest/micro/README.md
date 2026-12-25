@@ -120,11 +120,14 @@ loop ended — the agent logs one line (`vmagent: <transport> ended
 (<reason>); PID 1 stays up, the host decides`) and parks in a one-second
 sleep loop: a PID-1 agent ends only through its SIGTERM handler, and the
 host's readiness timeout decides when the VM goes away. The PID-1 mounts
-also set one image requirement: on a read-only rootfs the empty
-directories `/dev`, `/proc`, `/sys` and `/workspace` must exist in the
-image, because the agent mounts devtmpfs, proc and sys itself and cannot
-create mount points it cannot write to, and it creates `/workspace` the
-same way before mounting the `/dev/vdb` workspace disk.
+also set an image requirement: `/dev`, `/proc`, `/sys`, `/run`, `/tmp`
+and `/workspace` must already be ordinary root-owned directories. The
+builder verifies them inside the unmounted ext4 image before hashing it;
+it creates missing directories, refuses foreign inodes, and requires
+mode 0755 except for sticky `/tmp` (1777). A read-only rootfs cannot create
+a missing `/workspace`, so the writable `/dev/vdb` disk would not mount.
+The builder checks the completed image with `e2fsck -fn` without changing
+its read-only root policy.
 
 It has no network interface or network configuration, and the image provides
 no shell login or shell access. COPY_IN creates `/workspace` on first use;

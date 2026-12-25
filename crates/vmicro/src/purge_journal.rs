@@ -319,6 +319,9 @@ impl LockedPurgeJournal {
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod vz_completion;
+
 #[cfg(target_os = "macos")]
 mod transaction;
 
@@ -327,6 +330,10 @@ mod transaction;
 // `clippy::redundant_pub_crate` cannot model that use.
 #[allow(clippy::redundant_pub_crate)]
 pub(super) use transaction::{
-    acknowledge_completed, execute, recreation_evidence,
-    retirement_record_under_held_lifecycle_lock, retry,
+    managed_vz_purge, managed_vz_resume_preflight, recreation_evidence,
+    retirement_record_under_held_lifecycle_lock,
 };
+
+#[cfg(all(test, target_os = "macos"))]
+#[allow(clippy::redundant_pub_crate)] // storage-only fixture import from crate root
+pub(crate) use transaction::execute;

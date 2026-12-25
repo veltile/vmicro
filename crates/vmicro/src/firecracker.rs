@@ -7,9 +7,8 @@
 //! ([`jail_privilege_decision`]): root passes; anyone else needs ALL of
 //! `CAP_SYS_CHROOT`, `CAP_SETUID`, `CAP_SETGID`, and `CAP_KILL`, plus
 //! `CAP_CHOWN` when the configured `fc_uid` differs from the caller. The
-//! capability path follows from what the jailer and the provider do —
-//! `chroot(2)`, the uid/gid drop, and stopping a failed VMM that may run
-//! as another uid; only the root path has been exercised live. The jailer
+//! capability path follows from what the jailer and the provider do;
+//! historical live checks only exercised the root path. The jailer
 //! creates the jail's `dev/kvm` device node itself (it exits before
 //! daemonizing when the node already exists), so the provider never
 //! creates it and only verifies it — once the API socket proves the
@@ -18,15 +17,14 @@
 //! ([`jail_kvm_verdict`]). An unprivileged caller without these
 //! capabilities is refused with a typed error before any effect — never a
 //! silent fallback — and an unreadable capability mask counts as no
-//! capability. `mkfs.ext4` and `/usr/bin/id` must be installed, and the
+//! capability. `mkfs.ext4` must be installed, and the
 //! VMM identity (`fc_uid`/`fc_group`, default 1000) needs read and write
 //! access to KVM through the jail's device node.
 //!
-//! The jailer daemonizes without a `--stdio-path`: no released jailer
-//! accepts that argument (jailer v1.19.0, the newest release, exits on
-//! it), so the daemonize sends the VMM's own stdio to `/dev/null` and
-//! the guest console is NOT captured. Only the jailer's own preflight
-//! stderr survives, as `jailer.log` in the attempt directory.
+//! The supervised jailer does not daemonize. It must exec Firecracker
+//! as the direct child whose real exit status the supervisor records.
+//! Stdout (including the guest console) is not captured; the child stderr
+//! is held in `jailer.log` in the attempt directory.
 
 //! Bin-crate note: this module's items are consumed across the crate-root
 //! boundary (`main.rs`, and the integration-test `#[path]` includes) in a
@@ -42,6 +40,43 @@
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Child;
+
+#[cfg(target_os = "linux")]
+#[path = "firecracker/preflight.rs"]
+mod preflight;
+#[cfg(target_os = "linux")]
+#[allow(
+    unused_imports,
+    reason = "Standalone provider fixtures do not consume the CLI preflight"
+)]
+pub(super) use preflight::{
+    HostPaths, HostPreflight, LaunchPreflight, PreflightPaths, preflight_host, preflight_launch,
+};
+
+#[cfg(target_os = "linux")]
+#[path = "firecracker/held_peer.rs"]
+mod held_peer;
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "Direct reaper primitive stays closed pending persistent supervisor handoff"
+)]
+#[path = "firecracker/supervisor.rs"]
+mod supervisor;
+#[cfg(target_os = "linux")]
+pub(super) use held_peer::ObservedProviderExit;
+#[cfg(all(target_os = "linux", test))]
+#[allow(
+    unused_imports,
+    reason = "Standalone provider fixture target does not include journal tests"
+)]
+pub(super) use supervisor::fixture_observation;
+#[cfg(target_os = "linux")]
+#[allow(
+    unused_imports,
+    reason = "Child observation is consumed by the private qualified terminal journal"
+)]
+pub(super) use supervisor::{BoundChild, ChildExit, WaitOutcome};
 
 #[cfg(unix)]
 const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -89,11 +124,13 @@ pub(super) fn parse_version_output(output: &str) -> Option<String> {
         .map(|word| word.trim_start_matches('v').to_owned())
 }
 
-/// The kvm fact behind the `disk_id` capability: the host's `/dev/kvm`
+/// Necessary-only fixture for a KVM device probe; not runtime qualification.
+/// The host's `/dev/kvm`
 /// must be a CHARACTER DEVICE (never a regular file — the live run proved
 /// a regular-file stand-in still answers the open) AND the real open for
 /// read and write must succeed — the same probe the spawn path's
 /// `kvm_available` uses. Pure and table-tested.
+#[cfg(test)]
 pub(super) const fn kvm_accessible_from_probe(
     is_character_device: bool,
     read_write_open_succeeded: bool,
@@ -292,13 +329,14 @@ pub(super) fn firecracker_layout(
 /// directory already exists refuses before any staging effect.
 #[cfg(unix)]
 fn refuse_existing_jail(attempt_dir: &Path) -> Result<(), String> {
-    if std::fs::symlink_metadata(attempt_dir).is_ok() {
-        return Err(format!(
+    match std::fs::symlink_metadata(attempt_dir) {
+        Ok(_) => Err(format!(
             "firecracker_jail_already_exists: {}",
             attempt_dir.display()
-        ));
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot inspect proposed Firecracker jail: {error}")),
     }
-    Ok(())
 }
 
 /// The provider footprint of one Firecracker instance, self-describing in
@@ -437,6 +475,8 @@ impl ProviderArtifacts {
 /// so a manifest this function wrote always parses.
 #[cfg(unix)]
 fn write_provider_manifest(path: &Path, jails: &[String], workspace: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     if jails.is_empty() {
         return Err("invalid provider.json: jails must be a non-empty list".into());
     }
@@ -449,7 +489,16 @@ fn write_provider_manifest(path: &Path, jails: &[String], workspace: &str) -> Re
         "workspace": workspace,
     });
     let bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
-    std::fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
 /// The jail entries a RESUME writes before its jailer starts: the
@@ -562,15 +611,17 @@ pub(super) fn create_workspace_disk(
 /// `mkfs.ext4` on the freshly created disk file and turn a non-zero exit
 /// into the typed workspace failure. Pure glue over the tool call; the
 /// spawn path passes it per attempt so the tool path stays configurable.
+#[cfg(target_os = "linux")]
 fn format_workspace_disk(mkfs: &Path, path: &Path) -> Result<(), String> {
-    use std::process::Command;
-    let out = Command::new(mkfs)
-        .args(["-F", path.to_str().ok_or("workspace path is not UTF-8")?])
-        .output()
-        .map_err(|e| format!("cannot run mkfs.ext4: {e}"))?;
-    if !out.status.success() {
-        return Err("workspace-format-failed: mkfs.ext4 failed".into());
-    }
+    let mut command = std::process::Command::new(mkfs);
+    command.args([
+        "-t",
+        "ext4",
+        "-F",
+        path.to_str().ok_or("workspace path is not UTF-8")?,
+    ]);
+    preflight::capture_owned_tool(&mut command, std::time::Duration::from_secs(60))
+        .map_err(|error| format!("workspace-format-failed: {error}"))?;
     Ok(())
 }
 
@@ -723,7 +774,7 @@ pub(super) struct PeerCred {
 }
 
 /// The pure VMM-identity decision behind the Linux
-/// `proc_identity::resolve_vmm_identity`: the peer credentials of a
+/// `held_peer::HeldProvider`: the peer credentials of a
 /// fresh connection to the API socket, the process's `/proc/<pid>/stat`
 /// start token, and the directory identity of its `/proc/<pid>/root`
 /// against the canonical jail root's must ALL hold, or nothing is
@@ -868,7 +919,7 @@ mod proc_identity {
     /// only; this is the only code that touches the Linux-only
     /// `libc::ucred`, so the musl cross-check is its compile.
     #[cfg(target_os = "linux")]
-    fn peer_credentials(
+    pub(super) fn peer_credentials(
         stream: &std::os::unix::net::UnixStream,
     ) -> std::io::Result<super::PeerCred> {
         use std::os::fd::AsRawFd;
@@ -895,122 +946,18 @@ mod proc_identity {
         {
             return Err(std::io::Error::last_os_error());
         }
-        // The kernel never reports a negative pid; a wrapped negative
-        // would fail closed at the /proc cross-checks below.
+        if length as usize != size_of::<libc::ucred>() || credentials.pid <= 1 {
+            return Err(std::io::Error::other("invalid provider peer credentials"));
+        }
         Ok(super::PeerCred {
-            pid: u32::try_from(credentials.pid).unwrap_or(u32::MAX),
+            pid: u32::try_from(credentials.pid).map_err(std::io::Error::other)?,
             uid: credentials.uid,
             gid: credentials.gid,
         })
     }
-
-    /// Resolve the VMM identity behind `api_socket`: connect (a dedicated
-    /// short connection — the API sockets tolerate them), read the peer
-    /// credentials, and prove the identity with [`super::identity_verdict`]
-    /// (jail identity, `/proc` start token, `/proc/<pid>/root` directory
-    /// identity against the canonical jail root's). The probe retries
-    /// until `deadline` because a listener seen by the probe may still be
-    /// closing; a VERDICT failure returns at once — a mismatching uid or
-    /// gid, a missing start token or a root outside the jail never heals.
-    /// Every failure is the typed `firecracker-vmm-identity-unknown:
-    /// <reason>`: spawn fails closed instead of recording a guess.
-    #[cfg(target_os = "linux")]
-    // Re-exported by `firecracker` toward the crate root; `pub(crate)` is
-    // the narrowest visibility that spans that chain (Linux-only path).
-    #[allow(clippy::redundant_pub_crate)]
-    pub(crate) fn resolve_vmm_identity(
-        api_socket: &Path,
-        jail_root: &Path,
-        fc_uid: u32,
-        fc_group: u32,
-        deadline: std::time::Instant,
-    ) -> Result<super::VmmIdentity, String> {
-        use std::os::unix::net::UnixStream;
-        let canonical_jail_root = super::canonical_jail_root(std::fs::canonicalize(jail_root))
-            .map_err(|_| {
-                "firecracker-vmm-identity-unknown: the jail root could not be canonicalized"
-                    .to_string()
-            })?;
-        // The jail root's directory id is read ONCE from the canonical
-        // path: the third identity cross-check compares directory ids
-        // and never path strings, because the jailer-launched VMM's
-        // `/proc/<pid>/root` readlinks as `/` on this lab's kernel
-        // (r3l4 boots 2/2b/2c) while the directory it resolves to IS
-        // the jail root (same dev and inode).
-        let jail_root_id = super::directory_id(&canonical_jail_root).map_err(|_| {
-            "firecracker-vmm-identity-unknown: the jail root could not be stat-ed".to_string()
-        })?;
-        let mut last = "the credential probe never completed".to_string();
-        while std::time::Instant::now() < deadline {
-            let peer = match UnixStream::connect(api_socket) {
-                Err(error) => Err(error),
-                Ok(stream) => peer_credentials(&stream),
-            };
-            let credentials = match peer {
-                Err(error) => {
-                    last = error.to_string();
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    continue;
-                }
-                Ok(credentials) => credentials,
-            };
-            let start_ticks = std::fs::read_to_string(format!("/proc/{}/stat", credentials.pid))
-                .ok()
-                .and_then(|stat| super::start_ticks_from_stat(&stat));
-            // Ids and not the readlink string: the link of a
-            // jailer-launched VMM renders `/` here, so a string
-            // comparison could never hold (see [`classify_root`]).
-            let root = super::classify_root(super::proc_root_id(credentials.pid), jail_root_id);
-            return super::identity_verdict(Ok(credentials), start_ticks, root, fc_uid, fc_group)
-                .map_err(|reason| format!("firecracker-vmm-identity-unknown: {reason}"));
-        }
-        Err(format!("firecracker-vmm-identity-unknown: {last}"))
-    }
-
-    /// Best-effort cleanup after a failed spawn: SIGKILL the identified VMM
-    /// and poll for its death. Signal delivery is not death; the poll is.
-    /// The death check mirrors `crate::process_confirmed_dead` (ESRCH or a
-    /// zombie state) locally so this module also compiles inside the
-    /// fixture-test crate, which has no binary-crate items.
-    #[cfg(target_os = "linux")]
-    // Re-exported by `firecracker` toward the crate root; `pub(crate)` is
-    // the narrowest visibility that spans that chain (Linux-only path).
-    #[allow(clippy::redundant_pub_crate)]
-    pub(crate) fn terminate_vmm(pid: u32) -> bool {
-        fn confirmed_dead(pid: i32) -> bool {
-            // SAFETY: kill takes a pid and a signal number.
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            }
-            std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .ok()
-                .and_then(|stat| super::process_state_from_stat(&stat))
-                .is_some_and(|state| state == 'Z')
-        }
-        // A value above i32::MAX is not a Linux pid (the kernel pid space is
-        // i32); it can never be signalled, so the termination fails closed
-        // instead of wrapping the value.
-        let Ok(pid) = i32::try_from(pid) else {
-            return false;
-        };
-        // SAFETY: kill takes a pid and a signal number.
-        if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-            return false;
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            if confirmed_dead(pid) {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        confirmed_dead(pid)
-    }
 }
 #[cfg(any(target_os = "linux", test))]
 pub(super) use proc_identity::probe_api_socket;
-#[cfg(target_os = "linux")]
-pub(super) use proc_identity::{resolve_vmm_identity, terminate_vmm};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn config_json(
@@ -1056,7 +1003,7 @@ pub(super) fn guest_boot_args(arch: &str) -> Result<&'static str, &'static str> 
 /// asset paths are jail-relative (the VMM is chrooted to the jail root):
 /// the staged `./vmlinux`, `./rootfs.ext4`, and `./workspace.img`, and the
 /// vsock endpoint `/run/vsock.sock` inside the jail.
-#[cfg(unix)]
+#[cfg(test)]
 pub(super) fn configure_and_start(
     api_socket: &Path,
     spec: &SpawnSpec,
@@ -1066,6 +1013,17 @@ pub(super) fn configure_and_start(
     use std::os::unix::net::UnixStream;
     let mut stream = UnixStream::connect(api_socket)
         .map_err(|e| format!("cannot connect Firecracker API: {e}"))?;
+    configure_with(spec, boot_args, cid, |path, request| {
+        api_call(&mut stream, path, request)
+    })
+}
+
+fn configure_with(
+    spec: &SpawnSpec,
+    boot_args: &str,
+    cid: u32,
+    mut request: impl FnMut(&str, &ApiRequest<'_>) -> Result<ApiResponse, String>,
+) -> Result<(), String> {
     for (path, body) in [
         (
             "/boot-source",
@@ -1086,7 +1044,7 @@ pub(super) fn configure_and_start(
             serde_json::json!({"action_type":"InstanceStart"}),
         ),
     ] {
-        api_call(&mut stream, path, &ApiRequest::Put(&body))?;
+        request(path, &ApiRequest::Put(&body))?;
     }
     Ok(())
 }
@@ -1199,6 +1157,41 @@ fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> Vec<
         "--api-sock".into(),
         JAIL_API_SOCK.into(),
     ]
+}
+
+/// Provider-independent held staging authorization. The production
+/// implementation can only be constructed from a durable launch intent.
+#[cfg(target_os = "linux")]
+pub(super) trait DirectLaunchGuard {
+    fn verify_effect_scope(&self, state: &Path, jail_id: &str) -> std::io::Result<()>;
+    fn prepare_effect_jail(&self, state: &Path, jail_id: &str) -> std::io::Result<()>;
+    fn stage_effect_assets(&self) -> std::io::Result<()>;
+    fn verify_effect_assets(&self) -> std::io::Result<()>;
+    fn open_supervised_jailer_log(
+        &self,
+        state: &Path,
+        jail_id: &str,
+        firecracker: &Path,
+    ) -> std::io::Result<std::fs::File>;
+}
+
+/// Arguments for the next direct-child supervisor route. Unlike the legacy
+/// detached launch, the jailer must exec the provider as the same child.
+#[cfg(target_os = "linux")]
+struct SupervisedJailer<'a> {
+    name: &'a str,
+    fc: &'a Path,
+    state: &'a Path,
+    uid: u32,
+    gid: u32,
+    executable: &'a Path,
+}
+
+#[cfg(target_os = "linux")]
+fn supervised_jailer_argv(name: &str, fc: &Path, state: &Path, uid: u32, gid: u32) -> Vec<String> {
+    let mut args = jailer_argv(name, fc, state, uid, gid);
+    args.retain(|arg| arg != "--daemonize");
+    args
 }
 
 /// The kernel capability bits this provider's privilege model needs.
@@ -1431,14 +1424,65 @@ pub(super) fn prepare_jail_skeleton(layout: &FirecrackerLayout) -> Result<(), St
 /// jail that could never boot.
 #[cfg(target_os = "linux")]
 fn kvm_available() -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
     let table = std::fs::read_to_string("/proc/misc")
         .map_err(|error| format!("cannot read /proc/misc: {error}"))?;
-    kvm_minor_from_proc_misc(&table).ok_or_else(|| "no kvm device in /proc/misc".to_string())?;
-    std::fs::OpenOptions::new()
+    let minor = kvm_minor_from_proc_misc(&table)
+        .ok_or_else(|| "no kvm device in /proc/misc".to_string())?;
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open("/dev/kvm")
         .map_err(|error| format!("cannot open /dev/kvm: {error}"))?;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    require_kvm_device(meta.file_type().is_char_device(), meta.rdev(), minor)?;
+    query_kvm_api(file.as_raw_fd(), kvm_ioctl)
+}
+
+#[cfg(target_os = "linux")]
+fn kvm_ioctl(
+    fd: std::os::fd::RawFd,
+    request: u16,
+    argument: libc::c_ulong,
+) -> std::io::Result<i32> {
+    // SAFETY: the caller retains a live device fd, and this no-pointer ioctl
+    // passes an explicit integer third argument required by Linux KVM.
+    let result = unsafe { libc::ioctl(fd, request.into(), argument) };
+    if result == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(result)
+}
+
+#[cfg(target_os = "linux")]
+fn query_kvm_api(
+    fd: std::os::fd::RawFd,
+    invoke: impl FnOnce(std::os::fd::RawFd, u16, libc::c_ulong) -> std::io::Result<i32>,
+) -> Result<(), String> {
+    // KVM_GET_API_VERSION = _IO(KVMIO=0xAE, 0x00). The kernel requires
+    // a zero raw argument, not an omitted C variadic argument.
+    let version = invoke(fd, 0xAE00, 0)
+        .map_err(|error| format!("KVM_GET_API_VERSION ioctl failed: {error}"))?;
+    require_kvm_api(version)
+}
+
+#[cfg(target_os = "linux")]
+fn require_kvm_device(character: bool, rdev: u64, minor: u32) -> Result<(), String> {
+    if !character || rdev != libc::makedev(10, minor) {
+        return Err("/dev/kvm is not the kernel-advertised misc character device".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn require_kvm_api(version: i32) -> Result<(), String> {
+    if version != 12 {
+        return Err(format!(
+            "KVM_GET_API_VERSION must return 12; observed {version}"
+        ));
+    }
     Ok(())
 }
 
@@ -1802,7 +1846,7 @@ pub(super) fn allocate_cid(used: impl IntoIterator<Item = u32>) -> u32 {
 /// predate persisted CIDs, so a fresh allocation never collides with a
 /// still-running legacy VM. An unreadable or invalid record refuses the
 /// scan — a hidden collision is never acceptable.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(unix, test))]
 pub(super) fn scan_used_vsock_cids(
     state: &Path,
 ) -> Result<std::collections::BTreeSet<u32>, String> {
@@ -1879,24 +1923,63 @@ pub(super) fn resolve_launch_tools(
     })
 }
 
-/// The outcome of one successful Firecracker spawn: the long-lived VMM
-/// process identity plus the guest control socket for this attempt, and
-/// everything the supervisor's failure guard needs to stop and remove
-/// the attempt when a LATER supervisor step — the instance directory,
-/// the record write, the identity re-verification — fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SpawnedVmm {
+/// Durable projection of the same-stream kernel process witness. This
+/// projection alone cannot authorize an effect.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProviderLifetime {
     pub pid: u32,
-    pub proc_start: u64,
+    pub birth: u64,
+    pub pidfs_device: u64,
+    pub pidfs_inode: u64,
+}
+
+/// A prepared VMM and retained proof for the same provider process.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(super) struct SpawnedVmm {
     pub vsock_socket: PathBuf,
-    /// This attempt's jail directory (`<state>/<exec>/<jail id>`).
-    pub attempt_dir: PathBuf,
-    /// `<attempt_dir>/root`: what the /proc sweep matches against.
-    pub jail_root: PathBuf,
-    /// What this spawn created (the `create`-only files plus the attempt
-    /// directory for a `create`; the attempt directory alone for a
-    /// `resume`).
-    pub created: CreatedArtifacts,
+    held: held_peer::HeldProvider,
+    reaper: Option<BoundChild>,
+}
+
+#[cfg(target_os = "linux")]
+impl SpawnedVmm {
+    pub(super) fn provider_witness(&self) -> Result<ProviderLifetime, String> {
+        self.held.witness()
+    }
+
+    pub(super) fn reattach(
+        layout: &FirecrackerLayout,
+        uid: u32,
+        gid: u32,
+        expected: ProviderLifetime,
+    ) -> Result<Self, String> {
+        let held = held_peer::HeldProvider::open(&layout.api_socket, &layout.jail_root, uid, gid)?;
+        if held.witness()? != expected {
+            return Err("HOLD: provider behind the API does not match the committed launch".into());
+        }
+        Ok(Self {
+            vsock_socket: layout.vsock_socket.clone(),
+            held,
+            reaper: None,
+        })
+    }
+
+    pub(super) fn take_reaper(&mut self) -> Result<BoundChild, String> {
+        self.reaper
+            .take()
+            .ok_or_else(|| "HOLD: provider has no directly owned parent".into())
+    }
+
+    pub(super) fn observe_guest_poweroff(
+        self,
+        expected: ProviderLifetime,
+        deadline: std::time::Instant,
+    ) -> Result<ObservedProviderExit, String> {
+        self.held.observe_guest_poweroff(expected, deadline)
+    }
 }
 
 /// What one spawn attempt created so far. The failure guard removes
@@ -2265,8 +2348,7 @@ fn classify_proc_roots(jail: DirectoryId) -> std::io::Result<(Vec<u32>, Option<u
 /// the stop receipts): a jail root that cannot be stat-ed and an
 /// unreadable /proc are errors here; pids whose root cannot be stat-ed
 /// are invisible here — never an empty jail on that account alone. The
-/// spawn guard's sweep ([`sweep_jail`]) fails closed on unreadable roots
-/// instead.
+/// This legacy observation alone is not authority to remove a jail.
 #[cfg(target_os = "linux")]
 fn pids_chrooted_into(jail_root_canonical: &Path) -> std::io::Result<Vec<u32>> {
     Ok(classify_proc_roots(directory_id(jail_root_canonical)?)?.0)
@@ -2306,16 +2388,13 @@ const fn sweep_pass_verdict(
     None
 }
 
-/// The sweep's final verdict, pure and table-tested (`sweep_jail`'s
-/// single producer call): when the caller's euid is NOT 0, an `Empty`
+/// Historical sweep reasoning retained for the fixture model: when
+/// the caller's euid is NOT 0, an `Empty`
 /// pass proves nothing — with a `hidepid` /proc mount other users'
 /// processes are invisible rather than unreadable, so the empty listing
 /// is downgraded to [`SweepVerdict::Undetermined`] carrying
 /// [`KeepReason::Invisible`] and no pid. Root keeps the pass verdict.
-/// This is the single verdict producer, so the failure guard, the
-/// supervisor guard and the resume retirement all fail closed the same
-/// way; availability cost for a non-root caller whose VMM runs as its
-/// own uid is accepted (a conservative keep).
+/// The observation does not perform a signal or grant removal authority.
 const fn sweep_final_verdict(euid: u32, pass: SweepVerdict) -> SweepVerdict {
     if euid == 0 {
         return pass;
@@ -2329,211 +2408,11 @@ const fn sweep_final_verdict(euid: u32, pass: SweepVerdict) -> SweepVerdict {
     }
 }
 
-/// Stop everything chrooted into THIS jail: SIGKILL what the scans
-/// identify, wait at most 2 s, and re-read until the deadline. The
-/// verdict fails CLOSED: a process that cannot be read (an unprivileged
-/// caller among other users' processes) or signalled makes the sweep
-/// [`SweepVerdict::Undetermined`], naming the first such pid; a jail
-/// root that cannot be canonicalized or stat-ed, or an unreadable
-/// /proc, makes the whole sweep Undetermined; and a NON-ROOT caller
-/// never gets an `Empty` pass ([`sweep_final_verdict`] — under hidepid
-/// other users' processes are invisible). Consequence: a non-root
-/// caller never has a failed spawn's (or a retiring jail's) artifacts
-/// removed once a jailer may have started; root is unaffected.
+/// Spawn failures retain the attempt for reconciliation. A path, a numeric
+/// process ID, or an empty /proc listing is not authority to stop or remove it.
 #[cfg(target_os = "linux")]
-fn sweep_jail(jail_root: &Path) -> SweepVerdict {
-    let canonical = match canonical_jail_root(std::fs::canonicalize(jail_root)) {
-        Ok(canonical) => canonical,
-        Err(verdict) => return verdict,
-    };
-    // The jail root's directory id is read ONCE per sweep, next to the
-    // canonicalization: the passes compare ids and never path strings,
-    // because the jailer-launched VMM's `/proc/<pid>/root` readlinks as
-    // `/` on this lab's kernel (r3l4 boots 2/2b/2c) while its root
-    // directory IS this jail — the string comparison classified every
-    // live jail "Empty" and the guard removed the attempt directory
-    // underneath the running VMM. A root that cannot be stat-ed proves
-    // nothing, so the whole sweep is Undetermined.
-    let Ok(jail) = directory_id(&canonical) else {
-        return SweepVerdict::Undetermined {
-            pid: None,
-            reason: KeepReason::Unreadable,
-        };
-    };
-    // The euid is read ONCE per sweep: every pass judges with the same
-    // caller identity.
-    let euid = caller_euid();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        let Ok((residents, first_unreadable)) = classify_proc_roots(jail) else {
-            return SweepVerdict::Undetermined {
-                pid: None,
-                reason: KeepReason::Unreadable,
-            };
-        };
-        for pid in &residents {
-            // A value above i32::MAX is not a Linux pid (the kernel pid
-            // space is i32); such an entry can never be signalled and is
-            // skipped instead of wrapping the value.
-            let Ok(pid) = i32::try_from(*pid) else {
-                continue;
-            };
-            // SAFETY: kill takes a pid and a signal number.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-        if let Some(pass) = sweep_pass_verdict(&residents, first_unreadable) {
-            return sweep_final_verdict(euid, pass);
-        }
-        if std::time::Instant::now() >= deadline {
-            return SweepVerdict::Occupied {
-                pid: residents.first().copied(),
-            };
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
-
-/// A verified resume retires the PREVIOUS attempts' jails named in the
-/// manifest written before the jailer started: the same parse/validate
-/// and sweep rules as a purge apply, and each jail different from this
-/// attempt's is removed only when the sweep proves it empty. One whose
-/// retirement does not complete — still live, or its removal failed —
-/// STAYS NAMED in the final manifest, so a later purge still sees it.
-/// The manifest is rewritten with the final form only after every
-/// retirement attempt; every failure is reported on stderr, never fatal.
-// CLI console contract: this function writes the pinned stderr protocol lines.
-// Structural debt (r18-p1b inventory): the signature mirrors the manifest retirement inputs; reshaping deferred to a dedicated brief.
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::print_stderr)]
-#[cfg(target_os = "linux")]
-fn retire_previous_jails(
-    manifest_path: &Path,
-    state: &Path,
-    name: &str,
-    exec: &str,
-    jail_id: &str,
-    workspace: &str,
-) {
-    let this_jail = format!("{exec}/{jail_id}");
-    let previous = std::fs::read(manifest_path)
-        .ok()
-        .and_then(|bytes| ProviderArtifacts::parse(&bytes, state, name).ok());
-    let Some(previous) = previous else {
-        // No parseable previous footprint: nothing to retire.
-        if let Err(error) = write_provider_manifest(manifest_path, &[this_jail], workspace) {
-            eprintln!("spawn: cannot update the provider manifest: {error}");
-        }
-        return;
-    };
-    let mut unretired = Vec::new();
-    for jail in &previous.jails {
-        if *jail == this_jail {
-            continue; // the same jail: nothing to retire
-        }
-        let jail_dir = state.join(jail);
-        match sweep_jail(&jail_dir.join("root")) {
-            SweepVerdict::Empty => {
-                if let Err(error) = std::fs::remove_dir_all(&jail_dir) {
-                    eprintln!(
-                        "spawn: the previous jail {} could not be removed: {error}",
-                        jail_dir.display()
-                    );
-                    unretired.push(jail.clone());
-                }
-            }
-            SweepVerdict::Occupied { pid } => {
-                eprintln!(
-                    "spawn: the previous jail {} was kept: {}",
-                    jail_dir.display(),
-                    kept_jail_reason_text(pid, KeepReason::Unreadable)
-                );
-                unretired.push(jail.clone());
-            }
-            SweepVerdict::Undetermined { pid, reason } => {
-                eprintln!(
-                    "spawn: the previous jail {} was kept: {}",
-                    jail_dir.display(),
-                    kept_jail_reason_text(pid, reason)
-                );
-                unretired.push(jail.clone());
-            }
-        }
-    }
-    let final_jails = retired_manifest_entries(this_jail, unretired);
-    if let Err(error) = write_provider_manifest(manifest_path, &final_jails, workspace) {
-        eprintln!("spawn: cannot update the provider manifest: {error}");
-    }
-}
-
-/// The failure guard for a spawn that has already created its attempt
-/// directory: stop everything the jailer may have left chrooted into this
-/// jail, then remove exactly what this spawn created so the SAME command
-/// can be retried. The remove-or-keep decision is the pure
-/// [`guard_verdict`]: when the jail cannot be proven empty, nothing is
-/// removed and the error names the blocking pid (or "an unreadable
-/// process"). A non-root caller never gets a removal once the jailer was
-/// started ([`sweep_final_verdict`]: other users' processes may be
-/// unreadable or invisible under hidepid; root is unaffected) — the jail
-/// stays and the error names the pid or the non-root reason. Removal
-/// failures are ignored but NAMED in the error text.
-// Structural debt (r18-p1b inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
-#[allow(clippy::too_many_arguments)]
-#[cfg(target_os = "linux")]
-fn failed_spawn_guard(
-    intent: &str,
-    created: &CreatedArtifacts,
-    layout: &FirecrackerLayout,
-    jailer_started: bool,
-    uid: u32,
-    gid: u32,
-    mut error: String,
-) -> String {
-    use std::fmt::Write as _;
-    let mut blocking_pid = None;
-    let sweep = if jailer_started {
-        // When the API socket already answers, the identified VMM goes
-        // first: the peer credentials prove which process it is, and a
-        // signed signal beats a blind sweep.
-        let api_socket = &layout.api_socket;
-        if probe_api_socket(api_socket) == ApiProbe::Answering {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            if let Ok(identity) =
-                resolve_vmm_identity(api_socket, &layout.jail_root, uid, gid, deadline)
-                && !terminate_vmm(identity.pid)
-            {
-                blocking_pid = Some(identity.pid);
-            }
-        }
-        // Then ALWAYS sweep /proc: the attempt directory was created
-        // exclusively moments ago, so any process chrooted into it is
-        // this spawn's. When the sweep cannot name a pid but the socket
-        // terminate already named one, that pid is the error's name (the
-        // reason is kept — a non-root caller keeps the non-root reason).
-        let verdict = sweep_jail(&layout.jail_root);
-        Some(match verdict {
-            SweepVerdict::Undetermined { pid: None, reason } => SweepVerdict::Undetermined {
-                pid: blocking_pid,
-                reason,
-            },
-            other => other,
-        })
-    } else {
-        None
-    };
-    match guard_verdict(jailer_started, sweep) {
-        GuardDecision::Remove => {
-            let plan = failed_spawn_cleanup_plan(intent, created);
-            let failures = remove_created_artifacts(&plan, created.attempt_dir.as_deref());
-            if !failures.is_empty() {
-                // fmt::Write for `String` is infallible.
-                let _ = write!(error, "; cleanup could not remove {}", failures.join("; "));
-            }
-        }
-        GuardDecision::Keep { pid, reason } => {
-            error.push_str(&kept_jail_text(&layout.attempt_dir, pid, reason));
-        }
-    }
-    error
+pub(super) fn retain_spawn_failure(what: &str) -> String {
+    format!("{what}; HOLD: provider state retained for reconciliation")
 }
 
 /// The message for a failure of the supervisor AFTER the provider spawn
@@ -2568,46 +2447,6 @@ pub(super) fn supervisor_failure_message(what: &str, decision: &GuardDecision) -
              no instance record was kept"
         ),
     }
-}
-
-/// The supervisor's cleanup for a failure AFTER the provider spawn
-/// returned: stop the recorded provider pid first, then the same
-/// fail-closed /proc sweep, then remove exactly the recorded artifacts
-/// per the guard verdict ([`guard_verdict`] with the jailer started —
-/// a VMM was running). Returns the informative message
-/// ([`supervisor_failure_message`]); removal failures are ignored but
-/// NAMED in it. Linux glue only; the decision and its wording are pure
-/// and tested.
-#[cfg(target_os = "linux")]
-pub(super) fn supervisor_spawn_failure(spawned: &SpawnedVmm, intent: &str, what: &str) -> String {
-    use std::fmt::Write as _;
-    // The recorded provider identity goes first: a signed signal beats a
-    // blind sweep.
-    terminate_vmm(spawned.pid);
-    // When the sweep cannot name a pid, the recorded one is the name.
-    let verdict = sweep_jail(&spawned.jail_root);
-    let sweep = Some(match verdict {
-        SweepVerdict::Undetermined { pid: None, reason } => SweepVerdict::Undetermined {
-            pid: Some(spawned.pid),
-            reason,
-        },
-        other => other,
-    });
-    let decision = guard_verdict(true, sweep);
-    let mut message = supervisor_failure_message(what, &decision);
-    if decision == GuardDecision::Remove {
-        let plan = failed_spawn_cleanup_plan(intent, &spawned.created);
-        let failures = remove_created_artifacts(&plan, spawned.created.attempt_dir.as_deref());
-        if !failures.is_empty() {
-            // fmt::Write for `String` is infallible.
-            let _ = write!(
-                message,
-                "; cleanup could not remove {}",
-                failures.join("; ")
-            );
-        }
-    }
-    message
 }
 
 /// The preflight verdict for a jailer running with its own stdio: a
@@ -2711,296 +2550,204 @@ fn wait_for_jailer_preflight(child: &mut Child, log_path: &Path) -> Result<(), S
 
 /// One jailed spawn attempt. Every refusal runs BEFORE any effect; the
 /// effects then happen in a fixed order (state directory, exclusive jail
-/// skeleton, workspace, staging, jailer, API probes) and a failure guard
-/// keeps the state root retryable: a failed spawn that ran the guard
-/// leaves the state root such that the SAME command can be retried (for
-/// `create`: no `workspace_already_exists`, no
-/// `firecracker_jail_already_exists` — the attempt directory and the
-/// create-only files are removed, and a VMM left behind in the jail is
-/// stopped by a /proc sweep or the error names the pid that could not be
-/// provably stopped and the jail is left in place). The jailer daemonizes
-/// WITHOUT a guest console: no released jailer has `--stdio-path` (v1.19.0
-/// rejects the argument), so the daemonize sends the VMM's own stdio to
-/// `/dev/null` and the guest console is NOT captured — only the jailer's
-/// own preflight stderr is kept in `jailer.log`. Once the API socket
-/// proves the jailer finished, `<jail_root>/dev/kvm` is verified to be a
-/// character device the VMM identity can read and write (the jailer
-/// creates the node; it refuses over an existing one). The sweep fails
-/// closed: on a host where the caller cannot read every process's root
-/// link (a non-root caller among other users' processes; root is
-/// unaffected) it cannot prove the jail empty, so a failed spawn keeps
-/// its artifacts once the jailer was started and the error names the
-/// first unreadable pid.
+/// skeleton, workspace, staging, jailer and API probes). Failures retain
+/// owned observations; a missing or ambiguous outcome is HOLD, not retry
+/// or permission to delete. The jailer does not capture guest console;
+/// only its own stderr is recorded in the per-attempt jailer log.
 // Structural debt (r18-p1b inventory): long provider spawn orchestration; a behavior-preserving split needs its own reviewed brief.
 #[allow(clippy::too_many_lines)]
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn(
     spec: &SpawnSpec,
-    state: &Path,
-    fc: &Path,
-    jailer: &Path,
-    mkfs: &Path,
-    uid: u32,
-    gid: u32,
+    prepared: &LaunchPreflight,
     file_digest: &dyn Fn(&Path) -> Result<String, String>,
+    attempt: &str,
+    boot_args: &str,
+    launch: &dyn DirectLaunchGuard,
 ) -> Result<SpawnedVmm, String> {
-    use std::process::Command;
-    // This profile has no NIC, and the jailer is not joined to a custom
-    // network namespace. Its provider and disk tools are the only dependencies.
-    let LaunchTools {
-        firecracker: fc,
-        jailer,
-        mkfs,
-    } = resolve_launch_tools(fc, jailer, mkfs, resolve_executable)?;
-    // ---- every refusal below runs BEFORE any effect ----
-    for (label, p) in [
-        ("firecracker", &fc),
-        ("jailer", &jailer),
-        ("mkfs.ext4", &mkfs),
-    ] {
-        if !p.is_file() {
-            return Err(format!("{label} binary is missing: {}", p.display()));
-        }
+    if (attempt.len() != 32 || !attempt.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        || !matches!(spec.intent.as_str(), "create" | "resume")
+        || spec.port != 1024
+        || spec.jail_id != prepared.layout().short_id
+    {
+        return Err("HOLD: invalid provider attempt binding".into());
     }
-    for (what, p) in [("kernel", &spec.kernel), ("rootfs", &spec.rootfs)] {
-        if !p.is_file() {
-            return Err(format!("required image file is missing: {}", p.display()));
-        }
-        // The images must also be openable by the caller: staging links or
-        // copies them, and an unreadable file would only fail later, after
-        // effects.
-        if let Err(error) = std::fs::OpenOptions::new().read(true).open(p) {
-            return Err(format!("cannot read {what} image {}: {error}", p.display()));
-        }
+    if boot_args.len() > 2048 || boot_args.as_bytes().contains(&0) {
+        return Err("HOLD: invalid boot command line".into());
     }
-    let exec = exec_file_name(&fc).map_err(str::to_string)?;
-    let layout = firecracker_layout(state, &exec, &spec.jail_id)?;
-    // A jail directory is never reused, and a non-positive guest vsock
-    // port has no listener; both refuse before any effect.
-    refuse_existing_jail(&layout.attempt_dir)?;
-    if spec.port == 0 {
-        return Err("firecracker_vsock_port_invalid: the guest vsock port must be positive".into());
-    }
-    // The privilege and ownership decisions run before ANY effect (no
-    // state, no jail, no workspace): an unprivileged caller without the
-    // capabilities the jailer and the provider consume is refused here,
-    // and so is one whose uid differs from the VMM uid without the
-    // privilege to stage a disk the VMM can open. The capability mask is
-    // read once per spawn.
-    let euid = caller_euid();
-    let capabilities = effective_capabilities();
-    jail_privilege_decision(euid, capabilities, uid)?;
-    let ownership = workspace_ownership_decision(can_chown(euid, capabilities), euid, uid)
-        .map_err(str::to_string)?;
-    // KVM must exist and be openable by THIS caller, and the VMM identity
-    // must be able to read the bundle by mode bits (staging hard-links
-    // the pinned objects, so no later mode change can rescue them).
-    kvm_available().map_err(|error| format!("firecracker_kvm_unavailable: {error}"))?;
-    bundle_readable_by(&spec.kernel, uid, gid, "kernel")?;
-    bundle_readable_by(&spec.rootfs, uid, gid, "rootfs")?;
-    let jailer_version = Command::new(&jailer)
-        .arg("--version")
-        .output()
-        .map_err(|e| format!("cannot probe jailer version: {e}"))?;
-    if !jailer_version.status.success() {
-        return Err("firecracker-preflight: jailer --version failed".into());
-    }
-    let jailer_version = parse_version_output(&String::from_utf8_lossy(&jailer_version.stdout))
-        .ok_or("firecracker-preflight: cannot parse jailer version")?;
-    // ---- effects, in this order ----
-    // (1) the state directory, then the workspace refusal or open.
-    std::fs::create_dir_all(state)
-        .map_err(|e| format!("cannot create Firecracker state directory: {e}"))?;
+    // Repeat the exact host and executable custody checks before effects.
+    // A host that was initially unsupported never consumed an attempt;
+    // a change after durable reservation is instead retained on HOLD.
+    prepared.revalidate(file_digest)?;
+    prepared.check_bundle(&spec.kernel, &spec.rootfs)?;
+    let state = prepared.state();
+    let fc = prepared.firecracker();
+    let jailer = prepared.jailer();
+    let mkfs = prepared.mkfs();
+    let layout = prepared.layout();
+    let (uid, gid) = prepared.identity();
+    let ownership = prepared.ownership();
+    let exec = exec_file_name(fc).map_err(str::to_string)?;
+    // State root already exists under the original held lifecycle lease.
+    // Never recreate a missing/replaced root in the provider path.
+    launch
+        .verify_effect_scope(state, &layout.short_id)
+        .map_err(|error| error.to_string())?;
     let workspace_file_name = format!("workspace-{}-{}.ext4", spec.name, spec.generation);
     let workspace = state.join(&workspace_file_name);
     let metadata = state.join(&spec.name).join("disk.json");
-    let manifest = state.join(&spec.name).join("provider.json");
     let instance_dir = state.join(&spec.name);
+    let attempts_dir = instance_dir.join("attempts");
+    let attempt_storage = attempts_dir.join(attempt);
+    let manifest = attempt_storage.join("provider.json");
     let identity = WorkspaceIdentity {
         disk_id: spec.disk_id.clone(),
         digest: spec.digest.clone(),
     };
+    // The app stores companion metadata in its own scope, never in the
+    // engine slot. Creation refuses all foreign, legacy or mixed slots.
     if spec.intent == "create" {
-        let instance_marker = instance_dir.join("instance.json");
-        if std::fs::symlink_metadata(&metadata).is_ok()
-            || std::fs::symlink_metadata(&instance_marker).is_ok()
-            || workspace.exists()
-        {
-            return Err("workspace_already_exists".into());
+        for path in [&instance_dir, &workspace] {
+            match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
+                Ok(_) => return Err(format!("retained or foreign object: {}", path.display())),
+            }
         }
     } else {
         open_workspace_disk(&workspace, &metadata, &identity)?;
     }
-    // (2) from here the failure guard runs on ANY failure: it stops what
-    // the jailer may have left in this jail and removes what this spawn
-    // created, so the same command can be retried. Everything the guard
-    // may have to remove is recorded up front; the attempt directory
-    // itself is recorded the moment its exclusive create succeeds.
-    let mut created = CreatedArtifacts {
-        instance_dir: Some(instance_dir),
-        ..Default::default()
-    };
-    if spec.intent == "create" {
-        created.workspace = Some(workspace.clone());
-        created.metadata = Some(metadata.clone());
-        created.provider_manifest = Some(manifest.clone());
-    }
-    let mut jailer_started = false;
+    // From here, every failure leaves the created attempts in HOLD.
     let outcome = (|| -> Result<SpawnedVmm, String> {
         // The attempt directory is created EXCLUSIVELY (`create_dir`) —
         // the never-reused rule stays atomic against races — and is a
-        // guarded artifact from that moment, so a failure of the
-        // skeleton below (an ENOSPC, a mode) cannot leave it behind.
-        create_attempt_dir_exclusively(&layout, &mut created)?;
-        prepare_jail_skeleton(&layout)?;
+        // named artifact from that moment. A partial skeleton is evidence,
+        // never authorization to remove or automatically retry.
+        launch
+            .verify_effect_scope(state, &layout.short_id)
+            .map_err(|error| error.to_string())?;
+        launch
+            .prepare_effect_jail(state, &layout.short_id)
+            .map_err(|error| error.to_string())?;
+        launch
+            .verify_effect_scope(state, &layout.short_id)
+            .map_err(|error| error.to_string())?;
         // (4) the workspace create/mkfs. Generation-suffixed working
         // files: two generations of one name never share (or destroy)
         // each other's disks.
         if spec.intent == "create" {
-            if let Some(parent) = metadata.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("cannot create instance metadata directory: {e}"))?;
-            }
+            std::fs::create_dir(&instance_dir)
+                .and_then(|()| std::fs::create_dir(&attempts_dir))
+                .map_err(|e| format!("cannot create exclusive engine directory: {e}"))?;
             create_workspace_disk(
                 &workspace,
                 &metadata,
                 &identity,
                 2 * 1024 * 1024 * 1024,
-                |path| format_workspace_disk(&mkfs, path),
+                |path| {
+                    launch
+                        .verify_effect_scope(state, &layout.short_id)
+                        .map_err(|error| error.to_string())?;
+                    prepared.verify_formatter(file_digest)?;
+                    format_workspace_disk(mkfs, path)
+                },
             )?;
         }
-        // (5) the provider manifest: the instance's provider footprint is
-        // self-describing and names EVERY jail that may hold a live VMM.
-        // Written after the workspace exists and BEFORE the jailer
-        // starts. A `create` lists this attempt's jail; a `resume` lists
-        // the previous entries ahead of it ([`resume_manifest_entries`]),
-        // so a crash between the two writes leaves both jails named. The
-        // previous entries are retired only once the new VMM is verified
-        // (`retire_previous_jails` below).
-        if spec.intent == "create" {
-            write_provider_manifest(
-                &manifest,
-                &[format!("{exec}/{}", layout.short_id)],
-                &workspace_file_name,
-            )?;
-        } else {
-            let previous = std::fs::read(&manifest)
-                .ok()
-                .and_then(|bytes| ProviderArtifacts::parse(&bytes, state, &spec.name).ok());
-            write_provider_manifest(
-                &manifest,
-                &resume_manifest_entries(previous.as_ref(), &exec, &layout.short_id),
-                &workspace_file_name,
-            )?;
-        }
+        launch
+            .verify_effect_scope(state, &layout.short_id)
+            .map_err(|error| error.to_string())?;
+        std::fs::create_dir(&attempt_storage)
+            .map_err(|e| format!("cannot create exclusive attempt metadata directory: {e}"))?;
+        // Persist the footprint before starting the jailer. No caller
+        // can overwrite an earlier attempt's manifest.
+        write_provider_manifest(
+            &manifest,
+            &[format!("{exec}/{}", layout.short_id)],
+            &workspace_file_name,
+        )?;
         // (6) staging: directories the VMM uid can traverse (done above),
         // the pinned kernel and rootfs as hard links (or a verified copy),
         // and the VM's own workspace disk linked and owned by the jail
         // identity. The jail's dev/kvm node is NOT staged: the jailer
         // creates it itself and refuses over an existing node.
-        stage_bundle_asset(
-            &spec.kernel,
-            &layout.jail_root.join(JAIL_KERNEL_PATH),
-            file_digest,
-        )?;
-        stage_bundle_asset(
-            &spec.rootfs,
-            &layout.jail_root.join(JAIL_ROOTFS_PATH),
-            file_digest,
-        )?;
+        launch
+            .stage_effect_assets()
+            .map_err(|error| error.to_string())?;
         stage_workspace_disk(&workspace, &layout.jail_root.join(JAIL_WORKSPACE_PATH))?;
         apply_workspace_ownership(&workspace, ownership, uid, gid)?;
-        verify_stage_access(&layout, uid, gid)?;
-        // (7) the jailer, with its own stdio and a bounded preflight
-        // window: a jailer that fails before daemonizing is a typed error
-        // at once, carrying the head of its log, instead of a 15-second
-        // socket timeout; a daemonizing jailer exits 0 and falls through
-        // to the socket wait. The daemonize sends the VMM's own stdio to
-        // /dev/null — no released jailer has `--stdio-path` — so the
-        // guest console is NOT captured. The child is never killed and
-        // never waited on here.
-        let args = jailer_argv(&layout.short_id, &fc, state, uid, gid);
-        let jailer_log = layout.attempt_dir.join("jailer.log");
-        let mut jailer_child = start_jailer(&jailer, &args, &jailer_log)?;
-        jailer_started = true;
-        wait_for_jailer_preflight(&mut jailer_child, &jailer_log)?;
-        // (8) the socket wait, the KVM verification, the API probes, the
-        // VMM identity, configure. The socket proves the jailer finished —
-        // it created the jail's dev/kvm node before daemonizing, so this
-        // is the first moment the node can be verified (through the guard).
+        verify_stage_access(layout, uid, gid)?;
+        prepared.verify_provider_tools(file_digest)?;
+        launch
+            .verify_effect_assets()
+            .map_err(|error| error.to_string())?;
+        launch
+            .verify_effect_scope(state, &layout.short_id)
+            .map_err(|error| error.to_string())?;
+        let jailer_child = supervisor::DirectChild::launch_jailer(
+            launch,
+            &SupervisedJailer {
+                name: &layout.short_id,
+                fc,
+                state,
+                uid,
+                gid,
+                executable: jailer,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        // The supervisor remains the real parent. No daemonizing or
+        // process sweep: the API peer must be this exact child.
         let fc_socket = layout.api_socket.clone();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !fc_socket.exists() {
+            jailer_child
+                .ensure_running()
+                .map_err(|error| error.to_string())?;
             if std::time::Instant::now() > deadline {
                 return Err("firecracker-socket-timeout: control socket did not appear".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         verify_jail_kvm(&layout.jail_root, uid, gid)?;
-        // Keep the API probes separate from guest RPC and do not start the VM
-        // until the VMM reports a version matching its jailer.
-        api_get(&fc_socket, "/")?;
-        let version = api_get(&fc_socket, "/version")?;
+        // Bind version checks and all configuration writes to the same
+        // authenticated, held peer stream. Never reconnect by path after
+        // proving the identity.
+        let mut held = held_peer::HeldProvider::open(&fc_socket, &layout.jail_root, uid, gid)?;
+        let bound = jailer_child.bind(&held)?;
+        held.verify_executable(
+            &layout.jail_root.join(&exec),
+            prepared.provider_digest(),
+            file_digest,
+        )?;
+        held.request("/", &ApiRequest::Get)?;
+        let version = held.request("/version", &ApiRequest::Get)?;
         let vmm_version = version
             .body
             .get("firecracker_version")
             .or_else(|| version.body.get("version"))
             .and_then(serde_json::Value::as_str)
             .ok_or("firecracker-preflight: /version omitted version")?;
-        let expected_version = std::env::var("VMICRO_FC_VERSION").ok();
-        compare_provider_versions(vmm_version, &jailer_version, expected_version.as_deref())?;
-        // Identify the long-lived VMM behind the API socket BEFORE the VM is
-        // configured: the jailer launcher exits on --daemonize, and the
-        // process that called listen(2) on the API socket is the VMM —
-        // SO_PEERCRED names it to any client, and the identity is proven
-        // against the jail identity, the /proc start token and the jail
-        // root before it is recorded in the instance registry.
-        let vsock = layout.vsock_socket.clone();
-        let identity_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let identity =
-            resolve_vmm_identity(&fc_socket, &layout.jail_root, uid, gid, identity_deadline)?;
-        let boot_args = guest_boot_args(std::env::consts::ARCH).map_err(str::to_string)?;
-        configure_and_start(&fc_socket, spec, boot_args, spec.cid).inspect_err(|_| {
-            // The VMM is identified and the VM start failed: do not leave an
-            // orphan provider running with no instance record.
-            terminate_vmm(identity.pid);
+        compare_provider_versions(
+            vmm_version,
+            prepared.jailer_version(),
+            Some(prepared.provider_version()),
+        )?;
+        configure_with(spec, boot_args, spec.cid, |path, request| {
+            held.request(path, request)
         })?;
-        // The new VMM is configured and running: the PREVIOUS attempts'
-        // jails named in the pre-jailer manifest can retire now, and the
-        // manifest takes its final form (this attempt's jail, plus any
-        // previous jail whose retirement did not complete).
-        if spec.intent == "resume" {
-            retire_previous_jails(
-                &manifest,
-                state,
-                &spec.name,
-                &exec,
-                &layout.short_id,
-                &workspace_file_name,
-            );
-        }
+        held.verify_executable(
+            &layout.jail_root.join(&exec),
+            prepared.provider_digest(),
+            file_digest,
+        )?;
         Ok(SpawnedVmm {
-            pid: identity.pid,
-            proc_start: identity.proc_start,
-            vsock_socket: vsock,
-            attempt_dir: layout.attempt_dir.clone(),
-            jail_root: layout.jail_root.clone(),
-            created: created.clone(),
+            vsock_socket: layout.vsock_socket.clone(),
+            held,
+            reaper: Some(bound),
         })
     })();
-    match outcome {
-        Ok(spawned) => Ok(spawned),
-        Err(error) => Err(failed_spawn_guard(
-            &spec.intent,
-            &created,
-            &layout,
-            jailer_started,
-            uid,
-            gid,
-            error,
-        )),
-    }
+    outcome.map_err(|error| retain_spawn_failure(&error))
 }
 
 // firecracker vsock protocol (Firecracker v1.19.0, verified against its
@@ -3016,10 +2763,26 @@ pub(super) fn spawn(
 pub(super) struct VsockDialer {
     path: PathBuf,
     port: u32,
+    #[cfg(target_os = "linux")]
+    expected_provider: Option<ProviderLifetime>,
 }
 impl VsockDialer {
     pub(super) const fn new(path: PathBuf, port: u32) -> Self {
-        Self { path, port }
+        Self {
+            path,
+            port,
+            #[cfg(target_os = "linux")]
+            expected_provider: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) const fn owned(path: PathBuf, port: u32, expected: ProviderLifetime) -> Self {
+        Self {
+            path,
+            port,
+            expected_provider: Some(expected),
+        }
     }
 
     // ONE handshake attempt over the vsock UDS: connect, write the request
@@ -3030,6 +2793,10 @@ impl VsockDialer {
         use std::io::Write;
         let mut s = std::os::unix::net::UnixStream::connect(&self.path)
             .map_err(VsockAttemptError::Connect)?;
+        #[cfg(target_os = "linux")]
+        if let Some(expected) = self.expected_provider {
+            held_peer::verify_guest_peer(&s, expected).map_err(VsockAttemptError::Fatal)?;
+        }
         let timeout = d
             .saturating_duration_since(std::time::Instant::now())
             .max(std::time::Duration::from_millis(1));

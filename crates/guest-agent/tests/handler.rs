@@ -126,9 +126,9 @@ fn ping_replies_match_the_relay_semantics() {
         vec![OP_PING, OP_FEATURES]
     );
     #[cfg(target_os = "linux")]
-    assert_eq!(OP_FEATURES, 0x3d);
+    assert_eq!(OP_FEATURES, 0xbd);
     #[cfg(not(target_os = "linux"))]
-    assert_eq!(OP_FEATURES, 0x0d);
+    assert_eq!(OP_FEATURES, 0x8d);
     // A PING body (even a non-2 feature byte) is refused.
     let rejection = agent.handle(&[OP_PING, 3]).unwrap_err();
     assert_eq!(rejection.message(), "PING carries a body");
@@ -479,7 +479,7 @@ fn exec2_enforces_deadlines_and_echoes_the_exec2_opcode() {
     let rejection = agent.handle(&request).unwrap_err();
     assert_eq!(
         rejection.message(),
-        "EXEC2 deadline exceeded; child process group killed"
+        "EXEC2 deadline exceeded; no complete child result"
     );
 }
 

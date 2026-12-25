@@ -174,9 +174,9 @@ fn vmagent_v2_client_interop() {
         guest_agent::OP_FEATURES
     );
     #[cfg(target_os = "linux")]
-    assert_eq!(guest_agent::OP_FEATURES, 0x3d);
+    assert_eq!(guest_agent::OP_FEATURES, 0xbd);
     #[cfg(not(target_os = "linux"))]
-    assert_eq!(guest_agent::OP_FEATURES, 0x0d);
+    assert_eq!(guest_agent::OP_FEATURES, 0x8d);
     rpc.probe(Duration::from_secs(2)).unwrap();
 
     let stats = rpc.guest_stats(Duration::from_secs(2)).unwrap();

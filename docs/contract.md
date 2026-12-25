@@ -4,6 +4,38 @@
 `exec`, `status`, `stats`, `stop`, `purge`, `copy-in`, `export-diff`, and
 `image add`/`image resolve`.
 
+## Managed lifecycle boundary (current candidate)
+
+The dated sections below describe earlier command/transport designs and historic
+proof. They do not authorize a legacy path for a managed run. The current
+managed operations bind name, owner, generation, attempt and disk; absence,
+unknown and terminal completion are not interchangeable.
+
+- Linux requires the trusted external engine digest and distinct pinned
+  Firecracker 1.19.0, jailer and mkfs executable identities (`VMICRO_FC_SHA256`,
+  `VMICRO_FC_JAILER_SHA256`, `VMICRO_FC_MKFS_SHA256`). Dynamic host reporting
+  checks native KVM/PIDFS and peer identity requirements before growth.
+  `native-preflight` is diagnostic, not lifecycle qualification. App metadata
+  and engine-owned state are separate namespaces. Existing exact scoped
+  observations and retirement do not require development tools to remain.
+- Linux checked Stop requires guest shutdown acknowledgement and exact
+  supervised child exit, joined into terminal v3. Resume binds the prior
+  qualified terminal hash; typed `veltile.dev/firecracker-purge-completion/v2`
+  seals the all-attempt ledger and CID retirement. Never infer retirement
+  from a generic exit code or missing path.
+- Modern Mac Stop requires authenticated same-helper control and guest
+  quiescence, verified native terminal and held control cleanup; Resume binds
+  the linked prior attempt. Typed `veltile.dev/vz-purge-completion/v1` is
+  required before clearing the project registry.
+- Guest Exec uses negotiated exact result framing; a stdout/stderr/exit
+  tuple is distinct from a management failure. Agent log availability is
+  explicit, not reconstructed from a provider tail. Managed Linux raw
+  copy/export and live routing are not enabled.
+- Old/uncertain ownership evidence is retained without adoption, force,
+  fabricated receipts or path fallback. Native Hyper-V and protected NTFS
+  remain unqualified. The release matrix, not a feature bit or compile-check,
+  establishes supported artefact scope.
+
 ## Consuming pattern (vmcrate ADR-0001 pattern)
 
 - vmcrate does **not** depend on vmicro as a Rust crate. It consumes a
@@ -195,8 +227,9 @@ On Linux, `spawn` selects Firecracker when `fc_bin` is configured in
 not select the provider). `fc_jailer` / `VMICRO_FC_JAILER`
 select the jailer; absent values use `firecracker` and `jailer` from PATH.
 `mkfs.ext4` must also be available: it is resolved from PATH, and there
-is no config key for it. `/usr/bin/id` must also exist on every unix host:
-the state-root owner check shells out to `id -u`. `fc_uid` and `fc_gid`
+is no config key for it. The Linux state-root owner check reads the
+process effective UID directly; it does not invoke an external command.
+`fc_uid` and `fc_gid`
 select the jailed VMM identity (default 1000); they have no environment
 override. The jailer default seccomp
 filter remains enabled. The provider does not configure a NIC or create or
@@ -439,32 +472,24 @@ notes, not here.
 
 ### Windows Hyper-V provider
 
-On Windows, `spawn` uses PowerShell cmdlets from the Hyper-V module. The
-optional `hyperv_powershell` config key selects the executable (default
-`powershell`); spawn and stop both resolve it from this one config key,
-and no environment override exists. Calls pass each PowerShell argument separately and have a
-60-second timeout. The image directory must contain `rootfs.vhdx` and
-`boot-esp.vhdx`; raw `rootfs.ext4` image directories are unsupported. The
-provider creates a differencing root disk, a Generation 2 VM, disconnects its
-network adapter (NIC-less by contract), assigns a named-pipe serial console,
-and starts it. Right after `New-VM`, vmicro captures the real VM GUID
-(`Get-VM -Name ... | Select-Object -ExpandProperty Id`) and records it
-validated as `hyperv_vmid` in `instance.json`; a capture that is not exactly
-one GUID line refuses the spawn. Before `Start-VM`, vmicro launches a
-detached host bridge that
-listens on AF_HYPERV and forwards accepted connections to
-`\\.\pipe\vmicro-<name>`. The service GUID is a stable UUID-shaped hash of
-the instance name and is recorded in `instance.json`. Hyper-V exposes
-hvsocket services to the parent partition by
-default; the guest dials the parent partition VMID and this service GUID.
-The guest boot configuration supplies `--hypervsock-vmid` as 32 hex digits
-and `--hypervsock-service` as the service UUID because the parent partition
-VMID is host configuration. `socket_path` remains the named pipe. HCS is not
-used as a fallback.
+Windows Hyper-V remains **compile-checked, not runtime-qualified**. Both
+protected Windows state and an owned, qualified boot and guest transport are
+required; the CLI currently refuses before creating registry/log files or
+dispatching operations to Hyper-V. A configured macOS helper never advertises
+capabilities on Windows.
 
-The Windows provider, AF_HYPERV bridge, and named-pipe runtime are **host-probed only**: CI does
-not have a live Windows Hyper-V host, so shim argv tests do not prove that VM
-creation, console wiring, or named-pipe RPC works on Windows.
+The candidate adapter uses a single non-interactive PowerShell script per
+step. It accepts only the unique, non-nil GUID returned by the actual
+`New-VM` call; it never reacquires a created VM by name. Later operations
+select this GUID and require the applicable ownership binding. The ordinary
+stop takes that exact VMObject, requests guest shutdown without forced power
+off, and requires an independent observation of the same owned VM as Off.
+Provider errors and incomplete captures are not evidence of success.
+
+The `hyperv_powershell` config key selects the local executable (default
+`powershell`); it has no environment alias. PowerShell argv tests and native
+CLI refusal tests do not attest to Hyper-V guest boot, named-pipe ownership,
+or durable NTFS state.
 
 The guest image contains a **single static `vmagent` binary as PID 1**
 (kernel cmdline `init=/vmagent`; no init script, no shell, no python in the
@@ -481,10 +506,16 @@ performs the one-line `connect <port>` handshake, and then exchanges raw
 bytes; the guest CID is configured in the VMM only and appears nowhere in
 the handshake) — and `--listen <path>` serves per AF_UNIX connection for
 host-side tests. A Linux Hyper-V
-guest can use `--hypervsock --hypervsock-vmid <32-hex>
---hypervsock-service <uuid>` to dial AF_HYPERV family 43 with configured
-16-byte VM and service IDs; it uses the same bounded retry and console
-fallback as vsock mode. In vsock mode
+guest uses the standard Linux `--vsock <port>` path (AF_VSOCK/CID 2) with the
+kernel's Hyper-V VSOCK transport enabled. The hosted Windows side uses native
+AF_HYPERV with the matching documented Linux service GUID template; the
+installed Hyper-V host must separately provision that service. The guarded
+bridge candidate never registers HKLM services itself. Its local server opens
+one GUID-scoped named pipe with an explicit owner-only DACL and rejects a
+remote client or an accepted Hyper-V connection reporting a foreign VM GUID.
+These adapters are compile-checked, not native-qualified. The historical
+experimental `--hypervsock` guest parser does not form a supported channel.
+In vsock mode
 the agent dials with bounded retries (250ms interval, ~30s; the helper
 arms its listener after VM start, so early refusals are retried) and, on
 exhaustion, falls back to console stdio serving instead of exiting — as
@@ -574,6 +605,21 @@ already-visible evidence; the writer re-synchronizes existing matching proof
 rather than treating visibility as success. I/O errors abort the current
 cleanup, preserving the remaining metadata. This is a filesystem checkpoint,
 not a guarantee against electrical power loss or data loss on other filesystems.
+For a managed VZ stop requesting guest flush, the runner records a private
+intent at <root>/vz-stop/<name>/<attempt>.intent.json. It admits no new
+cooperating guest operation after that intent. The runner checks the live
+helper identity and the connected socket peer before and after the same
+FLUSH exchange, and records a separately synchronized .flush.json witness.
+This durable witness alone does not authorize a later process to resume a
+partly completed stop or add retirement credit. The same invocation must
+observe the original helper's kernel NOTE_EXIT event and its exact requested,
+positively stopped provider checkpoint. Only then can it exclusively publish
+a new scoped receipt with vz_retirement_proof. Existing or historical
+receipts are never backfilled. A failure after intent preserves the
+attempt for reconciliation; there is no automatic retry, same-name adoption
+or forced escalation on that path. This excludes neither writes by an
+already-running guest workload nor hostile same-account control of the host.
+
 Windows does not yet claim the same parent-directory durability. Reservation
 reconciliation, missing-marker recovery, slot reuse with retained evidence,
 and partial-purge recovery are separate work.
@@ -583,7 +629,7 @@ Ownership comes from runtime metadata or a matching receipt; a missing marker
 alone never permits mutation. Purge rechecks owner and disk identity under the
 external lock and checks `disk.json` whenever the instance directory exists.
 Absent or mismatched proof refuses while preserving files. Names `locks`,
-`receipts`, `images`, `reservations`, and `terminals` are reserved service names.
+`receipts`, `images`, `reservations`, `terminals`, and `vz-stop` are reserved service names.
 
 #### Lifecycle proof decisions
 
@@ -660,6 +706,19 @@ guest command. For `exec`, vmicro returns the guest command's exit code when it 
 
 Other verbs use `0` for success and fail-closed nonzero errors; clap
 usage errors exit `2`.
+
+Project callers use the pinned engine with exec --result-frame and the
+exact owner and attempt. In this mode the guest must advertise EXEC_RESULT.
+A peer with only EXEC2 is refused before workload dispatch (management
+status 131); raw standalone mode can still use that numeric shell protocol.
+Exit 0 in framed mode means the management process
+delivered a complete result, regardless of the guest status. Stdout is one
+frame: 8-byte magic VMEX + 00 00 00 01, u8 kind (0 exit, 1 confirmed
+signal), u8 status, big-endian u32 stdout length and stderr length, then
+the two byte streams. The caller refuses missing, oversized, truncated,
+or trailing bytes. Host diagnostics remain on stderr. A nonzero engine
+exit is never a guest status in this mode. Raw standalone exec keeps
+the reserved shell status behavior in the table above.
 
 ## Data and versioning decisions
 

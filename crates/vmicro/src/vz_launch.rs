@@ -15,6 +15,8 @@ struct HelperSpawnSpec<'a> {
     intent: &'a str,
     image_digest: Option<&'a str>,
     expected_disk_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume_from_attempt_id: Option<&'a str>,
     kernel: &'a std::path::Path,
     initrd: &'a Option<PathBuf>,
     rootfs: &'a std::path::Path,
@@ -68,7 +70,9 @@ pub(super) fn spawn(paths: &ResolvedPaths) -> u8 {
         );
         return 2;
     }
-    if let Some(attempt) = spec.attempt_id.as_deref()
+    let managed_resume = spec.intent == "resume" && spec.owner_run_id.is_some();
+    if !managed_resume
+        && let Some(attempt) = spec.attempt_id.as_deref()
         && !matches!(read_exact_receipt(&spec.name, attempt, paths), Ok(None))
     {
         eprintln!("spawn: attempt already has a stop receipt or its evidence is unknown");
@@ -134,21 +138,55 @@ pub(super) fn spawn(paths: &ResolvedPaths) -> u8 {
                         .join("overlay.img")
                         .as_path(),
                 )
-            || !verify_resume_ownership(
-                &spec.name,
-                &OwnershipExpected {
-                    generation: spec.generation.as_deref(),
-                    attempt_id: None,
-                    owner_run_id: spec.owner_run_id.as_deref(),
-                    disk_id: spec.disk_id.as_deref(),
-                },
-                spec.attempt_id.as_deref(),
-                paths,
-            ))
+            || (!managed_resume
+                && !verify_resume_ownership(
+                    &spec.name,
+                    &OwnershipExpected {
+                        generation: spec.generation.as_deref(),
+                        attempt_id: None,
+                        owner_run_id: spec.owner_run_id.as_deref(),
+                        disk_id: spec.disk_id.as_deref(),
+                    },
+                    spec.attempt_id.as_deref(),
+                    paths,
+                )))
     {
         eprintln!("spawn: resume ownership proof missing or mismatched");
         return 2;
     }
+    // Legacy ownerless resume remains isolated from managed authority. A
+    // historical ordinary receipt can't authorize a new managed launch.
+    let resume_from_attempt = if managed_resume {
+        let (Some(owner), Some(generation), Some(attempt), Some(disk)) = (
+            spec.owner_run_id.as_ref(),
+            spec.generation.as_ref(),
+            spec.attempt_id.as_ref(),
+            spec.disk_id.as_ref(),
+        ) else {
+            eprintln!(
+                "spawn: managed VZ Resume requires exact owner, generation, attempt and disk"
+            );
+            return 2;
+        };
+        let next = purge_history::PurgeBinding {
+            name: spec.name.clone(),
+            owner_run_id: owner.clone(),
+            generation: generation.clone(),
+            attempt_id: attempt.clone(),
+            disk_id: disk.clone(),
+        };
+        match crate::purge_journal::managed_vz_resume_preflight(&paths.state_dir, &next) {
+            Ok(previous) => Some(previous),
+            Err(error) => {
+                eprintln!(
+                    "spawn: resume ownership proof missing or mismatched; managed VZ Resume proof refused: {error}"
+                );
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
     let (kernel, rootfs) = match pin_spawn_bundle(kernel, rootfs, &spec, paths) {
         Ok(bundle) => bundle,
         Err(error) => {
@@ -164,6 +202,7 @@ pub(super) fn spawn(paths: &ResolvedPaths) -> u8 {
         intent: &spec.intent,
         image_digest: spec.image_digest.as_deref(),
         expected_disk_id: spec.disk_id.as_deref(),
+        resume_from_attempt_id: resume_from_attempt.as_deref(),
         kernel: &kernel,
         initrd: &spec.initrd,
         rootfs: &rootfs,

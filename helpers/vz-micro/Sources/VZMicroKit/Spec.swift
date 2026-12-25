@@ -102,6 +102,9 @@ public struct SpawnSpec: Decodable {
     public let attempt_id: String?
     /// Optional expected identity for the prior writable disk on resume.
     public let expected_disk_id: String?
+    /// Internal predecessor pin from managed host admission. The helper
+    /// must independently verify the identical current receipt.
+    public let resume_from_attempt_id: String?
     /// Optional pinned digest of the booted base image.
     public let image_digest: String?
     /// Explicit network additions are rejected: the project profile has no NIC.
@@ -115,12 +118,27 @@ public struct SpawnSpec: Decodable {
 }
 
 extension SpawnSpec {
+    static func validManagedAttempt(_ value: String) -> Bool {
+        value.utf8.count == 32 &&
+            value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } &&
+            value.utf8.contains { $0 != 48 }
+    }
+
     public func validate() throws {
         guard resolvedIntent == "create" || resolvedIntent == "resume" else {
             throw HelperError.invalidSpec("intent must be create or resume")
         }
         if resolvedIntent == "resume" && (overlay == nil || expected_disk_id == nil) {
             throw HelperError.invalidSpec("resume requires the previous disk and its expected disk_id")
+        }
+        if resolvedIntent == "resume" && owner_run_id != nil {
+            guard let prior = resume_from_attempt_id, let next = attempt_id,
+                  Self.validManagedAttempt(prior), Self.validManagedAttempt(next),
+                  prior != next else {
+                throw HelperError.invalidSpec("managed resume requires an exact previous and fresh attempt")
+            }
+        } else if resume_from_attempt_id != nil {
+            throw HelperError.invalidSpec("resume predecessor is only valid for managed resume")
         }
         if network_enabled == true {
             throw HelperError.invalidSpec("network devices are forbidden by the strict project profile")
@@ -254,7 +272,8 @@ public enum SpawnResolver {
         if let provided = spec.name {
             reservation = try StateStore.reserve(
                 name: provided, generation: generation, ownerRunID: spec.owner_run_id,
-                attemptID: spec.attempt_id, diskID: diskID, resuming: resuming
+                attemptID: spec.attempt_id, diskID: diskID, resuming: resuming,
+                resumeFromAttemptID: spec.resume_from_attempt_id
             )
         } else {
             guard let generation else { throw HelperError.invalidSpec("resume requires its exact named instance") }

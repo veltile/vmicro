@@ -54,6 +54,106 @@ while True:
         except (EOFError, OSError): pass
 ";
 
+/// Test-only same-process carrier for the D4 wire. No VM or guest
+/// filesystem exists: this checks the host CLI/peer identity, checked ARM,
+/// exact q/Q acknowledgement, terminal publication and normal process exit.
+const CHECKED_STOP_SHIM: &str = r"import json, os, socket, struct, sys, threading, time
+os.umask(0o077)
+path = sys.argv[sys.argv.index('--listen') + 1]
+slot = os.path.dirname(path)
+state = os.path.dirname(slot)
+control_path = os.path.join(slot, 'ctl', 'stop')
+os.mkdir(os.path.dirname(control_path), 0o700)
+ctl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+ctl.bind(control_path)
+ctl.listen()
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(path)
+server.listen()
+armed = threading.Event()
+mode = os.environ['VMICRO_TEST_FLUSH']
+def record():
+    with open(os.path.join(slot, 'instance.json')) as f:
+        return json.load(f)
+def event(value):
+    with open(os.path.join(slot, '..', 'checked-wire.trace'), 'a') as f:
+        f.write(value + '\n')
+def arm():
+    with ctl.accept()[0] as c:
+        c.settimeout(5)
+        frame = b''
+        while True:
+            data = c.recv(512)
+            if not data: break
+            frame += data
+            if len(frame) > 1024: return
+        r = record()
+        expected = '|'.join(['VZCT2', 'ARM', 'test', r['generation'], r['owner_run_id'],
+            r['attempt_id'], r['disk_id'], r['spawn_claim_id'], str(r['pid']), str(r['proc_start'])])
+        if frame != (expected + '\n').encode(): return
+        event('ARM')
+        armed.set()
+        c.sendall(b'VZCT2|ARMED\n')
+ctl_thread = threading.Thread(target=arm, daemon=True)
+ctl_thread.start()
+def exact(c, n):
+    data = b''
+    while len(data) < n:
+        part = c.recv(n - len(data))
+        if not part: raise EOFError()
+        data += part
+    return data
+def frame(c, data):
+    c.sendall(struct.pack('!I', len(data)) + data)
+def publish_terminal(r):
+    d = os.path.join(state, 'terminals', 'test')
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(os.path.join(state, 'terminals'), 0o700)
+    os.chmod(d, 0o700)
+    target = os.path.join(d, r['attempt_id'] + '.json')
+    terminal = {'schema':1, 'name':'test', 'generation':r['generation'],
+        'attempt_id':r['attempt_id'], 'monotonic_ns':time.monotonic_ns(),
+        'stop_reason':'requested', 'provider_state':'stopped', 'flush_outcome':'unknown',
+        'spawn_claim_id':r['spawn_claim_id'], 'stop_control_claim_id':r['spawn_claim_id']}
+    with open(target, 'x') as f:
+        json.dump(terminal, f)
+        f.flush()
+        os.fsync(f.fileno())
+while True:
+    c, _ = server.accept()
+    with c:
+        try:
+            negotiated = False
+            while True:
+                n = struct.unpack('!I', exact(c, 4))[0]
+                if n > 64: break
+                req = exact(c, n)
+                if req == b'P\x02': frame(c, b'P\x2d')
+                elif req == b'P': frame(c, b'P')
+                elif req == b'q\x01':
+                    event('q')
+                    negotiated = True
+                    frame(c, req)
+                elif req[:2] == b'Q\x01' and len(req) == 54 and negotiated and armed.is_set():
+                    r = record()
+                    if req[2:18] != bytes.fromhex(r['attempt_id']) or req[18:34] != bytes.fromhex(r['spawn_claim_id']) or not any(req[34:50]):
+                        break
+                    event('Q')
+                    if mode == 'd4-failed':
+                        frame(c, b'!')
+                        break
+                    frame(c, req[:50])
+                    publish_terminal(r)
+                    ctl_thread.join(timeout=2)
+                    ctl.close()
+                    os.unlink(control_path)
+                    sys.exit(0)
+                else:
+                    event('unexpected-opcode')
+                    break
+        except (EOFError, OSError): pass
+";
+
 /// Model launchd: reap the relay as soon as it dies. A zombie answers
 /// kill(pid, 0) exactly like a live process, so without this reaper a
 /// stopping `vmicro stop` could never confirm the teardown (only the
@@ -114,7 +214,12 @@ impl Relay {
             .join("../../guest/agent-linux-x86_64/serial_relay.py");
         let script = if flush_mode.is_some() {
             let path = root.join("flush-shim.py");
-            std::fs::write(&path, FLUSH_SHIM).unwrap();
+            let source = if flush_mode.is_some_and(|mode| mode.starts_with("d4-")) {
+                CHECKED_STOP_SHIM
+            } else {
+                FLUSH_SHIM
+            };
+            std::fs::write(&path, source).unwrap();
             path
         } else {
             relay_script
@@ -144,7 +249,9 @@ impl Relay {
         wait_until_relay_binds(&mut relay, &socket);
         write_initial_instance_record(&relay, &socket);
         wait_until_relay_answers(&relay, &socket);
-        relay.publish_terminal_checkpoint("test");
+        if !flush_mode.is_some_and(|mode| mode.starts_with("d4-")) {
+            relay.publish_terminal_checkpoint("test");
+        }
         relay
     }
     // Fixture helper outside a #[test] body (clippy's test exemption does
@@ -450,6 +557,7 @@ fn purge_proof_fixture(relay: &Relay) -> PathBuf {
 // Fixture-driven assertion helper outside a #[test] body (clippy's test
 // exemption does not apply): setup failures must abort the test loudly.
 #[allow(clippy::unwrap_used)]
+#[cfg(not(target_os = "macos"))]
 fn assert_purge_proof_refusal(field: &str, value: &str, reason: &str) {
     let mut relay = Relay::start();
     let reservation = purge_proof_fixture(&relay);
@@ -499,6 +607,202 @@ fn assert_purge_proof_refusal(field: &str, value: &str, reason: &str) {
     assert!(reservation.exists());
 }
 
+#[cfg(target_os = "macos")]
+const PURGE_GEN: &str = "aaaa1111bbbb";
+#[cfg(target_os = "macos")]
+const PURGE_ATTEMPT: &str = "0123456789abcdef0123456789abcdef";
+#[cfg(target_os = "macos")]
+const PURGE_DISK: &str = "0123456789abcdef0123456789abcdef";
+
+/// Exact stopped state created by the checked-wire CLI shim. No VM exists,
+/// but the actual managed Stop emits its own D4 linked proof and removes
+/// only this fixture's control directory.
+#[cfg(target_os = "macos")]
+struct ModernPurgeFixture {
+    relay: Relay,
+}
+
+#[cfg(target_os = "macos")]
+impl ModernPurgeFixture {
+    #[allow(clippy::unwrap_used)] // fixture initialization must fail loudly
+    fn new() -> Self {
+        let relay = Relay::start_configured(Some("d4-confirmed"));
+        relay.publish_committed_claim("test", Some(PURGE_DISK));
+        let slot = relay.state.join("test");
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["instance.json", "disk.json"] {
+            std::fs::set_permissions(slot.join(name), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        write_modern_purge_file(&relay, "test/overlay.img", b"protected overlay");
+        checked_wire_stop_receipt(&relay, PURGE_GEN, PURGE_ATTEMPT, PURGE_DISK);
+        assert!(!slot.join("instance.json").exists());
+        assert!(!slot.join("relay.sock").exists());
+        assert!(!slot.join("ctl").exists());
+        Self { relay }
+    }
+
+    fn purge(&self, wrong: Option<(&str, &str)>) -> std::process::Output {
+        run_modern_purge(&self.relay, wrong)
+    }
+
+    fn complete_names() -> Vec<String> {
+        vec![
+            "test/overlay.img".into(),
+            "test/disk.json".into(),
+            "receipts/test/resume.json".into(),
+            format!("receipts/test/{PURGE_ATTEMPT}.json"),
+            format!("terminals/test/{PURGE_ATTEMPT}.json"),
+            format!("vz-stop/test/{PURGE_ATTEMPT}.intent.json"),
+            format!("vz-stop/test/{PURGE_ATTEMPT}.flush.json"),
+        ]
+    }
+
+    #[allow(clippy::unwrap_used)] // protect exact fixture bytes + filesystem identities
+    fn snapshot(&self, extra: &[String]) -> Vec<(String, (u64, u64), Vec<u8>)> {
+        use std::os::unix::fs::MetadataExt as _;
+        Self::complete_names()
+            .iter()
+            .chain(extra)
+            .map(|name| {
+                let path = self.relay.state.join(name);
+                let metadata = std::fs::symlink_metadata(&path).unwrap();
+                (
+                    name.clone(),
+                    (metadata.dev(), metadata.ino()),
+                    std::fs::read(path).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[allow(clippy::unwrap_used)] // no pending or retirement checkpoint can appear
+    fn assert_no_retirement(&self) {
+        assert!(self.relay.state.join("test").is_dir());
+        assert!(!self.relay.state.join("locks/test.purge-pending").exists());
+        assert!(!self.relay.state.join("reservations/test.json").exists());
+        assert!(
+            std::fs::read_dir(self.relay.state.join("receipts/test"))
+                .unwrap()
+                .all(|entry| !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("purge."))
+        );
+        assert_file_bytes(self.relay.state.join("checked-wire.trace"), b"q\nARM\nQ\n");
+    }
+
+    fn assert_refusal(&self, wrong: Option<(&str, &str)>, extra: &[String], reason: &str) {
+        let before = self.snapshot(extra);
+        let output = self.purge(wrong);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "expected {reason:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            self.snapshot(extra),
+            before,
+            "refusal changed protected filesystem identity or bytes"
+        );
+        self.assert_no_retirement();
+    }
+
+    /// The wrong requested attempt has readable files under its own names,
+    /// but those raw bytes identify the already-stopped original attempt.
+    /// This reaches exact identity validation rather than a missing-file guard.
+    #[allow(clippy::unwrap_used)]
+    fn stage_foreign_attempt_alias(&self, attempt: &str) -> Vec<String> {
+        let mut aliases = Vec::new();
+        for name in Self::complete_names()
+            .into_iter()
+            .filter(|path| path.contains(PURGE_ATTEMPT))
+        {
+            let alias = name.replace(PURGE_ATTEMPT, attempt);
+            let old = std::fs::read(self.relay.state.join(name)).unwrap();
+            write_modern_purge_file(&self.relay, &alias, &old);
+            aliases.push(alias);
+        }
+        aliases
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::unwrap_used)]
+fn write_modern_purge_file(relay: &Relay, leaf: &str, bytes: &[u8]) {
+    let path = relay.state.join(leaf);
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn run_modern_purge(relay: &Relay, wrong: Option<(&str, &str)>) -> std::process::Output {
+    let mut args = vec!["purge", "--name", "test", "--flush-guest"];
+    for (field, flag, value) in [
+        ("generation", "--generation", PURGE_GEN),
+        ("owner", "--owner", "run-1"),
+        ("attempt", "--attempt", PURGE_ATTEMPT),
+        ("disk-id", "--disk-id", PURGE_DISK),
+    ] {
+        args.extend([
+            flag,
+            wrong
+                .filter(|(key, _)| *key == field)
+                .map_or(value, |(_, v)| v),
+        ]);
+    }
+    run(relay, &args)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::unwrap_used)]
+fn assert_live_purge_no_effect(field: &str, value: &str) {
+    let mut relay = Relay::start();
+    let reservation = purge_proof_fixture(&relay);
+    let names = [
+        "test/instance.json",
+        "test/disk.json",
+        "test/overlay.img",
+        "reservations/test.json",
+    ];
+    let before = protected_bytes(&relay, &names);
+    let result = run_modern_purge(&relay, Some((field, value)));
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stdout, [] as [u8; 0]);
+    assert_eq!(protected_bytes(&relay, &names), before);
+    assert!(
+        relay.child.try_wait().unwrap().is_none(),
+        "refusal must not signal a live relay"
+    );
+    assert!(reservation.exists());
+}
+
+#[cfg(target_os = "macos")]
+fn assert_purge_proof_refusal(field: &str, value: &str, _legacy_reason: &str) {
+    // First ensure the active marker stays untouched. Then exercise the
+    // claimed mismatch with a genuinely checked synthetic stopped state.
+    assert_live_purge_no_effect(field, value);
+    let fixture = ModernPurgeFixture::new();
+    let extra = if field == "attempt" {
+        fixture.stage_foreign_attempt_alias(value)
+    } else {
+        Vec::new()
+    };
+    fixture.assert_refusal(
+        Some((field, value)),
+        &extra,
+        "positive exact VZ stop/flush/custody proof missing or mismatched",
+    );
+}
+
 // This fake helper is a portable Unix executable; only process-start token
 // collection below is OS-specific. Fixture helper outside a #[test] body
 // (clippy's test exemption does not apply): a failed script write must
@@ -513,55 +817,7 @@ spec="$VMICRO_STATE_DIR/last-helper-spec.json"
 cat > "$spec"
 python3 - "$VMICRO_STATE_DIR" "$spec" <<'PY'
 import json, os, sys
-state, spec_path = sys.argv[1:]
-spec = json.load(open(spec_path))
-if spec['intent'] in ('create', 'resume'):
-    name = spec['name']
-    directory = os.path.join(state, name)
-    os.makedirs(directory, exist_ok=True)
-    if spec['intent'] == 'create':
-        disk_id = 'fedcba9876543210fedcba9876543210'
-        json.dump({'disk_id': disk_id}, open(os.path.join(directory, 'disk.json'), 'w'))
-    disk = json.load(open(os.path.join(directory, 'disk.json')))['disk_id']
-    claim = spec['attempt_id']  # deterministic test-only claim per attempt
-    record = {
-        'pid': os.getppid(), 'socket_path': spec['vsock_socket'], 'image': 'fake-image',
-        'created_unix': 1, 'generation': spec['generation'], 'attempt_id': spec['attempt_id'],
-        'disk_id': disk, 'owner_run_id': spec['owner_run_id'], 'proc_start': 1, 'spawn_claim_id': claim, 'forwards': []
-    }
-    json.dump(record, open(os.path.join(directory, 'instance.json'), 'w'))
-    if spec['attempt_id'] is not None:
-        terminal_dir = os.path.join(state, 'terminals', name)
-        os.makedirs(terminal_dir, exist_ok=True)
-        terminal = {
-            'schema': 1, 'name': name, 'generation': spec['generation'],
-            'attempt_id': spec['attempt_id'], 'monotonic_ns': 1,
-            'stop_reason': 'requested', 'provider_state': 'stopped', 'flush_outcome': 'unknown', 'spawn_claim_id': claim
-        }
-        json.dump(terminal, open(os.path.join(terminal_dir, spec['attempt_id'] + '.json'), 'w'))
-PY
-exit 0
-"#;
-    std::fs::write(&helper, script).unwrap();
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    helper
-}
-
-/// The same contract as `ownership_fake_helper`, but the create branch
-/// records the attempt id as the attached disk identity, so consecutive
-/// lifecycles of one name mint distinct disks. Fixture helper outside a
-/// #[test] body (clippy's test exemption does not apply): a failed script
-/// write must abort the test loudly.
-#[cfg(target_os = "macos")]
-#[allow(clippy::unwrap_used)]
-fn attempt_disk_fake_helper(root: &std::path::Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let helper = root.join("attempt-disk-helper.sh");
-    let script = r#"#!/bin/sh
-spec="$VMICRO_STATE_DIR/last-helper-spec.json"
-cat > "$spec"
-python3 - "$VMICRO_STATE_DIR" "$spec" <<'PY'
-import json, os, sys
+os.umask(0o077)
 state, spec_path = sys.argv[1:]
 spec = json.load(open(spec_path))
 if spec['intent'] in ('create', 'resume'):
@@ -569,12 +825,16 @@ if spec['intent'] in ('create', 'resume'):
     directory = os.path.join(state, name)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     if spec['intent'] == 'create':
-        disk_path = os.path.join(directory, 'disk.json')
-        json.dump({'disk_id': spec['attempt_id']}, open(disk_path, 'w'))
-        os.chmod(disk_path, 0o600)
-        overlay_path = os.path.join(directory, 'overlay.img')
-        open(overlay_path, 'wb').write(b'overlay')
-        os.chmod(overlay_path, 0o600)
+        # Model the real helper's durable owner-private lifecycle lock.
+        # No fake Stop or resume-side creation of a missing lock.
+        locks = os.path.join(state, 'locks')
+        os.makedirs(locks, mode=0o700, exist_ok=True)
+        lock = os.path.join(locks, name + '.lifecycle')
+        os.close(os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        disk_id = 'fedcba9876543210fedcba9876543210'
+        json.dump({'disk_id': disk_id}, open(os.path.join(directory, 'disk.json'), 'w'))
+        with open(os.path.join(directory, 'overlay.img'), 'xb') as overlay:
+            overlay.write(b'fixture overlay')
     disk = json.load(open(os.path.join(directory, 'disk.json')))['disk_id']
     claim = spec['attempt_id']  # deterministic test-only claim per attempt
     record = {
@@ -593,7 +853,7 @@ if spec['intent'] in ('create', 'resume'):
         }
         json.dump(terminal, open(os.path.join(terminal_dir, spec['attempt_id'] + '.json'), 'w'))
 PY
-exit 0
+exit $?
 "#;
     std::fs::write(&helper, script).unwrap();
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -630,7 +890,7 @@ fn spawn_with_fake_helper(
 // apply): lifecycle setup failures must abort the test loudly.
 #[cfg(unix)]
 #[allow(clippy::unwrap_used)]
-fn create_then_stop_owned_disk(
+fn create_then_seed_stopped_disk(
     relay: &Relay,
     helper: &std::path::Path,
     bundle: &std::path::Path,
@@ -659,15 +919,122 @@ fn create_then_stop_owned_disk(
     );
     let create_spec = read_json(relay.state.join("last-helper-spec.json"));
     assert_eq!(create_spec["intent"], "create");
-    let stop = stop_exact(relay, name, generation, attempt, owner);
-    assert_eq!(
-        stop.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&stop.stderr)
-    );
+    seed_linked_stopped_fixture(relay, name, generation, attempt, owner);
     (name, generation, owner, disk_id)
 }
+
+/// Downstream Resume tests seed synthetic linked D4 prior-state records:
+/// this is input data, NOT observed guest shutdown. The real CLI must first
+/// refuse the fake unquiesced marker; actual checked Stop is a separate test.
+#[allow(clippy::unwrap_used)]
+fn seed_linked_stopped_fixture(
+    relay: &Relay,
+    name: &str,
+    generation: &str,
+    attempt: &str,
+    owner: &str,
+) {
+    let slot = relay.state.join(name);
+    let marker = slot.join("instance.json");
+    let record = read_json(&marker);
+    let before = std::fs::read(&marker).unwrap();
+    let stopped = stop_exact(relay, name, generation, attempt, owner);
+    assert_eq!(stopped.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&stopped.stderr)
+            .contains("requires authenticated guest quiescence")
+    );
+    assert_file_bytes(&marker, &before);
+    let path = receipt_path(relay, name, attempt);
+    assert!(!path.exists());
+    let scope = path.parent().unwrap();
+    std::fs::create_dir_all(scope).unwrap();
+    std::fs::set_permissions(scope, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        scope.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let linked = seed_linked_receipt_witnesses(relay, (name, generation, attempt, owner), &record);
+    let receipt = json!({
+        "name":name,"owner_run_id":owner,"generation":generation,"attempt_id":attempt,
+        "disk_id":record["disk_id"],"stopped_unix":1,"flush":"confirmed","schema":1,
+        "vz_retirement_proof":linked
+    });
+    std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let pointer = resume_pointer(relay, name);
+    std::fs::write(
+        &pointer,
+        serde_json::to_vec(&json!({"attempt_id":attempt})).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // Only the deliberately synthetic marker inside this fixture is removed.
+    std::fs::remove_file(marker).unwrap();
+}
+#[allow(clippy::unwrap_used)]
+fn seed_linked_receipt_witnesses(
+    relay: &Relay,
+    binding: (&str, &str, &str, &str),
+    record: &serde_json::Value,
+) -> serde_json::Value {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    let (name, generation, attempt, owner) = binding;
+    let slot = relay.state.join(name);
+    let ctl = slot.join("ctl");
+    std::fs::DirBuilder::new().mode(0o700).create(&ctl).unwrap();
+    let identity = |path| {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        json!({"device":meta.dev(),"inode":meta.ino()})
+    };
+    let control = json!({"instance":identity(slot),"control":identity(ctl.clone())});
+    // Test-only synthetic predecessor identity; no actual VM ever ran.
+    std::fs::remove_dir(ctl).unwrap();
+    let terminal = attempt_terminal(relay, name, attempt);
+    let intent = relay
+        .state
+        .join(format!("vz-stop/{name}/{attempt}.intent.json"));
+    let flush = relay
+        .state
+        .join(format!("vz-stop/{name}/{attempt}.flush.json"));
+    let write = |path: &std::path::Path, value: &serde_json::Value| {
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(parent).unwrap();
+        for dir in [parent, parent.parent().unwrap()] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write(
+        &terminal,
+        &json!({
+            "schema":1,"name":name,"generation":generation,"attempt_id":attempt,
+            "monotonic_ns":1,"stop_reason":"requested","provider_state":"stopped",
+            "flush_outcome":"unknown","spawn_claim_id":record["spawn_claim_id"],
+            "stop_control_claim_id":record["spawn_claim_id"]
+        }),
+    );
+    for (path, phase) in [(&intent, "intent"), (&flush, "confirmed")] {
+        write(
+            path,
+            &json!({
+                "schema":1,"phase":phase,"name":name,"owner_run_id":owner,
+                "generation":generation,"attempt_id":attempt,"disk_id":record["disk_id"],
+                "spawn_claim_id":record["spawn_claim_id"],"helper_pid":record["pid"],
+                "helper_proc_start":record["proc_start"],"guest_shutdown_request_id":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "control_scope":control
+            }),
+        );
+    }
+    json!({"schema":1,"spawn_claim_id":record["spawn_claim_id"],
+        "helper_pid":record["pid"],"helper_proc_start":record["proc_start"],
+        "terminal_sha256":checked_fixture_sha256(&terminal),
+        "stop_intent_sha256":checked_fixture_sha256(&intent),
+        "flush_witness_sha256":checked_fixture_sha256(&flush)})
+}
+
 fn bin(name: &str) -> String {
     let path = format!("/bin/{name}");
     if std::path::Path::new(&path).exists() {
@@ -809,6 +1176,7 @@ fn purge_exact(
             owner,
             "--disk-id",
             disk_id,
+            "--flush-guest",
         ],
     )
 }
@@ -816,6 +1184,7 @@ fn purge_exact(
 /// Run `vmicro status --read-only` on the fixture instance and return the
 /// parsed report. Fixture helper outside a #[test] body.
 #[allow(clippy::unwrap_used)]
+#[cfg(target_os = "macos")]
 fn read_only_status(relay: &Relay) -> serde_json::Value {
     json_stdout(&run(relay, &["status", "--name", "test", "--read-only"]))
 }
@@ -838,6 +1207,7 @@ fn attempt_terminal(relay: &Relay, name: &str, attempt: &str) -> PathBuf {
 /// outside a #[test] body (clippy's test exemption does not apply): setup
 /// failures must abort the test loudly.
 #[allow(clippy::unwrap_used)]
+#[cfg(target_os = "macos")]
 fn observed_binding_fixture(relay: &Relay, claim: &str, disk: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     edit_instance_record(relay, |runtime| {
         runtime["disk_id"] = json!(disk);
@@ -864,6 +1234,7 @@ fn observed_binding_fixture(relay: &Relay, claim: &str, disk: &str) -> (Vec<u8>,
 
 /// Run `vmicro status --read-only` and assert the live running report with
 /// the exact binding fields. Fixture assertion helper outside a #[test] body.
+#[cfg(target_os = "macos")]
 fn assert_running_report(
     relay: &Relay,
     generation: &str,
@@ -891,6 +1262,7 @@ fn assert_running_report(
 /// attempt `eeee…`). Fixture helper outside a #[test] body (clippy's test
 /// exemption does not apply).
 #[allow(clippy::unwrap_used)]
+#[cfg(target_os = "macos")]
 fn pending_claim_bytes(generation: &str, attempt: &str, disk: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "schema": 2, "claim_id": "dddddddddddddddddddddddddddddddd",
@@ -904,6 +1276,7 @@ fn pending_claim_bytes(generation: &str, attempt: &str, disk: &str) -> Vec<u8> {
 /// Run `vmicro status --read-only` and assert the `process_unknown`
 /// report that still names the pending claim attempt. Fixture assertion
 /// helper outside a #[test] body.
+#[cfg(target_os = "macos")]
 fn assert_process_unknown_with_pending_claim(relay: &Relay, attempt: &str) {
     let status = run(relay, &["status", "--name", "test", "--read-only"]);
     assert_eq!(status.status.code(), Some(0));
@@ -915,6 +1288,7 @@ fn assert_process_unknown_with_pending_claim(relay: &Relay, attempt: &str) {
 /// Run `vmicro status --read-only` and assert the `process_unknown`
 /// report that still carries the pending claim. Fixture assertion helper outside
 /// a #[test] body.
+#[cfg(target_os = "macos")]
 fn assert_pending_spawn_report(
     relay: &Relay,
     owner: &str,
@@ -1185,65 +1559,71 @@ fn stop_flush_attempt(
 
 #[cfg(target_os = "macos")]
 #[test]
-fn stop_flush_shim_confirmed_skipped_and_failed_outcomes() {
+fn legacy_flush_shim_never_authorizes_managed_shutdown() {
     let generation = "aaaa1111bbbb";
     let attempt = "0123456789abcdef0123456789abcdef";
     let owner = "run-1";
-
-    let confirmed = Relay::start_configured(Some("confirmed"));
-    edit_instance_record(&confirmed, |data| {
-        data["generation"] = json!(generation);
-        data["attempt_id"] = json!(attempt);
-        data["owner_run_id"] = json!(owner);
-    });
-    confirmed.publish_committed_claim("test", None);
-    let output = stop_flush_exact(&confirmed, "test", generation, attempt, owner);
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let receipt = read_json(receipt_path(&confirmed, "test", attempt));
-    assert_eq!(receipt["flush"], "confirmed");
-
+    let disk = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    for mode in ["confirmed", "failed"] {
+        let mut relay = Relay::start_configured(Some(mode));
+        relay.publish_committed_claim("test", Some(disk));
+        std::fs::remove_file(attempt_terminal(&relay, "test", attempt)).unwrap();
+        let marker = relay.state.join("test/instance.json");
+        let before = std::fs::read(&marker).unwrap();
+        let output = stop_flush_exact(&relay, "test", generation, attempt, owner);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("peer does not advertise shutdown v1"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_file_bytes(&marker, &before);
+        assert!(relay.child.try_wait().unwrap().is_none());
+        assert!(!receipt_path(&relay, "test", attempt).exists());
+        assert!(!relay.state.join("vz-stop/test").exists());
+    }
     let skipped = Relay::start();
-    edit_instance_record(&skipped, |data| {
-        data["generation"] = json!(generation);
-        data.as_object_mut().unwrap().remove("attempt_id");
-    });
-    // True standalone legacy checkpoint has no owner or attempt.
     skipped.make_standalone("test");
     let output = run(
         &skipped,
         &["stop", "--name", "test", "--generation", generation],
     );
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    expect_success(&output);
     let receipt = read_json(skipped.state.join("receipts/test.json"));
     assert_eq!(receipt["flush"], "skipped");
+}
 
-    let mut failed = Relay::start_configured(Some("failed"));
-    let failed_record = failed.state.join("test/instance.json");
-    edit_instance_record(&failed, |data| {
-        data["generation"] = json!(generation);
-        data["attempt_id"] = json!(attempt);
-        data["owner_run_id"] = json!(owner);
-    });
-    failed.publish_committed_claim("test", None);
-    let before = std::fs::read(&failed_record).unwrap();
-    let output = stop_flush_exact(&failed, "test", generation, attempt, owner);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("guest flush refused for test"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected FLUSH_ROOT reply"));
-    assert_eq!(std::fs::read(failed_record).unwrap(), before);
-    assert!(failed.child.try_wait().unwrap().is_none());
-    assert!(!receipt_path(&failed, "test", attempt).exists());
-    assert!(!failed.state.join("receipts/test.json").exists());
+#[cfg(target_os = "macos")]
+#[test]
+fn checked_guest_refusal_holds_marker_control_scope_and_intent() {
+    let mut relay = Relay::start_configured(Some("d4-failed"));
+    let attempt = "0123456789abcdef0123456789abcdef";
+    relay.publish_committed_claim("test", Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    std::fs::remove_file(attempt_terminal(&relay, "test", attempt)).unwrap();
+    let marker = relay.state.join("test/instance.json");
+    let original = std::fs::read(&marker).unwrap();
+    let refused = stop_flush_exact(&relay, "test", "aaaa1111bbbb", attempt, "run-1");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("guest refused the shutdown request")
+    );
+    assert_file_bytes(&marker, &original);
+    assert!(relay.child.try_wait().unwrap().is_none());
+    assert!(relay.state.join("test/ctl/stop").exists());
+    assert!(
+        relay
+            .state
+            .join(format!("vz-stop/test/{attempt}.intent.json"))
+            .is_file()
+    );
+    assert!(
+        !relay
+            .state
+            .join(format!("vz-stop/test/{attempt}.flush.json"))
+            .exists()
+    );
+    assert!(!receipt_path(&relay, "test", attempt).exists());
+    assert_file_bytes(relay.state.join("checked-wire.trace"), b"q\nARM\nQ\n");
 }
 
 #[test]
@@ -1300,6 +1680,50 @@ fn absent_record_foreign_reservation_is_preserved() {
     assert!(reservation.exists());
 }
 
+#[cfg(target_os = "macos")]
+#[allow(clippy::unwrap_used)] // synthetic fixture must preserve its known disk
+fn assert_unqualified_purge_preserved(
+    relay: &Relay,
+    directory: &std::path::Path,
+    result: &std::process::Output,
+) {
+    assert_ne!(result.status.code(), Some(0));
+    assert!(directory.join("instance.json").is_file());
+    assert_eq!(
+        std::fs::read(directory.join("overlay.img")).unwrap(),
+        b"overlay"
+    );
+    assert!(!relay.state.join("locks/test.purge-pending").exists());
+}
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unwrap_used)] // fixture receipt must be readable
+fn assert_fixture_purge_completed(
+    relay: &Relay,
+    dir: &std::path::Path,
+    result: &std::process::Output,
+    generation: &str,
+) {
+    assert_eq!(
+        result.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        !dir.exists(),
+        "purge must remove the entire instance directory"
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            relay
+                .state
+                .join("receipts/test/0123456789abcdef0123456789abcdef.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(receipt["generation"], generation);
+}
 #[test]
 fn purge_removes_only_allowlisted_instance_artifacts_after_confirmed_stop() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1340,28 +1764,13 @@ fn purge_removes_only_allowlisted_instance_artifacts_after_confirmed_stop() {
             disk,
         ],
     );
-    assert_eq!(
-        result.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(
-        !dir.exists(),
-        "purge must remove the entire instance directory"
-    );
-    let receipt: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(
-            relay
-                .state
-                .join("receipts/test/0123456789abcdef0123456789abcdef.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(receipt["generation"], generation);
+    #[cfg(target_os = "macos")]
+    assert_unqualified_purge_preserved(&relay, &dir, &result);
+    #[cfg(not(target_os = "macos"))]
+    assert_fixture_purge_completed(&relay, &dir, &result, generation);
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn purge_refuses_unknown_instance_artifact_without_mutating_disk() {
     let relay = Relay::start();
@@ -1456,6 +1865,7 @@ fn purge_receipt_mismatch_preserves_instance_files() {
     );
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn purge_owner_or_disk_mismatch_preserves_instance_files() {
     let relay = Relay::start();
@@ -1538,6 +1948,7 @@ fn ownership_validator_refuses_disk_mismatch_without_side_effects() {
 /// helper outside a #[test] body (clippy's test exemption does not apply):
 /// setup failures must abort the test loudly.
 #[allow(clippy::unwrap_used)]
+#[cfg(not(target_os = "macos"))]
 fn corrupt_proof_fixture(relay: &Relay, corrupt_disk_proof: bool) -> Vec<(String, Vec<u8>)> {
     edit_instance_record(relay, |value| {
         value["generation"] = json!("aaaa1111bbbb");
@@ -1571,6 +1982,7 @@ fn corrupt_proof_fixture(relay: &Relay, corrupt_disk_proof: bool) -> Vec<(String
     protected_bytes(relay, &names)
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn corrupt_receipt_and_disk_proofs_refuse_without_mutating_files() {
     for corrupt in ["receipt", "disk"] {
@@ -1681,6 +2093,7 @@ fn purge_absent_marker_without_receipt_refuses() {
     assert_eq!(std::fs::read(&overlay).unwrap(), before);
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn purge_after_marker_deletion_uses_receipt_and_preserves_receipt() {
     let mut relay = Relay::start();
@@ -1730,80 +2143,57 @@ fn purge_after_marker_deletion_uses_receipt_and_preserves_receipt() {
     assert_eq!(std::fs::read(receipt).unwrap(), receipt_bytes);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
-fn confirmed_finished_stop_writes_receipt() {
-    let mut relay = Relay::start();
-    let generation = "aaaa1111bbbb";
-    let record = relay.state.join("test/instance.json");
-    let mut data: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
-    data["generation"] = json!(generation);
-    std::fs::write(&record, serde_json::to_vec(&data).unwrap()).unwrap();
-    let disk_id = "0123456789abcdef0123456789abcdef";
-    std::fs::write(
-        relay.state.join("test/disk.json"),
-        serde_json::to_vec(&json!({"disk_id":disk_id})).unwrap(),
-    )
-    .unwrap();
-    relay.publish_committed_claim("test", Some(disk_id));
-    relay.child.kill().unwrap();
-    let _ = relay.child.wait();
-    let result = run(
-        &relay,
-        &[
-            "stop",
-            "--name",
-            "test",
-            "--generation",
-            generation,
-            "--attempt",
-            "0123456789abcdef0123456789abcdef",
-            "--owner",
-            "run-1",
-        ],
-    );
-    assert_eq!(
-        result.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let receipt: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(
-            relay
-                .state
-                .join("receipts/test/0123456789abcdef0123456789abcdef.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(receipt["generation"], generation);
-    assert_eq!(receipt["disk_id"], disk_id);
-    assert!(receipt["stopped_unix"].as_u64().unwrap() > 0);
-    assert_eq!(receipt["flush"], "skipped");
-    assert_eq!(receipt["schema"], 1);
-    assert!(!record.exists());
-}
-
-#[test]
-fn stop_checkpoint_refusal_preserves_metadata_then_a_normal_retry_finishes() {
+fn managed_finished_stop_without_checked_ack_does_not_write_receipt() {
     let mut relay = Relay::start();
     let generation = "aaaa1111bbbb";
     let attempt = "0123456789abcdef0123456789abcdef";
-    relay.publish_committed_claim("test", None);
+    let record = relay.state.join("test/instance.json");
+    let disk_id = "0123456789abcdef0123456789abcdef";
+    relay.publish_committed_claim("test", Some(disk_id));
+    let before = std::fs::read(&record).unwrap();
+    relay.child.kill().unwrap();
+    let _ = relay.child.wait();
+    let noflush = stop_exact(&relay, "test", generation, attempt, "run-1");
+    assert_eq!(noflush.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&noflush.stderr)
+            .contains("requires authenticated guest quiescence")
+    );
+    let flush = stop_flush_exact(&relay, "test", generation, attempt, "run-1");
+    assert_eq!(flush.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&flush.stderr)
+            .contains("helper was already gone before requested flush")
+    );
+    assert_file_bytes(&record, &before);
+    assert!(!receipt_path(&relay, "test", attempt).exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn checked_stop_checkpoint_refusal_preserves_metadata_and_requires_reconciliation() {
+    let relay = Relay::start_configured(Some("d4-confirmed"));
+    let generation = "aaaa1111bbbb";
+    let attempt = "0123456789abcdef0123456789abcdef";
+    let disk = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    relay.publish_committed_claim("test", Some(disk));
+    std::fs::remove_file(attempt_terminal(&relay, "test", attempt)).unwrap();
     let reservation = relay.state.join("reservations/test.json");
     let marker = relay.state.join("test/instance.json");
     let socket = relay.state.join("test/relay.sock");
     let overlay = relay.state.join("test/overlay.img");
     std::fs::write(&overlay, b"fixture disk").unwrap();
     let marker_before = std::fs::read(&marker).unwrap();
-    assert!(!reservation.exists(), "handoff was already committed");
     let scope = relay.state.join("receipts/test");
     let reference = scope.join("resume.json");
-    std::fs::create_dir_all(&reference).unwrap(); // Local mock storage refusal.
-    relay.child.kill().unwrap();
-    let _ = relay.child.wait();
-    let refused = stop_exact(&relay, "test", generation, attempt, "run-1");
+    std::fs::create_dir_all(&reference).unwrap();
+    for dir in [scope.parent().unwrap(), &scope, &reference] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let refused = stop_flush_exact(&relay, "test", generation, attempt, "run-1");
     assert_eq!(refused.status.code(), Some(1));
     let diagnostic = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -1816,26 +2206,94 @@ fn stop_checkpoint_refusal_preserves_metadata_then_a_normal_retry_finishes() {
     assert!(reference.is_dir());
     assert!(socket.exists());
     assert_file_bytes(&overlay, b"fixture disk");
+    assert!(!relay.state.join("test/ctl").exists());
+    assert_file_bytes(relay.state.join("checked-wire.trace"), b"q\nARM\nQ\n");
 
     std::fs::remove_dir(&reference).unwrap();
-    let completed = stop_exact(&relay, "test", generation, attempt, "run-1");
-    assert!(
-        completed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&completed.stderr)
-    );
-    assert!(!marker.exists());
-    assert!(!socket.exists());
-    assert!(!reservation.exists());
+    let retried = stop_flush_exact(&relay, "test", generation, attempt, "run-1");
+    assert_eq!(retried.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&retried.stderr).contains("shutdown intent exists"));
+    assert_file_bytes(&marker, &marker_before);
+    assert!(socket.exists());
     assert_file_bytes(&overlay, b"fixture disk");
-    assert!(scope.join(format!("{attempt}.json")).is_file());
-    let reference = read_json(&reference);
-    assert_eq!(reference["attempt_id"], attempt);
+    assert!(!receipt_path(&relay, "test", attempt).exists());
+    assert_file_bytes(relay.state.join("checked-wire.trace"), b"q\nARM\nQ\n");
 }
 
+/// Independently digest the exact fixture bytes through the existing
+/// Python test dependency rather than calling the writer's hash function.
+#[allow(clippy::unwrap_used)]
+fn checked_fixture_sha256(path: &std::path::Path) -> String {
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Host CLI proof fixture, not a native guest poweroff claim.
+#[allow(clippy::unwrap_used)]
+#[cfg(target_os = "macos")]
+fn checked_wire_stop_receipt(
+    relay: &Relay,
+    generation: &str,
+    attempt: &str,
+    disk: &str,
+) -> (PathBuf, Vec<u8>) {
+    use std::os::unix::fs::MetadataExt as _;
+    let identity = |path| {
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        json!({"device":metadata.dev(),"inode":metadata.ino()})
+    };
+    let ctl = relay.state.join("test/ctl");
+    let scope =
+        json!({"instance":identity(relay.state.join("test")),"control":identity(ctl.clone())});
+    let terminal = attempt_terminal(relay, "test", attempt);
+    std::fs::remove_file(&terminal).unwrap();
+    expect_success(&stop_flush_exact(
+        relay, "test", generation, attempt, "run-1",
+    ));
+    assert!(!ctl.exists());
+    assert_file_bytes(relay.state.join("checked-wire.trace"), b"q\nARM\nQ\n");
+    let exact_receipt = receipt_path(relay, "test", attempt);
+    let receipt = read_json(&exact_receipt);
+    assert_eq!(receipt["disk_id"], disk);
+    assert_eq!(receipt["attempt_id"], attempt);
+    assert_eq!(receipt["flush"], "confirmed");
+    let proof = &receipt["vz_retirement_proof"];
+    assert_eq!(proof["terminal_sha256"], checked_fixture_sha256(&terminal));
+    let intent = relay
+        .state
+        .join(format!("vz-stop/test/{attempt}.intent.json"));
+    let flush = relay
+        .state
+        .join(format!("vz-stop/test/{attempt}.flush.json"));
+    assert_eq!(proof["stop_intent_sha256"], checked_fixture_sha256(&intent));
+    assert_eq!(
+        proof["flush_witness_sha256"],
+        checked_fixture_sha256(&flush)
+    );
+    let intent = read_json(intent);
+    let flush = read_json(flush);
+    assert_eq!(intent["control_scope"], scope);
+    assert_eq!(flush["control_scope"], scope);
+    assert_eq!(
+        intent["guest_shutdown_request_id"],
+        flush["guest_shutdown_request_id"]
+    );
+    let bytes = std::fs::read(&exact_receipt).unwrap();
+    (exact_receipt, bytes)
+}
+
+#[cfg(target_os = "macos")]
 #[test]
-fn observed_vz_binding_survives_owned_stop_as_an_exact_receipt() {
-    let relay = Relay::start();
+fn observed_vz_binding_survives_checked_wire_stop_as_an_exact_receipt() {
+    let relay = Relay::start_configured(Some("d4-confirmed"));
     let generation = "aaaa1111bbbb";
     let attempt = "0123456789abcdef0123456789abcdef";
     let disk = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -1850,14 +2308,10 @@ fn observed_vz_binding_survives_owned_stop_as_an_exact_receipt() {
     std::fs::remove_file(&reservation).unwrap();
     assert_running_report(&relay, generation, attempt, disk, &marker_bytes);
 
-    expect_success(&stop_exact(&relay, "test", generation, attempt, "run-1"));
+    let (exact_receipt, receipt_bytes) =
+        checked_wire_stop_receipt(&relay, generation, attempt, disk);
     assert!(!marker.exists());
     assert_file_bytes(relay.state.join("test/disk.json"), &disk_bytes);
-    let exact_receipt = receipt_path(&relay, "test", attempt);
-    let receipt_bytes = std::fs::read(&exact_receipt).unwrap();
-    let receipt = read_json(&exact_receipt);
-    assert_eq!(receipt["disk_id"], disk);
-    assert_eq!(receipt["attempt_id"], attempt);
     assert!(
         stop_exact(&relay, "test", generation, attempt, "run-1")
             .status
@@ -2004,41 +2458,31 @@ fn assert_resume_served_expected_spec(
     assert_eq!(runtime_spec["expected_disk_id"], disk_id);
     assert_eq!(runtime_spec["generation"], generation);
     assert_eq!(runtime_spec["owner_run_id"], owner);
+    assert_eq!(
+        runtime_spec["resume_from_attempt_id"],
+        "0123456789abcdef0123456789abcdef"
+    );
 }
 
-#[cfg(target_os = "macos")]
-fn assert_retired_absent_status(
-    relay: &Relay,
-    name: &str,
-    owner: &str,
-    generation: &str,
-    attempt: &str,
-) {
-    let status = run(relay, &["status", "--name", name]);
-    assert_eq!(
-        status.status.code(),
-        Some(129),
-        "{}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let report = json_stdout(&status);
-    assert_eq!(report["state"], "absent");
-    // The two fields vmcrate's `require_project_create_history_absent`
-    // admits the next create on, pinned next to the rest of the record.
-    assert_eq!(report["retired"]["schema_version"], 1);
-    assert_eq!(report["retired"]["owner_run_id"], owner);
-    assert_eq!(report["retired"]["attempt_id"], attempt);
-    assert_eq!(report["retired"]["generation"], generation);
-    assert_eq!(report["retired"]["disk_id"], attempt);
+#[allow(clippy::unwrap_used)]
+fn resume_fixture_lock_identity(path: &std::path::Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(path).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.mode() & 0o777, 0o600);
+    (metadata.dev(), metadata.ino())
 }
 
 #[cfg(unix)]
 #[test]
-fn stop_resume_stop_retains_two_exact_receipts_and_the_same_disk() {
+fn resume_preserves_two_seeded_exact_history_records_and_the_same_disk() {
     let relay = Relay::start();
     let bundle = image_bundle(&relay.root);
     let helper = ownership_fake_helper(&relay.root);
-    let (name, generation, owner, disk_id) = create_then_stop_owned_disk(&relay, &helper, &bundle);
+    let (name, generation, owner, disk_id) =
+        create_then_seed_stopped_disk(&relay, &helper, &bundle);
+    let lifecycle = relay.state.join("locks").join(format!("{name}.lifecycle"));
+    let lock_before = resume_fixture_lock_identity(&lifecycle);
     let first_attempt = "0123456789abcdef0123456789abcdef";
     let second_attempt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let first_receipt = receipt_path(&relay, name, first_attempt);
@@ -2063,7 +2507,9 @@ fn stop_resume_stop_retains_two_exact_receipts_and_the_same_disk() {
         }),
     );
     assert_resume_served_expected_spec(&relay, &spawned, disk_id, generation, owner);
+    assert_eq!(lock_before, resume_fixture_lock_identity(&lifecycle));
     assert!(!second_receipt.exists());
+    seed_linked_stopped_fixture(&relay, name, generation, second_attempt, owner);
     let second_terminal_bytes = std::fs::read(&second_terminal).unwrap();
     for attempt in [second_attempt, second_attempt, first_attempt] {
         expect_success(&stop_exact(&relay, name, generation, attempt, owner));
@@ -2071,7 +2517,7 @@ fn stop_resume_stop_retains_two_exact_receipts_and_the_same_disk() {
     let second = read_json(&second_receipt);
     assert_eq!(second["attempt_id"], second_attempt);
     assert_eq!(second["disk_id"], disk_id);
-    assert_eq!(second["flush"], "skipped");
+    assert_eq!(second["flush"], "confirmed");
     assert_file_bytes(&first_receipt, &first_bytes);
     assert_file_bytes(&first_terminal, &first_terminal_bytes);
     assert_file_bytes(&second_terminal, &second_terminal_bytes);
@@ -2080,81 +2526,166 @@ fn stop_resume_stop_retains_two_exact_receipts_and_the_same_disk() {
     assert_eq!(pointer["attempt_id"], second_attempt);
     let old_purge = purge_exact(&relay, name, generation, first_attempt, owner, disk_id);
     assert_eq!(old_purge.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&old_purge.stderr)
+            .contains("latest stop reference no longer names"),
+        "{}",
+        String::from_utf8_lossy(&old_purge.stderr)
+    );
     assert_file_bytes(&disk_path, &disk_before);
     assert_file_bytes(&first_receipt, &first_bytes);
     assert!(second_receipt.exists());
 }
 
-/// A purged resume chain keeps its pointer as retained history: the next
-/// lifecycle of the same name must still be stoppable (the journal records
-/// that chain as retired), its bound purge must succeed, and the retirement
-/// it leaves behind must admit a third create. The journal and the VZ
-/// runtime exist only on macOS, like the journal-dependent tests elsewhere.
+#[cfg(target_os = "macos")]
+#[allow(clippy::unwrap_used)] // fixture setup must fail loudly
+fn write_legacy_purge_fixture(relay: &Relay, leaf: &str, data: &[u8]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = relay.state.join(leaf);
+    std::fs::write(&path, data).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::unwrap_used)] // exact synthetic disk remains the expected bytes
+fn assert_legacy_purge_refusals(relay: &Relay, tuple: (&str, &str, &str, &str, &str)) {
+    let (name, owner, generation, attempt, disk) = tuple;
+    for omitted in [
+        None,
+        Some("--owner"),
+        Some("--attempt"),
+        Some("--disk-id"),
+        Some("all"),
+    ] {
+        let mut args = vec![
+            "purge",
+            "--name",
+            name,
+            "--generation",
+            generation,
+            "--flush-guest",
+        ];
+        for (flag, value) in [
+            ("--owner", owner),
+            ("--attempt", attempt),
+            ("--disk-id", disk),
+        ] {
+            if omitted != Some(flag) && omitted != Some("all") {
+                args.extend([flag, value]);
+            }
+        }
+        let result = run(relay, &args);
+        assert_ne!(result.status.code(), Some(0));
+        assert_eq!(result.stdout, [] as [u8; 0]);
+        assert_eq!(
+            std::fs::read(relay.state.join("resume-vm/overlay.img")).unwrap(),
+            b"retained old disk"
+        );
+        assert!(!relay.state.join("locks/resume-vm.purge-pending").exists());
+        assert!(
+            !relay
+                .state
+                .join("receipts/resume-vm/purge.aaaa1111bbbb.completed.json")
+                .exists()
+        );
+    }
+}
+
+/// A legacy fixture cannot manufacture the new linked managed stop receipt.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_fresh_lifecycle_after_a_purged_resume_chain_is_stoppable() {
+fn legacy_managed_receipt_cannot_retire_or_recreate_a_disk() {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     let relay = Relay::start();
-    let bundle = image_bundle(&relay.root);
-    let helper = attempt_disk_fake_helper(&relay.root);
     let name = "resume-vm";
     let owner = "run-owner";
-    // The helper derives each create's disk from its attempt id, so every
-    // lifecycle below mints a distinct disk.
-    let (first_generation, first_attempt) = ("aaaa1111bbbb", "0123456789abcdef0123456789abcdef");
-    let second_attempt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let (second_generation, third_attempt) = ("bbbb2222cccc", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-    let (third_generation, fourth_attempt) = ("cccc3333dddd", "cccccccccccccccccccccccccccccccc");
-    let spawn = |intent: &str, generation: &str, attempt: &str, disk: Option<&str>| {
-        let mut spec = json!({
-            "intent": intent, "name": name, "image": bundle,
-            "overlay": relay.state.join(name).join("overlay.img"),
-            "generation": generation, "owner_run_id": owner,
-            "attempt_id": attempt, "cpu": 2, "memory_mb": 1024,
-            "vsock_socket": relay.state.join(name).join("rpc.sock")
-        });
-        if let Some(disk) = disk {
-            spec["disk_id"] = json!(disk);
+    let generation = "aaaa1111bbbb";
+    let attempt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let disk = "0123456789abcdef0123456789abcdef";
+    for path in [name, "receipts", "receipts/resume-vm", "locks"] {
+        let dir = relay.state.join(path);
+        if !dir.exists() {
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         }
-        spawn_with_fake_helper(&relay, &helper, &spec)
-    };
-    let stop =
-        |generation: &str, attempt: &str| stop_exact(&relay, name, generation, attempt, owner);
-    let purge = |generation: &str, attempt: &str, disk: &str| {
-        purge_exact(&relay, name, generation, attempt, owner, disk)
-    };
-    // First lifecycle: create (G1, A1, D1) -> stop -> resume (A2) -> stop
-    // -> purge bound to (G1, A2, D1). The purge keeps the receipts and the
-    // resume pointer as retained history and journals the retirement.
-    expect_success(&spawn("create", first_generation, first_attempt, None));
-    expect_success(&stop(first_generation, first_attempt));
-    let resumed = spawn(
-        "resume",
-        first_generation,
-        second_attempt,
-        Some(first_attempt),
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    write_legacy_purge_fixture(&relay, "locks/resume-vm.lifecycle", b"");
+    write_legacy_purge_fixture(&relay, "resume-vm/overlay.img", b"retained old disk");
+    write_legacy_purge_fixture(
+        &relay,
+        "resume-vm/disk.json",
+        &serde_json::to_vec(&json!({"disk_id":disk})).unwrap(),
     );
-    expect_success(&resumed);
-    expect_success(&stop(first_generation, second_attempt));
-    expect_success(&purge(first_generation, second_attempt, first_attempt));
-    // Second lifecycle: the pointer still names the retired chain.
-    let pointer = read_json(resume_pointer(&relay, name));
-    assert_eq!(pointer["attempt_id"], second_attempt);
-    expect_success(&spawn("create", second_generation, third_attempt, None));
-    // THE WEDGE: this stop used to refuse because the pointer's receipt
-    // belongs to the retired first lifecycle.
-    let stopped = stop(second_generation, third_attempt);
-    expect_success(&stopped);
-    let receipt = read_json(receipt_path(&relay, name, third_attempt));
-    assert_eq!(receipt["attempt_id"], third_attempt);
-    assert_eq!(receipt["generation"], second_generation);
-    assert_eq!(receipt["disk_id"], third_attempt);
-    let pointer = read_json(resume_pointer(&relay, name));
-    assert_eq!(pointer["attempt_id"], third_attempt);
-    expect_success(&purge(second_generation, third_attempt, third_attempt));
-    // The retirement the second purge left behind admits a third create.
-    assert_retired_absent_status(&relay, name, owner, second_generation, third_attempt);
-    let third = spawn("create", third_generation, fourth_attempt, None);
-    expect_success(&third);
+    write_legacy_purge_fixture(
+        &relay,
+        "receipts/resume-vm/resume.json",
+        &serde_json::to_vec(&json!({"attempt_id":attempt})).unwrap(),
+    );
+    write_legacy_purge_fixture(&relay, &format!("receipts/resume-vm/{attempt}.json"),&serde_json::to_vec(&json!({
+        "schema":1,"name":name,"owner_run_id":owner,"generation":generation,"attempt_id":attempt,
+        "disk_id":disk,"stopped_unix":1,"flush":"confirmed","vz_retirement_proof":{
+            "schema":1,"spawn_claim_id":"33333333333333333333333333333333","helper_pid":4312,
+            "helper_proc_start":20,"terminal_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+    })).unwrap());
+    assert_legacy_purge_refusals(&relay, (name, owner, generation, attempt, disk));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn managed_resume_refuses_unlinked_mismatched_or_retained_control_before_dispatch() {
+    let relay = Relay::start();
+    let bundle = image_bundle(&relay.root);
+    let helper = ownership_fake_helper(&relay.root);
+    let (name, generation, owner, disk_id) =
+        create_then_seed_stopped_disk(&relay, &helper, &bundle);
+    let prior = "0123456789abcdef0123456789abcdef";
+    let next = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let slot = relay.state.join(name);
+    let receipt = receipt_path(&relay, name, prior);
+    let original = std::fs::read(&receipt).unwrap();
+    let disk = slot.join("disk.json");
+    let disk_before = std::fs::read(&disk).unwrap();
+    let spec = json!({"intent":"resume","name":name,"image":bundle,"overlay":slot.join("overlay.img"),
+        "disk_id":disk_id,"generation":generation,"owner_run_id":owner,"attempt_id":next,
+        "cpu":2,"memory_mb":1024,"vsock_socket":slot.join("rpc.sock")});
+    let helper_log = relay.state.join("last-helper-spec.json");
+    std::fs::remove_file(&helper_log).unwrap();
+    let refuse = || {
+        let output = spawn_with_fake_helper(&relay, &helper, &spec);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("managed VZ Resume proof refused")
+        );
+        assert!(!helper_log.exists());
+        assert_file_bytes(&disk, &disk_before);
+    };
+    for change in ["unlinked", "skipped", "wrong-digest"] {
+        let mut altered: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        match change {
+            "unlinked" => {
+                altered
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("vz_retirement_proof");
+            }
+            "skipped" => altered["flush"] = json!("skipped"),
+            _ => altered["vz_retirement_proof"]["flush_witness_sha256"] = json!("0".repeat(64)),
+        }
+        std::fs::write(&receipt, serde_json::to_vec(&altered).unwrap()).unwrap();
+        refuse();
+    }
+    std::fs::write(&receipt, &original).unwrap();
+    std::fs::create_dir(slot.join("ctl")).unwrap();
+    refuse();
+    assert!(slot.join("ctl").is_dir());
+    std::fs::remove_dir(slot.join("ctl")).unwrap();
+    let stale = relay
+        .state
+        .join(format!("vz-stop/{name}/{next}.intent.json"));
+    std::fs::write(&stale, b"stale evidence").unwrap();
+    refuse();
+    assert_file_bytes(stale, b"stale evidence");
+    assert_file_bytes(receipt, &original);
 }
 
 #[cfg(unix)]
@@ -2163,7 +2694,8 @@ fn resume_after_stop_without_receipt_refuses_and_preserves_disk() {
     let relay = Relay::start();
     let bundle = image_bundle(&relay.root);
     let helper = ownership_fake_helper(&relay.root);
-    let (name, generation, owner, disk_id) = create_then_stop_owned_disk(&relay, &helper, &bundle);
+    let (name, generation, owner, disk_id) =
+        create_then_seed_stopped_disk(&relay, &helper, &bundle);
     let receipt = relay.state.join(format!(
         "receipts/{name}/0123456789abcdef0123456789abcdef.json"
     ));
@@ -2179,7 +2711,9 @@ fn resume_after_stop_without_receipt_refuses_and_preserves_disk() {
     assert_eq!(output.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("resume ownership proof missing or mismatched")
+            .contains("resume ownership proof missing or mismatched"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(std::fs::read(disk_path).unwrap(), disk_bytes);
     assert!(!relay.state.join("last-helper-spec.json").exists());
@@ -2191,7 +2725,7 @@ fn resume_after_stop_with_wrong_disk_id_still_refuses() {
     let relay = Relay::start();
     let bundle = image_bundle(&relay.root);
     let helper = ownership_fake_helper(&relay.root);
-    let (name, generation, owner, _) = create_then_stop_owned_disk(&relay, &helper, &bundle);
+    let (name, generation, owner, _) = create_then_seed_stopped_disk(&relay, &helper, &bundle);
     let disk_path = relay.state.join(name).join("disk.json");
     let disk_before = std::fs::read(&disk_path).unwrap();
     let _ = std::fs::remove_file(relay.state.join("last-helper-spec.json"));
@@ -2209,7 +2743,9 @@ fn resume_after_stop_with_wrong_disk_id_still_refuses() {
     assert_eq!(output.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("resume ownership proof missing or mismatched")
+            .contains("resume ownership proof missing or mismatched"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
     assert!(
         !relay.state.join("last-helper-spec.json").exists(),
@@ -2224,7 +2760,8 @@ fn resume_requires_absence_exact_owner_and_a_new_attempt_before_dispatch() {
     let relay = Relay::start();
     let bundle = image_bundle(&relay.root);
     let helper = ownership_fake_helper(&relay.root);
-    let (name, generation, owner, disk_id) = create_then_stop_owned_disk(&relay, &helper, &bundle);
+    let (name, generation, owner, disk_id) =
+        create_then_seed_stopped_disk(&relay, &helper, &bundle);
     let slot = relay.state.join(name);
     let disk_before = std::fs::read(slot.join("disk.json")).unwrap();
     let spec = json!({
@@ -2596,6 +3133,31 @@ fn exec_owner_attempt_binding_checks_before_dial_and_legacy_exec_still_works() {
         b"legacy\n",
         b"",
     );
+}
+
+#[test]
+fn bound_exec_result_frame_refuses_exec2_only_relay() {
+    let relay = Relay::start();
+    let output = run(
+        &relay,
+        &[
+            "exec",
+            "--name",
+            "test",
+            "--owner",
+            "run-1",
+            "--attempt",
+            "0123456789abcdef0123456789abcdef",
+            "--result-frame",
+            "--",
+            "/bin/sh",
+            "-c",
+            r"printf '\377\000'; printf '\200' >&2; exit 200",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(131), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no command was dispatched"));
 }
 
 #[test]
@@ -3329,4 +3891,319 @@ fn status_and_exec_refuse_regular_file_at_recorded_socket_path() {
             .contains("socket")
     );
     assert_eq!(std::fs::read(file).unwrap(), b"sentinel");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn purge_refuses_unknown_instance_artifact_without_mutating_disk() {
+    let fixture = ModernPurgeFixture::new();
+    write_modern_purge_file(&fixture.relay, "test/user-data", b"valuable");
+    fixture.assert_refusal(
+        None,
+        &["test/user-data".into()],
+        "purge found an unfamiliar slot entry",
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn purge_owner_or_disk_mismatch_preserves_instance_files() {
+    let fixture = ModernPurgeFixture::new();
+    for (field, wrong) in [
+        ("owner", "foreign"),
+        ("disk-id", "ffffffffffffffffffffffffffffffff"),
+    ] {
+        fixture.assert_refusal(
+            Some((field, wrong)),
+            &[],
+            "positive exact VZ stop/flush/custody proof missing or mismatched",
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn corrupt_receipt_and_disk_proofs_refuse_without_mutating_files() {
+    for path in [
+        format!("receipts/test/{PURGE_ATTEMPT}.json"),
+        "test/disk.json".into(),
+    ] {
+        let fixture = ModernPurgeFixture::new();
+        write_modern_purge_file(&fixture.relay, &path, b"{bad");
+        fixture.assert_refusal(None, &[], "key must be a string");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn purge_after_marker_deletion_uses_receipt_and_preserves_receipt() {
+    let fixture = ModernPurgeFixture::new();
+    let receipt = receipt_path(&fixture.relay, "test", PURGE_ATTEMPT);
+    let exact_receipt = std::fs::read(&receipt).unwrap();
+    let output = fixture.purge(None);
+    expect_success(&output);
+    let typed = json_stdout(&output);
+    assert_eq!(typed["schema"], "veltile.dev/vz-purge-completion/v1");
+    assert_eq!(typed["name"], "test");
+    assert_eq!(typed["owner_run_id"], "run-1");
+    assert_eq!(typed["generation"], PURGE_GEN);
+    assert_eq!(typed["attempt_id"], PURGE_ATTEMPT);
+    assert_eq!(typed["disk_id"], PURGE_DISK);
+    for (field, path) in [
+        (
+            "prepared_sha256",
+            format!("receipts/test/purge.{PURGE_GEN}.prepared.json"),
+        ),
+        (
+            "completed_sha256",
+            format!("receipts/test/purge.{PURGE_GEN}.completed.json"),
+        ),
+        (
+            "stop_receipt_sha256",
+            format!("receipts/test/{PURGE_ATTEMPT}.json"),
+        ),
+        (
+            "terminal_sha256",
+            format!("terminals/test/{PURGE_ATTEMPT}.json"),
+        ),
+        (
+            "stop_intent_sha256",
+            format!("vz-stop/test/{PURGE_ATTEMPT}.intent.json"),
+        ),
+        (
+            "flush_witness_sha256",
+            format!("vz-stop/test/{PURGE_ATTEMPT}.flush.json"),
+        ),
+    ] {
+        assert_eq!(
+            typed[field],
+            checked_fixture_sha256(&fixture.relay.state.join(path))
+        );
+    }
+    assert!(!fixture.relay.state.join("test").exists());
+    assert!(
+        !fixture
+            .relay
+            .state
+            .join("locks/test.purge-pending")
+            .exists()
+    );
+    assert_file_bytes(&receipt, &exact_receipt);
+    let replay = fixture.purge(None);
+    expect_success(&replay);
+    assert_eq!(replay.stdout, output.stdout);
+    assert_file_bytes(&receipt, &exact_receipt);
+    assert_file_bytes(
+        fixture.relay.state.join("checked-wire.trace"),
+        b"q\nARM\nQ\n",
+    );
+}
+
+/// The merged platform dispatcher must never reinterpret VZ retirement
+/// records as Firecracker ownership. Use a private regular-file fixture
+/// without a provider or a listening guest socket.
+#[cfg(target_os = "linux")]
+struct VzOnlyFixture {
+    root: PathBuf,
+    state: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+const VZ_ONLY_OWNER: &str = "p1111111111111111111111111111111111111111111111111111111111111111";
+#[cfg(target_os = "linux")]
+const VZ_ONLY_GENERATION: &str = "22222222222222222222222222222222";
+#[cfg(target_os = "linux")]
+const VZ_ONLY_ATTEMPT: &str = "33333333333333333333333333333333";
+#[cfg(target_os = "linux")]
+const VZ_ONLY_DISK: &str = "44444444444444444444444444444444";
+
+#[cfg(target_os = "linux")]
+impl VzOnlyFixture {
+    fn new() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let serial = RELAY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("vz-only-{}-{serial}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let fixture = Self {
+            state: root.join("state"),
+            root,
+        };
+        for path in [
+            "",
+            "locks",
+            "demo",
+            "receipts",
+            "receipts/demo",
+            "terminals",
+            "terminals/demo",
+            "vz-stop",
+            "vz-stop/demo",
+        ] {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(fixture.state.join(path))?;
+        }
+        fixture.write("locks/demo.lifecycle", b"")?;
+        fixture.write("locks/vsock-cid.lock", b"")?;
+        fixture.seed_vz_records()?;
+        Ok(fixture)
+    }
+
+    fn write(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(self.state.join(path))?
+            .write_all(bytes)
+    }
+
+    fn seed_vz_records(&self) -> std::io::Result<()> {
+        let tuple = json!({
+            "name":"demo", "owner_run_id":VZ_ONLY_OWNER,
+            "generation":VZ_ONLY_GENERATION, "attempt_id":VZ_ONLY_ATTEMPT,
+            "disk_id":VZ_ONLY_DISK,
+        });
+        let mut instance = tuple.clone();
+        instance["transport"] = "unix".into();
+        self.write(
+            "demo/instance.json",
+            &serde_json::to_vec(&instance).map_err(std::io::Error::other)?,
+        )?;
+        self.write(
+            "demo/disk.json",
+            &serde_json::to_vec(&tuple).map_err(std::io::Error::other)?,
+        )?;
+        let mut receipt = tuple.clone();
+        receipt["schema"] = 1.into();
+        receipt["flush"] = "confirmed".into();
+        receipt["vz_retirement_proof"] = json!({"schema":1,"terminal_sha256":"a".repeat(64)});
+        self.write(
+            &format!("receipts/demo/{VZ_ONLY_ATTEMPT}.json"),
+            &serde_json::to_vec(&receipt).map_err(std::io::Error::other)?,
+        )?;
+        self.write(
+            "receipts/demo/resume.json",
+            &serde_json::to_vec(&tuple).map_err(std::io::Error::other)?,
+        )?;
+        self.write(
+            &format!("terminals/demo/{VZ_ONLY_ATTEMPT}.json"),
+            &serde_json::to_vec(&tuple).map_err(std::io::Error::other)?,
+        )?;
+        for phase in ["intent", "flush"] {
+            self.write(
+                &format!("vz-stop/demo/{VZ_ONLY_ATTEMPT}.{phase}.json"),
+                &serde_json::to_vec(&tuple).map_err(std::io::Error::other)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn command(&self, verb: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vmicro"));
+        command
+            .env("VMICRO_CONFIG", self.root.join("absent.toml"))
+            .env("VMICRO_STATE_DIR", &self.state)
+            .env("VMICRO_FC_BIN", "/not-a-provider/firecracker")
+            .args([
+                verb,
+                "--name",
+                "demo",
+                "--owner",
+                VZ_ONLY_OWNER,
+                "--generation",
+                VZ_ONLY_GENERATION,
+                "--attempt",
+                VZ_ONLY_ATTEMPT,
+                "--flush-guest",
+            ]);
+        command
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for VzOnlyFixture {
+    fn drop(&mut self) {
+        // The exclusively created per-test root is fixture-only, never a VM.
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Eq, PartialEq)]
+struct VzOnlyEntry {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    mode: u32,
+    bytes: Option<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+fn vz_only_snapshot(root: &std::path::Path) -> std::io::Result<Vec<VzOnlyEntry>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut pending = vec![root.to_path_buf()];
+    let mut entries = Vec::new();
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path)?;
+        let bytes = if metadata.is_dir() {
+            for entry in std::fs::read_dir(&path)? {
+                pending.push(entry?.path());
+            }
+            None
+        } else {
+            Some(std::fs::read(&path)?)
+        };
+        entries.push(VzOnlyEntry {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            mode: metadata.mode(),
+            bytes,
+        });
+    }
+    entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    Ok(entries)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_stop_never_uses_vz_only_terminal_records() -> std::io::Result<()> {
+    let fixture = VzOnlyFixture::new()?;
+    let before = vz_only_snapshot(&fixture.root)?;
+    let result = fixture.command("stop").output()?;
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert_eq!(result.stdout, b"");
+    let diagnostic = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        diagnostic.contains("Linux Stop evidence unavailable")
+            && diagnostic.contains("no launch history"),
+        "{diagnostic}"
+    );
+    assert_eq!(vz_only_snapshot(&fixture.root)?, before);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_purge_never_uses_vz_only_retirement_records() -> std::io::Result<()> {
+    let fixture = VzOnlyFixture::new()?;
+    let before = vz_only_snapshot(&fixture.root)?;
+    let result = fixture
+        .command("purge")
+        .args(["--disk-id", VZ_ONLY_DISK])
+        .output()?;
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert_eq!(result.stdout, b"");
+    let diagnostic = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        diagnostic.contains("Purge does not address current generation"),
+        "{diagnostic}"
+    );
+    assert_eq!(vz_only_snapshot(&fixture.root)?, before);
+    Ok(())
 }

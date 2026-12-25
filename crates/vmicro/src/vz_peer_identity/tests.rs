@@ -350,3 +350,25 @@ fn deadline_and_ordinary_protocol_failure_never_return_a_peer_flush_proof() {
     drop(owner);
     worker.join().unwrap();
 }
+
+#[test]
+fn retained_process_filter_reports_the_original_child_exit() {
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let binding = read_live_process(i32::try_from(child.id()).unwrap()).unwrap();
+    let wrong = HelperIdentity {
+        birth: binding.birth + 1,
+        ..binding
+    };
+    assert!(ExitWatch::register(wrong).is_err());
+    let watch = ExitWatch::register(binding).unwrap();
+    watch.require_live().unwrap();
+    // EOF allows this independently scoped test child to exit normally.
+    drop(child.stdin.take());
+    watch.confirm_exit(Instant::now() + BUDGET).unwrap();
+    assert!(child.wait().unwrap().success());
+}

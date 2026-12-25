@@ -90,6 +90,7 @@ fn terminal() -> serde_json::Value {
         "attempt_id": BINDING.attempt,
         "monotonic_ns": 12,
         "stop_reason": "requested",
+        "provider_state": "stopped", "stop_control_claim_id": BINDING.claim,
         "spawn_claim_id": BINDING.claim,
         "flush_outcome": "unknown"
     })
@@ -172,6 +173,24 @@ fn unrelated_death_or_unconfirmed_runner_flush_never_passes() {
 }
 
 #[test]
+fn preview_signal_terminals_and_wrong_control_claims_never_authorize_retirement() {
+    for invalid in [None, Some("99999999999999999999999999999999")] {
+        let fixture = Fixture::new();
+        let mut event = terminal();
+        if let Some(claim) = invalid {
+            event["stop_control_claim_id"] = serde_json::json!(claim);
+        } else {
+            event
+                .as_object_mut()
+                .unwrap()
+                .remove("stop_control_claim_id");
+        }
+        sealed_fixture(&fixture.terminal(), &serde_json::to_vec(&event).unwrap());
+        assert!(fixture.exact(real_sync).is_err());
+    }
+}
+
+#[test]
 // MAX_EVENT_BYTES is a small protocol constant, far below usize range.
 #[allow(clippy::cast_possible_truncation)]
 fn missing_legacy_and_invalid_exact_terminal_are_not_proof() {
@@ -190,6 +209,7 @@ fn missing_legacy_and_invalid_exact_terminal_are_not_proof() {
         ("spawn_claim_id", serde_json::json!("other")),
         ("monotonic_ns", serde_json::json!(0)),
         ("stop_reason", serde_json::json!("helper_exit")),
+        ("provider_state", serde_json::json!("running")),
         ("flush_outcome", serde_json::json!("confirmed")),
     ] {
         let mut bytes = terminal();
@@ -318,7 +338,7 @@ fn optional_payload_is_bound_and_remains_readable_as_an_ordinary_receipt() {
     let f = Fixture::new();
     let bytes = serde_json::to_vec(&terminal()).unwrap();
     sealed_fixture(&f.terminal(), &bytes);
-    let proof = f.exact(real_sync).unwrap();
+    let proof = link_control_cleanup(f.exact(real_sync).unwrap(), b"exact intent", b"exact flush");
     let candidate =
         with_retirement_proof(ordinary_receipt(), &proof, ReceiptSlot::NewScoped).unwrap();
     let wire = serde_json::to_value(candidate).unwrap();
@@ -328,6 +348,8 @@ fn optional_payload_is_bound_and_remains_readable_as_an_ordinary_receipt() {
             "schema": 1,
             "spawn_claim_id": BINDING.claim,
             "terminal_sha256": crate::sha256_hex(&bytes),
+            "stop_intent_sha256": crate::sha256_hex(b"exact intent"),
+            "flush_witness_sha256": crate::sha256_hex(b"exact flush"),
             "helper_pid": BINDING.pid,
             "helper_proc_start": BINDING.proc_start,
         })
@@ -355,7 +377,7 @@ fn optional_payload_is_bound_and_remains_readable_as_an_ordinary_receipt() {
 fn existing_legacy_or_mismatched_receipt_is_never_backfilled() {
     let f = Fixture::new();
     sealed_fixture(&f.terminal(), &serde_json::to_vec(&terminal()).unwrap());
-    let proof = f.exact(real_sync).unwrap();
+    let proof = link_control_cleanup(f.exact(real_sync).unwrap(), b"exact intent", b"exact flush");
     for (receipt, slot) in [
         (ordinary_receipt(), ReceiptSlot::Existing),
         (ordinary_receipt(), ReceiptSlot::LegacyOrUnknown),

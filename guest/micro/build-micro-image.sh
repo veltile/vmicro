@@ -55,9 +55,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+source "$SCRIPT_DIR/rootfs-mountpoints.sh"
+require_fresh_rootfs_output "$OUTPUT_DIR" || die "fresh output directory required"
 mkdir -p "$OUTPUT_DIR" "$ROOTFS_MOUNT"
 VMAGENT_BIN="${VMAGENT_BIN:-}"
-REQUIRED_COMMANDS=(curl sha256sum truncate mkfs.ext4 mount umount tar od dd tr install readelf grep)
+REQUIRED_COMMANDS=(curl sha256sum truncate mkfs.ext4 mount umount tar od dd tr install readelf grep stat debugfs e2fsck)
 [[ -n "$KERNEL_BIN" ]] || REQUIRED_COMMANDS+=(gunzip)
 if [[ -z "$VMAGENT_BIN" ]]; then
     REQUIRED_COMMANDS+=(cargo rustc rustup uname)
@@ -148,6 +150,10 @@ install -m 0755 "$VMAGENT_BIN" "$ROOTFS_MOUNT/vmagent"
 
 umount "$ROOTFS_MOUNT"
 MOUNTED=0
+
+# The Firecracker root is read-only: PID 1 cannot create absent mountpoints.
+# Prepare and verify the new, unmounted ext4 image before committing its hash.
+prepare_rootfs_mountpoints "$ROOTFS_IMAGE" || die "rootfs mountpoint verification failed"
 
 ROOTFS_SHA256="$(sha256sum "$ROOTFS_IMAGE" | cut -d ' ' -f 1)"
 cat > "$OUTPUT_DIR/manifest" <<EOF

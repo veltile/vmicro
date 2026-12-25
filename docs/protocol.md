@@ -72,7 +72,7 @@ serving after a refused request.
 ## Fail-closed rules
 
 - Unknown opcodes, truncated replies, announced frames above the cap, and
-  exit codes outside 0..=255 fail closed on the host side.
+  terminal outcomes outside the range specified for the opcode fail closed on the host side.
 - A frame announcing more than `MAX_FRAME_BYTES`, or a frame truncated by
   EOF, destroys frame alignment; the relay answers with one ERROR frame
   (when it can) and exits non-zero so init/supervision restarts it on a
@@ -147,12 +147,26 @@ currently registered process group. Relay v2.0 fails closed for STREAM with
 ERROR `stream op not supported
 by relay v2.0`; no partial stream behavior is implemented.
 
-For vmagent (crates/guest-agent), the v2.0 semantics above are replicated
-byte-for-byte: Linux advertises mask `0x3D` (v2, CANCEL, EXEC2, STATS, and root flush), or `0x7D` in the Firecracker listener mode, which adds workspace flush; other platforms advertise `0x0D` (v2, CANCEL, and EXEC2).
-Versioned PING (`0x50 0x02`) returns `0x50` followed by that platform mask.
-The Linux handler acknowledges FLUSH_ROOT after `syncfs` on `/`. In Firecracker listener mode it also requires a separately mounted workspace and successful `syncfs` there. Feature `0x40` confirms the latter; older agents advertising only `0x20` do not satisfy Firecracker's stop check. EXEC2 deadlines kill the child process group
-and refuse with ERROR `EXEC2 deadline exceeded; child process group
-killed`, and CANCEL acknowledgement bytes are identical. vmagent's AF_UNIX
+vmagent (crates/guest-agent) adds feature bit 0x80 for EXEC_RESULT.
+Linux advertises mask 0xBD (v2, CANCEL, EXEC2, STATS, root flush, EXEC_RESULT),
+or 0xFD in the Firecracker listener mode (also workspace flush). Host test
+agents on other Unix systems advertise 0x8D. Versioned PING returns
+0x50 followed by that platform mask; the reference relay's mask is unchanged.
+
+EXEC_RESULT (0x72, r) uses the EXEC2 request and reply layout with both
+opcodes replaced by 0x72. Reply status 0..=255 is a normal exit, while
+257..=383 is signal 1..=127 (status minus 256). The host sends it only when
+the peer advertises support. It never infers a signal from an EXEC2 code.
+There is no retry/fallback after sending a workload request.
+
+The Linux handler acknowledges FLUSH_ROOT after syncfs on /. In Firecracker
+listener mode it also requires a separately mounted workspace and successful
+syncfs there. Feature 0x40 confirms the latter; older agents advertising
+only 0x20 do not satisfy Firecracker's stop check. The agent uses one local
+monotonic deadline after converting the request's epoch milliseconds. On
+expiry it refuses with ERROR "EXEC2 deadline exceeded; no complete child
+result", trying to stop a still-tracked child group but not claiming that
+the entire workload is gone. CANCEL acknowledgement bytes are unchanged. vmagent's AF_UNIX
 `--listen` mode serves one thread per connection, so a CANCEL can reach a
 group whose EXEC is still draining on another connection (the sequential
 console mode keeps the relay's limitation). The vsock modes are sequential
@@ -229,3 +243,70 @@ On Unix, redirected input and the RPC share one monotonic host timeout;
 a pipe that does not reach EOF in time exits 128. A timed-out host exchange
 does not prove guest-process cancellation. OP_STREAM remains unsupported by
 the agent and is refused.
+
+### Managed Linux guest checked-shutdown extension v1
+
+This is a separate negotiated extension to the existing bounded frame
+envelope. It is not a new bit in the one-byte v2 feature mask. The engine
+sends `q 01` and requires `q 01` in reply on the **same already
+authenticated Firecracker or Apple VZ guest stream** before sending any
+shutdown request. Non-managed guest transports do not advertise it.
+The host-to-guest request and ACK are:
+
+| Frame | Fixed body |
+| --- | --- |
+| Shutdown | `Q 01` + 16-byte attempt + 16-byte boot nonce + 16-byte fresh request ID + u32 BE work budget (1–15000 ms) |
+| Quiesced/synced ACK | `Q 01` + the identical attempt, nonce and request ID |
+
+No positive response permits host cleanup or proves guest power state.
+The host must independently verify the terminal state and exit of the
+original provider; any uncertainty keeps the attempt in HOLD. A failed
+feature probe, authorization, deadline, sync or exact ACK has no legacy
+FLUSH, numeric signal, reconnect, or force fallback.
+
+The Linux guest requires an explicit kernel boot binding
+(`vmagent.shutdown_attempt=<32 lowercase hex>` and
+`vmagent.shutdown_nonce=<32 lowercase hex>`), a supported PID-1 vsock
+profile with no forwards, and a boot-pinned ext4 root and workspace.
+Firecracker uses a separate workspace block device; Apple VZ uses a
+workspace directory on the same ext4 root. The kernel-reported bound
+peer must be the host CID.
+The boot nonce is generation correlation, not a secret from guest root.
+This is a cooperative guest protocol, not attestation against malicious
+guest root: it can change data or shut down its own VM. The host must
+protect its launch and endpoint ownership independently.
+
+On admission, the sequential guest accept loop locks out all subsequent
+commands. It waits for earlier workloads including detached processes to
+end naturally, and syncs the held root and workspace descriptors. It
+writes an exact ACK only within its budget, before native guest poweroff.
+Combined guest failure paths are fail-closed: an authenticated failure
+after admission does not reopen execution. A failed poweroff after a
+positive ACK is still HOLD unless the host has independent exit proof.
+
+For the Apple VZ candidate the helper is separately armed through
+`VZCT2|ARM` while the runner holds the exact existing guest stream.
+Arming admits no provider stop action; the helper refuses new/pending
+bridge pairs but keeps that single existing pair. A matched `Q` ACK
+comes from the guest and does not come from the helper control socket.
+Only the guest powers itself off. A managed host Stop without
+`--flush-guest`, the exact helper ARM acknowledgement or a qualified
+guest profile cannot fall back to signaling a numeric PID. The host
+observes the original helper separately from the authenticated
+guest-origin `.stopped` terminal checkpoint. The helper does not remove
+the authoritative managed instance marker; only the runner that proved
+the exact guest ACK and recorded a durable receipt can clean it up.
+Production qualification still requires native acceptance.
+
+### Live agent event journal v1
+
+The exact current authenticated guest stream negotiates `l 01`, then
+requests `L 01` and a u64 BE sequence cursor. The response carries
+`L 01`, u64 BE oldest, u64 BE next (exclusive), u16 BE count, then
+17-byte records: u64 sequence, u64 monotonic milliseconds, u8 event kind.
+At most 128 events remain; oldest greater than requested cursor is an
+eviction gap. Only actual typed initialization, execution, copy and
+export reply/refusal events enter the journal. No workload output, argv,
+environment, paths, arbitrary messages or secrets are exported.
+This is live agent diagnostics, not boot/kernel console, post-stop
+history or attestation against malicious guest root.

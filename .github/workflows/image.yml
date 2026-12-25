@@ -29,6 +29,8 @@ jobs:
           sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu cpio curl xz-utils e2fsprogs qemu-utils
       - name: Test
         run: cargo test --locked
+      - name: Test rootfs mountpoint packaging
+        run: bash guest/micro/test-rootfs-mountpoints.sh
       - name: Build static vmagent (both arches)
         run: |
           cargo build -p guest-agent --release --target aarch64-unknown-linux-musl
@@ -88,8 +90,8 @@ jobs:
           sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env VMAGENT_BIN=target/aarch64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/arm64/Image" bash guest/micro/build-micro-image.sh arm64
           verify_kernel x86_64 bzImage "$KERNEL_IMAGE_SHA256_X86_64" KERNEL_IMAGE_SHA256_X86_64
           sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env VMAGENT_BIN=target/x86_64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/x86_64/bzImage" bash guest/micro/build-micro-image.sh x86_64
+      # Never publish a partially built or unverified rootfs as a guest image.
       - uses: actions/upload-artifact@v6
-        if: always()
         with:
           name: micro-guest-images
           path: |

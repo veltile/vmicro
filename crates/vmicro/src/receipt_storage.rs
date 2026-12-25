@@ -4,6 +4,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod exclusive;
+
 #[derive(Clone, Copy, Debug)]
 // Consumed across the crate-root boundary from a non-exportable bin-crate
 // module tree; `clippy::redundant_pub_crate` cannot model that use.
