@@ -894,22 +894,116 @@ mod proc_identity {
     use super::ApiProbe;
     use std::path::Path;
 
-    /// Observe the per-attempt API socket for teardown evidence: a vanished
-    /// socket file, or a socket file with no listener behind it, means
-    /// nothing answers; an unexpected probe error is evidence absent.
+    use std::fs::{File, Metadata, OpenOptions};
+    use std::io;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+
+    /// Filesystem entry identity for a conservative socket observation.
+    /// This is not provider identity or permission to retire a generation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct EntryIdentity {
+        device: u64,
+        inode: u64,
+        mode: u32,
+        ctime: i64,
+        ctime_nsec: i64,
+    }
+
+    impl EntryIdentity {
+        fn from_metadata(metadata: &Metadata) -> Self {
+            Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                mode: metadata.mode(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            }
+        }
+    }
+
+    fn socket_entry(path: &Path) -> Result<Option<EntryIdentity>, &'static str> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_socket() => {
+                Ok(Some(EntryIdentity::from_metadata(&metadata)))
+            }
+            Ok(_) => Err("api socket entry is not a socket"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("api socket entry could not be inspected"),
+        }
+    }
+
+    fn hold_parent(parent: &Path) -> io::Result<File> {
+        // Resolve only the exact canonical pathname, not an ancestor alias.
+        // A missing parent or a symlink is uncertainty, not a silent socket.
+        if parent.canonicalize()? != parent {
+            return Err(io::Error::other("api socket parent was not canonical"));
+        }
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(parent)
+    }
+
+    fn parent_unchanged(parent: &Path, held: &File, expected: EntryIdentity) -> bool {
+        parent.canonicalize().is_ok_and(|path| path == parent)
+            && std::fs::symlink_metadata(parent).is_ok_and(|metadata| {
+                metadata.is_dir() && EntryIdentity::from_metadata(&metadata) == expected
+            })
+            && held.metadata().is_ok_and(|metadata| {
+                metadata.is_dir() && EntryIdentity::from_metadata(&metadata) == expected
+            })
+    }
+
+    /// Observe a named API socket only within a stable held direct parent.
+    /// Linux reports ECONNREFUSED for ordinary files as well as stale Unix
+    /// sockets; it is evidence of silence ONLY for the same socket inode.
+    /// An alias, replacement, disappearance during the probe, or permission
+    /// error is unknown. This path observation never replaces the managed
+    /// launch journal's same-stream provider identity and terminal receipt.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    // Re-exported by `firecracker` toward the crate root; `pub(crate)` is
-    // the narrowest visibility that spans that chain.
     #[allow(clippy::redundant_pub_crate)]
     pub(crate) fn probe_api_socket(path: &Path) -> ApiProbe {
-        use std::os::unix::net::UnixStream;
-        match UnixStream::connect(path) {
-            Ok(_) => ApiProbe::Answering,
-            Err(error) => match error.raw_os_error() {
-                Some(libc::ENOENT | libc::ECONNREFUSED) => ApiProbe::Silent,
-                Some(libc::ENOTSOCK) => ApiProbe::Unknown("api socket is not a socket"),
-                _ => ApiProbe::Unknown("api socket probe failed"),
-            },
+        use micro_rpc::{ByteStreamDialer as _, UnixSocketDialer};
+        probe_api_socket_with(path, || {
+            let dialer = UnixSocketDialer::new(path).map_err(io::Error::other)?;
+            dialer
+                .dial(std::time::Instant::now() + super::API_TIMEOUT)
+                .map(drop)
+        })
+    }
+
+    pub(super) fn probe_api_socket_with(
+        path: &Path,
+        connect: impl FnOnce() -> io::Result<()>,
+    ) -> ApiProbe {
+        let Some(parent) = path.parent() else {
+            return ApiProbe::Unknown("api socket has no direct parent");
+        };
+        let Ok(held) = hold_parent(parent) else {
+            return ApiProbe::Unknown("api socket parent unavailable or aliased");
+        };
+        let Ok(metadata) = held.metadata() else {
+            return ApiProbe::Unknown("api socket parent could not be inspected");
+        };
+        let expected_parent = EntryIdentity::from_metadata(&metadata);
+        if !parent_unchanged(parent, &held, expected_parent) {
+            return ApiProbe::Unknown("api socket parent changed");
+        }
+        let before = match socket_entry(path) {
+            Ok(identity) => identity,
+            Err(reason) => return ApiProbe::Unknown(reason),
+        };
+        let result = before.map(|_| connect());
+        if !parent_unchanged(parent, &held, expected_parent) || socket_entry(path) != Ok(before) {
+            return ApiProbe::Unknown("api socket entry or parent changed during probe");
+        }
+        match result {
+            None => ApiProbe::Silent,
+            Some(Ok(())) => ApiProbe::Answering,
+            Some(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                ApiProbe::Silent
+            }
+            Some(Err(_)) => ApiProbe::Unknown("api socket probe failed"),
         }
     }
 
@@ -921,7 +1015,7 @@ mod proc_identity {
     #[cfg(target_os = "linux")]
     pub(super) fn peer_credentials(
         stream: &std::os::unix::net::UnixStream,
-    ) -> std::io::Result<super::PeerCred> {
+    ) -> io::Result<super::PeerCred> {
         use std::os::fd::AsRawFd;
         let mut credentials = libc::ucred {
             pid: 0,
@@ -944,13 +1038,13 @@ mod proc_identity {
             )
         } != 0
         {
-            return Err(std::io::Error::last_os_error());
+            return Err(io::Error::last_os_error());
         }
         if length as usize != size_of::<libc::ucred>() || credentials.pid <= 1 {
-            return Err(std::io::Error::other("invalid provider peer credentials"));
+            return Err(io::Error::other("invalid provider peer credentials"));
         }
         Ok(super::PeerCred {
-            pid: u32::try_from(credentials.pid).map_err(std::io::Error::other)?,
+            pid: u32::try_from(credentials.pid).map_err(io::Error::other)?,
             uid: credentials.uid,
             gid: credentials.gid,
         })
@@ -4524,13 +4618,17 @@ mod tests {
     #[test]
     fn api_socket_probe_distinguishes_listening_silent_and_not_a_socket() {
         use std::os::unix::net::UnixListener;
-        let root = std::env::temp_dir().join(format!("vmicro-fc-probe-{}", std::process::id()));
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("vmicro-fc-probe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("firecracker.socket");
         let listener = UnixListener::bind(&path).unwrap();
         assert_eq!(probe_api_socket(&path), ApiProbe::Answering);
         drop(listener);
+        assert_eq!(probe_api_socket(&path), ApiProbe::Silent);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(probe_api_socket(&path), ApiProbe::Silent);
         assert_eq!(
@@ -4541,6 +4639,135 @@ mod tests {
         std::fs::write(&plain, b"not a socket").unwrap();
         assert!(matches!(probe_api_socket(&plain), ApiProbe::Unknown(_)));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_socket_probe_refuses_non_socket_and_aliased_entries_without_dial() {
+        use std::cell::Cell;
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("vmicro-fc-foreign-probe-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let plain = root.join("plain");
+        std::fs::write(&plain, b"not a socket").unwrap();
+        let alias = root.join("alias");
+        let dangling = root.join("dangling");
+        symlink(&plain, &alias).unwrap();
+        symlink(root.join("missing"), &dangling).unwrap();
+        let subdir = root.join("directory");
+        std::fs::create_dir(&subdir).unwrap();
+        let parent_alias = root.join("parent-alias");
+        symlink(&subdir, &parent_alias).unwrap();
+        let calls = Cell::new(0);
+        for path in [
+            plain,
+            alias,
+            dangling,
+            subdir,
+            parent_alias.join("missing"),
+            root.join("missing-parent/socket"),
+        ] {
+            let result = proc_identity::probe_api_socket_with(&path, || {
+                calls.set(calls.get() + 1);
+                Err(std::io::Error::from_raw_os_error(libc::ECONNREFUSED))
+            });
+            assert!(
+                matches!(result, ApiProbe::Unknown(_)),
+                "{path:?}: {result:?}"
+            );
+        }
+        assert_eq!(calls.get(), 0, "foreign entries must not be dialed");
+        assert_eq!(probe_api_socket(&root.join("missing")), ApiProbe::Silent);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_socket_probe_refuses_disappearance_or_replacement_during_dial() {
+        use std::os::unix::net::UnixListener;
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("vmicro-fc-race-probe-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("socket");
+        let listener = UnixListener::bind(&path).unwrap();
+        let gone = proc_identity::probe_api_socket_with(&path, || {
+            std::fs::remove_file(&path)?;
+            Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+        });
+        assert!(matches!(gone, ApiProbe::Unknown(_)));
+        drop(listener);
+        let listener = UnixListener::bind(&path).unwrap();
+        let replacement = proc_identity::probe_api_socket_with(&path, || {
+            std::fs::remove_file(&path)?;
+            std::fs::write(&path, b"foreign")?;
+            Ok(())
+        });
+        assert!(matches!(replacement, ApiProbe::Unknown(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
+        drop(listener);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Real Linux socket-type inode with no listener; the injected connect
+    /// result lets us exercise metadata races without a live VM or socket
+    /// creation capability in restricted build runners.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn api_socket_probe_linux_inode_refusal_and_race_without_listener() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::FileTypeExt as _;
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("vmicro-fc-inode-probe-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("socket");
+        let make_inode = |leaf: &Path, kind: libc::mode_t| {
+            let name = CString::new(leaf.as_os_str().as_bytes()).unwrap();
+            // SAFETY: name is a NUL-terminated path in this disposable test
+            // directory. S_IFSOCK/S_IFIFO are not device nodes; dev=0.
+            assert_eq!(unsafe { libc::mknod(name.as_ptr(), kind | 0o600, 0) }, 0);
+        };
+        make_inode(&path, libc::S_IFSOCK);
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        let refused = || Err(std::io::Error::from_raw_os_error(libc::ECONNREFUSED));
+        assert_eq!(
+            proc_identity::probe_api_socket_with(&path, refused),
+            ApiProbe::Silent
+        );
+        let wrong = proc_identity::probe_api_socket_with(&path, || {
+            std::fs::remove_file(&path)?;
+            make_inode(&path, libc::S_IFIFO);
+            refused()
+        });
+        assert!(matches!(wrong, ApiProbe::Unknown(_)));
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
+        let fifo = proc_identity::probe_api_socket_with(&path, || Ok(()));
+        assert!(matches!(fifo, ApiProbe::Unknown(_)));
+        std::fs::remove_file(&path).unwrap();
+        make_inode(&path, libc::S_IFSOCK);
+        let disappeared = proc_identity::probe_api_socket_with(&path, || {
+            std::fs::remove_file(&path)?;
+            Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+        });
+        assert!(matches!(disappeared, ApiProbe::Unknown(_)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

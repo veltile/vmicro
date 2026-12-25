@@ -1,4 +1,6 @@
 [default]
+# Exact executable name from e2fsprogs; do not suppress other words.
+extend-ignore-re = ['\bmke2fs\b']
 extend-ignore-identifiers-re = [
     "(?i)vsock",
     "(?i)hvsock",

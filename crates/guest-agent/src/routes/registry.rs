@@ -105,7 +105,7 @@ pub(super) struct Session {
     pub(super) gate: Mutex<Gate>,
 }
 
-/// Opaque single-use server-side lease. Not clonable or wire-decodable.
+/// Opaque single-use server-side lease. Not cloneable or wire-decodable.
 #[derive(Debug)]
 pub struct RouteLease(Arc<Session>);
 
