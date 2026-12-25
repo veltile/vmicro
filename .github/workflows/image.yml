@@ -11,7 +11,12 @@ permissions:
 
 jobs:
   build:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # A newly rebuilt kernel must be reviewed and re-pinned; never substitute it
+    # for this known input on an unrelated successful workflow_run.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.id == 49032605921)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -60,33 +65,12 @@ jobs:
           cargo build -p guest-agent --release --target aarch64-unknown-linux-musl
           cargo build -p guest-agent --release --target x86_64-unknown-linux-musl
           sha256sum target/*/release/vmagent
-      - name: Resolve micro-kernel run
-        id: kernel-run
+      - name: Test reviewed kernel input verification
+        run: python3 -B guest/micro/test-reviewed-kernels.py
+      - name: Download and verify exact reviewed kernel artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
-            run_id="${{ github.event.workflow_run.id }}"
-          else
-            run_id="$(gh run list --workflow kernel.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
-          fi
-          [[ "$run_id" =~ ^[0-9]+$ ]] || { echo "Could not resolve a successful micro-kernel run" >&2; exit 1; }
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-      - name: Download arm64 kernel artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: kernel-arm64
-          path: kernels/arm64
-          github-token: ${{ github.token }}
-          run-id: ${{ steps.kernel-run.outputs.run_id }}
-      - name: Download x86_64 kernel artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: kernel-x86_64
-          path: kernels/x86_64
-          github-token: ${{ github.token }}
-          run-id: ${{ steps.kernel-run.outputs.run_id }}
+        run: python3 -B guest/micro/fetch-reviewed-kernels.py --out kernels
       - name: Build guest images
         env:
           ALPINE_VERSION: "3.25.0"
@@ -103,7 +87,7 @@ jobs:
           verify_kernel() {
             local arch="$1" image="$2" pin="$3" pin_name="$4" dir="kernels/$1" actual
             [[ -s "$dir/$image" && -s "$dir/SHA256SUMS" ]] || { echo "Missing $image or SHA256SUMS in $dir" >&2; exit 1; }
-            # Artifact download skips hidden .config; validate only the image entry.
+            # The exact archive, config and image have already been verified together.
             grep -E "^[[:xdigit:]]{64}  ${image}$" "$dir/SHA256SUMS" > "$dir/image.SHA256SUMS" || { echo "No checksum entry for $image in $dir/SHA256SUMS" >&2; exit 1; }
             (cd "$dir" && sha256sum --check --strict image.SHA256SUMS)
             [[ "$pin" != *PLACEHOLDER* ]] || { echo "$pin_name is PLACEHOLDER; refusing to build $arch until the lead pins its digest" >&2; exit 1; }
@@ -111,8 +95,8 @@ jobs:
             [[ "$actual" == "$pin" ]] || { echo "$arch kernel digest mismatch: expected $pin, got $actual" >&2; exit 1; }
           }
           verify_kernel arm64 Image "$KERNEL_IMAGE_SHA256_ARM64" KERNEL_IMAGE_SHA256_ARM64
-          sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env VMAGENT_BIN=target/aarch64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/arm64/Image" bash guest/micro/build-micro-image.sh arm64
           verify_kernel x86_64 bzImage "$KERNEL_IMAGE_SHA256_X86_64" KERNEL_IMAGE_SHA256_X86_64
+          sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env VMAGENT_BIN=target/aarch64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/arm64/Image" bash guest/micro/build-micro-image.sh arm64
           sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env VMAGENT_BIN=target/x86_64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/x86_64/bzImage" bash guest/micro/build-micro-image.sh x86_64
       # Never publish a partially built or unverified rootfs as a guest image.
       - uses: actions/upload-artifact@v6
