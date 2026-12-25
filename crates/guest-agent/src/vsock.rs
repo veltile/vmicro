@@ -3,7 +3,7 @@
 //! The dial half ([`connect_host`]/[`connect`]) is the VZ runtime
 //! transport: the guest agent dials the HOST side of the guest's
 //! virtio-socket device and serves the same framed protocol as the console
-//! mode. The macOS helper (`helpers/vz-micro`, see `docs/vz-helper.md`)
+//! mode. The macOS helper (`helpers/vz-micro`, see `README.md#build-and-configure`)
 //! registers a listener on the guest vsock control port and bridges each
 //! accepted connection to an `AF_UNIX` socket on the host, so the dial is
 //! the guest half of that bridge: `socket(AF_VSOCK)` + connect to CID 2

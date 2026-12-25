@@ -297,7 +297,7 @@ fn finish_options(
 }
 
 /// The process exit code for a serving or usage end. The vmagent exit
-/// contract keeps every code in 0..=255 (see `docs/contract.md`), so the
+/// contract keeps every code in 0..=255 (see `README.md#command-contract`), so the
 /// narrowing cast cannot truncate or lose a sign.
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 fn exit_code(code: i32) -> ExitCode {

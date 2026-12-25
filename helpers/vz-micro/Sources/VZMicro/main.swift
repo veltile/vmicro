@@ -13,7 +13,7 @@ private func processStartNanos() -> UInt64? {
 
 /// vz-micro — macOS Virtualization.framework helper for vmicro.
 ///
-/// Verbs (docs/contract.md): `spawn` (JSON spec on stdin), `status <name>`,
+/// Verbs (README.md#command-contract): `spawn` (JSON spec on stdin), `status <name>`,
 /// `stop <name>`, plus `--version`. Human-readable diagnostics on stderr,
 /// machine-readable results on stdout. Exit codes: 0 success, 2 usage/spec
 /// error, 1 runtime failure, 129 unknown instance (status), matching the

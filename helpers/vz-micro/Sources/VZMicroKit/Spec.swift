@@ -28,7 +28,7 @@ public enum HelperError: Error, CustomStringConvertible {
     }
 }
 
-/// Reserved exit-code table mirroring `docs/contract.md`. The helper only
+/// Reserved exit-code table mirroring `README.md#command-contract`. The helper only
 /// uses a subset directly (usage/generic/unknown instance); the 126-130
 /// transport codes belong to `vmicro exec` over the bridge.
 public enum ExitCode {
@@ -113,7 +113,7 @@ public struct SpawnSpec: Decodable {
     public let port_forwards: [Int]?
 
     /// The vsock port bridged to the AF_UNIX socket unless the spec
-    /// overrides it. Documented in docs/vz-helper.md.
+    /// overrides it. Documented in README.md#build-and-configure.
     public static let defaultVsockPort: UInt32 = 1024
 }
 

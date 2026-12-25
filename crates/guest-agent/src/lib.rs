@@ -18,7 +18,7 @@
 //!   being drained on another connection.
 //! - `--vsock [port]` **`AF_VSOCK` mode** (linux only): the same sequential
 //!   loop over one connection dialed to the host CID 2 (default port 1024,
-//!   the VZ helper bridge — see `vsock` and `docs/vz-helper.md`). The dial
+//!   the VZ helper bridge — see `vsock` and `README.md#build-and-configure`). The dial
 //!   retries every 250ms for up to 30s (the helper arms its listener after
 //!   the VM starts, so pre-listener refusals are expected); on exhaustion
 //!   the agent logs to stderr and falls back to console stdio serving for

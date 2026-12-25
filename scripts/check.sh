@@ -23,6 +23,7 @@ test_workspace() (
 
 docs() {
     RUSTDOCFLAGS="${RUSTDOCFLAGS:+$RUSTDOCFLAGS }-D warnings" cargo doc --no-deps --locked
+    python3 -I scripts/check-docs.py
 }
 
 strict_lint() {

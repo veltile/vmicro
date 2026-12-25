@@ -10,7 +10,7 @@
 //! | 130 | Cancelled |
 //! | 131 | Typed result mode unavailable on this peer |
 //!
-//! The adopted contract is documented in `docs/contract.md`.
+//! The adopted contract is documented in `README.md#command-contract`.
 
 use clap::{Parser, Subcommand};
 use lifecycle::{
@@ -409,7 +409,7 @@ enum ImageCommand {
         #[arg(long)]
         path: PathBuf,
         /// The digest the caller expects; it must equal the computed
-        /// canonical bundle digest (see docs/contract.md) or the command
+        /// canonical bundle digest (see README.md#images) or the command
         /// fails.
         #[arg(long)]
         digest: Option<String>,
@@ -1978,7 +1978,7 @@ fn valid_digest(s: &str) -> bool {
 /// bounded by this buffer no matter how large the rootfs is.
 const IMAGE_CHUNK_BYTES: usize = 64 * 1024;
 
-/// The canonical bundle digest (docs/contract.md): version-tagged,
+/// The canonical bundle digest (README.md#images): version-tagged,
 /// length-framed SHA-256 over `vmlinux` then `rootfs.ext4`, in that fixed
 /// order. Deterministic for the same bundle bytes. The bytes are streamed
 /// in bounded chunks; when `copy_to` is given, the same bytes are written
