@@ -66,14 +66,18 @@ laboratory — see vmicro's `docs/contract.md`).
 
 ## Agent as PID 1
 
-The image's only payload is the **static `vmagent` binary** (`crates/
-guest-agent`), installed at `/vmagent` and exec'd directly by the kernel via
-the cmdline `init=/vmagent`. There is **no init script, no shell, and no
-python in the image**: the retired `/init` script and the python relay
-(`guest/agent-linux-x86_64/serial_relay.py`) are gone from the rootfs — the
-relay stays in the repository as the reference peer for the host-side test
-suites, but it is no longer installed. BusyBox and its applet symlinks are
-removed so the image ships exactly one executable.
+The static `vmagent` (`crates/guest-agent`) is installed at `/vmagent`
+and exec'd directly by the kernel via `init=/vmagent`. The builder also
+retains the exact BusyBox 1.38.0-r9 binary and musl loader from the reviewed
+Alpine 3.25.0 minirootfs. The four original applet links `/bin/sh`,
+`/bin/cat`, `/bin/sync` and `/bin/stat` remain for explicit permitted Exec
+workloads; other BusyBox links are pruned. BusyBox is multi-call: these
+links do not constrain which compiled applets may be invoked. Isolation
+continues to depend on the guest execution policy and no-network VM
+configuration. No init script, Python relay, additional package install
+or service is added. The producer verifies the pinned root-owned binary,
+loader and link targets again against the unmounted ext4 image before
+publishing its manifest.
 
 vmagent reads and writes protocol frames on `/dev/console` through
 stdin/stdout (default mode). On linux it also has two AF_VSOCK modes
