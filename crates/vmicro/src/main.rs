@@ -2372,51 +2372,174 @@ fn helper_capability_fields(payload: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-/// Probe the configured platform helper once for its v1 ownership handshake
-/// and forward only positively advertised helper capabilities. Failure,
-/// malformed JSON, and legacy helper output all fail closed to false fields.
-fn probe_helper_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
+/// One helper capability probe attempt's deadline: the hard per-exec wait
+/// a slow (or wedged) helper is given before the attempt counts as
+/// "could not assess in time".
+const HELPER_PROBE_DEADLINE: Duration = Duration::from_secs(2);
+/// The warm-up/retry budget for the capability probe: one initial attempt
+/// plus two retries with a short backoff, so a fresh-install first exec
+/// that misses the deadline (the recorded r22-macos finding) gets a
+/// bounded second chance. Worst case is 3 x 2 s deadlines plus 2 x 200 ms
+/// backoffs = 6.4 s of added wall time before the fail-closed refusal.
+const HELPER_PROBE_ATTEMPTS: u32 = 3;
+const HELPER_PROBE_RETRY_BACKOFF: Duration = Duration::from_millis(200);
+
+/// One probe attempt's verdict. `DefinitiveNegative` means the helper was
+/// assessed (or could not be spawned/read at all) and the answer is a hard
+/// no: a signature/capability check failure is final and never retried.
+/// Only `PastDeadline` ("could not assess in time") is retryable.
+enum HelperProbeAttempt {
+    Advertised(serde_json::Value),
+    DefinitiveNegative,
+    PastDeadline,
+}
+
+/// The bounded probe's outcome: the capability table (the all-false form on
+/// any refusal) plus the attempt count and whether the refusal came from
+/// exhausted deadlines, so the diagnostic can name the attempts.
+struct HelperProbeOutcome {
+    capabilities: serde_json::Value,
+    attempts: u32,
+    exhausted_deadlines: bool,
+}
+
+/// The typed fail-closed refusal: no capability is advertised.
+fn helper_probe_unavailable() -> serde_json::Value {
+    serde_json::json!({
+        "process_identity": false, "disk_id": false, "intent": false
+    })
+}
+
+/// Run one helper `capabilities` exec under the given deadline and classify
+/// its verdict. A success exit with parseable JSON classifies through the
+/// ownership handshake; a nonzero exit, unreadable output, malformed or
+/// legacy JSON, an unspawnable helper, or a wait error is a definitive
+/// negative; only running past the deadline is retryable.
+fn probe_helper_attempt(helper: &std::path::Path, deadline: Duration) -> HelperProbeAttempt {
     use std::process::Stdio;
-    let unavailable = || {
-        serde_json::json!({
-            "process_identity": false, "disk_id": false, "intent": false
-        })
-    };
-    let Ok((helper, _)) = runtime_path(paths) else {
-        return unavailable();
-    };
     let Ok(mut child) = std::process::Command::new(helper)
         .arg("capabilities")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
     else {
-        return unavailable();
+        return HelperProbeAttempt::DefinitiveNegative;
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + deadline;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
                 let Ok(output) = child.wait_with_output() else {
-                    return unavailable();
+                    return HelperProbeAttempt::DefinitiveNegative;
                 };
                 let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
                 else {
-                    return unavailable();
+                    return HelperProbeAttempt::DefinitiveNegative;
                 };
-                return helper_capability_fields(&payload);
+                return HelperProbeAttempt::Advertised(helper_capability_fields(&payload));
             }
-            Ok(Some(_)) => return unavailable(),
+            Ok(Some(_)) => return HelperProbeAttempt::DefinitiveNegative,
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            _ => {
+            Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return unavailable();
+                return HelperProbeAttempt::PastDeadline;
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return HelperProbeAttempt::DefinitiveNegative;
             }
         }
     }
+}
+
+/// The bounded warm-up/retry probe: only a deadline miss ("could not assess
+/// in time", the fresh-install first-exec case) is retried within the
+/// attempt budget; a definitive negative (the helper ran and the
+/// signature/capability check failed) is never retried into success and
+/// refuses immediately. The reported attempt count is the attempt that
+/// produced the verdict.
+fn probe_helper_capabilities_bounded(
+    helper: &std::path::Path,
+    attempts: u32,
+    deadline: Duration,
+    retry_backoff: Duration,
+) -> HelperProbeOutcome {
+    let attempts = attempts.max(1);
+    for attempt in 1..attempts {
+        match probe_helper_attempt(helper, deadline) {
+            HelperProbeAttempt::Advertised(capabilities) => {
+                return HelperProbeOutcome {
+                    capabilities,
+                    attempts: attempt,
+                    exhausted_deadlines: false,
+                };
+            }
+            HelperProbeAttempt::DefinitiveNegative => {
+                return HelperProbeOutcome {
+                    capabilities: helper_probe_unavailable(),
+                    attempts: attempt,
+                    exhausted_deadlines: false,
+                };
+            }
+            HelperProbeAttempt::PastDeadline => std::thread::sleep(retry_backoff),
+        }
+    }
+    // The final attempt: a deadline miss here exhausts the budget, and its
+    // refusal carries the exhausted-deadlines diagnostic count.
+    match probe_helper_attempt(helper, deadline) {
+        HelperProbeAttempt::Advertised(capabilities) => HelperProbeOutcome {
+            capabilities,
+            attempts,
+            exhausted_deadlines: false,
+        },
+        HelperProbeAttempt::DefinitiveNegative => HelperProbeOutcome {
+            capabilities: helper_probe_unavailable(),
+            attempts,
+            exhausted_deadlines: false,
+        },
+        HelperProbeAttempt::PastDeadline => HelperProbeOutcome {
+            capabilities: helper_probe_unavailable(),
+            attempts,
+            exhausted_deadlines: true,
+        },
+    }
+}
+
+/// The stderr diagnostic for the exhausted warm-up/retry budget: it names
+/// the attempt count so a refusal trace shows the probe was retried, not
+/// silently short-circuited.
+fn helper_probe_refusal_diagnostic(attempts: u32) -> String {
+    format!(
+        "helper capability probe timed out after {attempts} attempt(s) of {} ms; refusing fail-closed",
+        HELPER_PROBE_DEADLINE.as_millis()
+    )
+}
+
+/// Probe the configured platform helper for its v1 ownership handshake and
+/// forward only positively advertised helper capabilities. A deadline miss
+/// (first-exec warm-up on a fresh install) is retried within the bounded
+/// budget; failure, malformed JSON, and legacy helper output fail closed
+/// immediately to false fields. The exhausted-budget refusal names the
+/// attempt count on stderr; stdout stays the pinned all-false form.
+#[allow(clippy::print_stderr)]
+fn probe_helper_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
+    let Ok((helper, _)) = runtime_path(paths) else {
+        return helper_probe_unavailable();
+    };
+    let outcome = probe_helper_capabilities_bounded(
+        &helper,
+        HELPER_PROBE_ATTEMPTS,
+        HELPER_PROBE_DEADLINE,
+        HELPER_PROBE_RETRY_BACKOFF,
+    );
+    if outcome.exhausted_deadlines {
+        eprintln!("{}", helper_probe_refusal_diagnostic(outcome.attempts));
+    }
+    outcome.capabilities
 }
 
 /// The `helpers` answer for `vmicro capabilities`: on Linux the selected
@@ -5718,6 +5841,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     use super::signal_after_recheck;
     // The stop-writer tests hold the same lifecycle lock the stop command
     // holds; finish_confirmed_dead is unix-only, and the D3 regression
@@ -5727,10 +5851,12 @@ mod tests {
     #[cfg(unix)]
     use super::lock_instance_lifecycle;
     use super::{
-        Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput,
+        Config, ForwardSpec, HELPER_PROBE_ATTEMPTS, HELPER_PROBE_DEADLINE,
+        HELPER_PROBE_RETRY_BACKOFF, Instance, ResolvedPaths, Sha256State, SpawnInput,
         firecracker_helper_capability_fields, forwarded_cmdline, helper_capability_fields,
-        hyperv_powershell, jail_short_id, resolve_spawn_spec, sha256_hex, stopped_state_for_record,
-        validate_forwards, version_line, write_stop_receipt,
+        helper_probe_refusal_diagnostic, helper_probe_unavailable, hyperv_powershell,
+        jail_short_id, probe_helper_capabilities_bounded, resolve_spawn_spec, sha256_hex,
+        stopped_state_for_record, validate_forwards, version_line, write_stop_receipt,
     };
     #[cfg(unix)]
     use super::{manifest_matches_attempt, mint_attempt_id};
@@ -6318,6 +6444,116 @@ mod tests {
                 "process_identity": false, "disk_id": false, "intent": false
             })
         );
+    }
+
+    /// A throwaway fake `capabilities` helper: the probe execs the file and
+    /// reads its stdout, so a POSIX shell script is enough to inject the
+    /// timing. Each test gets its own directory keyed by the test name.
+    #[cfg(unix)]
+    fn fake_probe_helper(test_name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("vmicro-probe-{}-{test_name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let helper = root.join("helper.sh");
+        std::fs::write(&helper, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        helper
+    }
+
+    /// The production warm-up/retry budget stays bounded and small: three
+    /// attempts at the 2 s deadline with two 200 ms backoffs, a 6.4 s worst
+    /// case — never an unbounded retry loop.
+    #[test]
+    fn probe_warmup_budget_stays_bounded() {
+        assert_eq!(HELPER_PROBE_ATTEMPTS, 3);
+        assert_eq!(HELPER_PROBE_DEADLINE, std::time::Duration::from_secs(2));
+        assert_eq!(
+            HELPER_PROBE_RETRY_BACKOFF,
+            std::time::Duration::from_millis(200)
+        );
+        let worst_case = HELPER_PROBE_DEADLINE * HELPER_PROBE_ATTEMPTS
+            + HELPER_PROBE_RETRY_BACKOFF * (HELPER_PROBE_ATTEMPTS - 1);
+        assert_eq!(worst_case, std::time::Duration::from_millis(6400));
+    }
+
+    /// Branch (a) of the r22-macos finding: the first-exec probe misses the
+    /// deadline (the fresh-install warm-up case) and a retry then succeeds —
+    /// the capability is accepted, never refused. The fake helper marks its
+    /// own cold run beside its script; the retry count stays at least 2 (one
+    /// missed deadline) and the budget is never exhausted even when a loaded
+    /// host slows the warm exec once more.
+    #[cfg(unix)]
+    #[test]
+    fn probe_timeout_once_then_succeed_is_accepted() {
+        let helper = fake_probe_helper(
+            "timeout-once",
+            "c=\"$(dirname \"$0\")/warmup.count\"\nif [ -f \"$c\" ]; then\n  printf '%s\\n' '{\"schema_version\":1,\"owner_generation\":true,\"process_identity\":true,\"disk_id\":true,\"intent\":true}'\nelse\n  : > \"$c\"\n  sleep 30\nfi",
+        );
+        let outcome = probe_helper_capabilities_bounded(
+            &helper,
+            3,
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(20),
+        );
+        assert_eq!(
+            outcome.capabilities,
+            serde_json::json!({
+                "process_identity": true, "disk_id": true, "intent": true
+            })
+        );
+        assert!(
+            outcome.attempts >= 2,
+            "a deadline miss must precede acceptance"
+        );
+        assert!(!outcome.exhausted_deadlines);
+        let _ = std::fs::remove_dir_all(helper.parent().unwrap());
+    }
+
+    /// Branch (b): every attempt misses the deadline, so the probe returns
+    /// the same typed all-false refusal as before, exhausted after the full
+    /// attempt budget, and the refusal diagnostic names the attempt count.
+    #[cfg(unix)]
+    #[test]
+    fn probe_always_timeout_refuses_with_attempt_count() {
+        let helper = fake_probe_helper("always-timeout", "sleep 30");
+        let outcome = probe_helper_capabilities_bounded(
+            &helper,
+            HELPER_PROBE_ATTEMPTS,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(20),
+        );
+        assert_eq!(outcome.capabilities, helper_probe_unavailable());
+        assert_eq!(outcome.attempts, HELPER_PROBE_ATTEMPTS);
+        assert!(outcome.exhausted_deadlines);
+        let diagnostic = helper_probe_refusal_diagnostic(outcome.attempts);
+        assert!(
+            diagnostic.contains("timed out after 3 attempt(s)"),
+            "diagnostic must name the attempt count: {diagnostic}"
+        );
+        let _ = std::fs::remove_dir_all(helper.parent().unwrap());
+    }
+
+    /// A definitive negative is final: the helper ran and failed the
+    /// signature/capability check, so the refusal happens on attempt 1 and
+    /// no retry can turn it into an acceptance. The production deadline is
+    /// used because an instantly-exiting helper answers within it; the
+    /// assertion pins the no-retry semantics, not fixture timing.
+    #[cfg(unix)]
+    #[test]
+    fn probe_definitive_negative_is_never_retried() {
+        let helper = fake_probe_helper("definitive-negative", "exit 3");
+        let outcome = probe_helper_capabilities_bounded(
+            &helper,
+            HELPER_PROBE_ATTEMPTS,
+            HELPER_PROBE_DEADLINE,
+            HELPER_PROBE_RETRY_BACKOFF,
+        );
+        assert_eq!(outcome.capabilities, helper_probe_unavailable());
+        assert_eq!(outcome.attempts, 1);
+        assert!(!outcome.exhausted_deadlines);
+        let _ = std::fs::remove_dir_all(helper.parent().unwrap());
     }
 
     /// The Hyper-V PowerShell executable is resolved from the
