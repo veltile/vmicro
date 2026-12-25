@@ -8,7 +8,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Presence {
+pub enum Presence {
     Absent,
     Configured,
 }
@@ -78,7 +78,7 @@ fn probe_path(root: &File, uid: u32, ancestors: &[&CStr], leaf: &CStr) -> io::Re
     }
     exists(&held, leaf)
 }
-pub(super) fn discover() -> io::Result<Presence> {
+pub fn discover() -> io::Result<Presence> {
     let root = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -101,7 +101,7 @@ pub(super) fn discover() -> io::Result<Presence> {
     }
     Ok(Presence::Absent)
 }
-pub(super) fn require_unconfigured() -> io::Result<()> {
+pub fn require_unconfigured() -> io::Result<()> {
     match discover()? {
         Presence::Absent => Ok(()),
         Presence::Configured => Err(denied(
