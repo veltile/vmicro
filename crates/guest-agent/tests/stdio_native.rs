@@ -9,9 +9,10 @@
 
 use micro_rpc::ExecLimits;
 use micro_rpc::framing::{
-    MAX_FRAME_BYTES, MAX_TRANSFER_BLOB_BYTES, OP_CANCEL, OP_COPY_IN, OP_ERROR, OP_EXEC, OP_EXEC2,
-    OP_EXPORT_DIFF, OP_PING, OP_STREAM, TransferEntry, build_copy_in, build_exec_request,
-    build_exec2_request, parse_error_reply, parse_exec_reply,
+    MAX_FRAME_BYTES, MAX_TRANSFER_BLOB_BYTES, OP_CANCEL, OP_COPY_IN, OP_ERROR, OP_EXEC,
+    OP_EXEC_RESULT, OP_EXEC2, OP_EXPORT_DIFF, OP_PING, OP_STREAM, TransferEntry, build_copy_in,
+    build_exec_request, build_exec2_request, parse_error_reply, parse_exec_reply,
+    parse_exec_result_reply,
 };
 use std::io::{Read, Write};
 use std::os::unix::io::{FromRawFd, IntoRawFd};
@@ -197,7 +198,7 @@ fn native_agent_v1_exec_compat_binary_stdin_and_exit_codes() {
 }
 
 #[test]
-fn native_agent_exec2_deadline_kills_the_group() {
+fn native_agent_exec2_deadline_refuses_without_a_result() {
     let mut agent = VmAgent::start();
     // Comfortable deadline: cat round-trips under opcode 0x65.
     let argv = [std::ffi::OsString::from(bin("cat"))];
@@ -224,7 +225,7 @@ fn native_agent_exec2_deadline_kills_the_group() {
     );
     assert_eq!(
         parse_error_reply(&error).unwrap(),
-        "EXEC2 deadline exceeded; child process group killed"
+        "EXEC2 deadline exceeded; no complete child result"
     );
 
     // An already-expired deadline refuses immediately too.
@@ -235,6 +236,23 @@ fn native_agent_exec2_deadline_kills_the_group() {
             .unwrap()
             .contains("deadline exceeded")
     );
+}
+
+#[test]
+fn native_agent_exec_result_separates_signal_and_high_code() {
+    let mut agent = VmAgent::start();
+    let features = agent.exchange(&[OP_PING, 2]);
+    assert_ne!(features[1] & micro_rpc::OP_FEATURE_EXEC_RESULT, 0);
+    for (script, expected_signal) in [("exit 143", None), ("kill -TERM $$", Some(15))] {
+        let argv = [bin("sh").into(), "-c".into(), script.into()];
+        let mut request =
+            build_exec2_request(&argv, b"", deadline_ms(Duration::from_secs(2))).unwrap();
+        request[0] = OP_EXEC_RESULT;
+        let reply = agent.exchange(&request);
+        let result = parse_exec_result_reply(&reply, &exec_limits()).unwrap();
+        assert_eq!(result.exit_code, 143);
+        assert_eq!(result.signal, expected_signal);
+    }
 }
 
 #[test]
@@ -428,6 +446,8 @@ fn native_agent_vsock_listen_usage_conflicts_fail_closed() {
         vec!["--vsock-listen", "abc"],
         vec!["--vsock-listen", "0"],
         vec!["--vsock-listen", "--stdio"],
+        vec!["--vsock-listen", "--nonsense"],
+        vec!["--vsock", "--stdio"],
         vec!["--stdio", "--vsock-listen", "2048"],
     ] {
         let status = Command::new(env!("CARGO_BIN_EXE_vmagent"))
@@ -453,4 +473,64 @@ fn native_agent_vsock_listen_usage_conflicts_fail_closed() {
             .unwrap();
         assert_eq!(status.code(), Some(2));
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn native_console_never_advertises_managed_guest_shutdown() {
+    let mut vmagent = VmAgent::start();
+    let reply = vmagent.exchange(b"q\x01");
+    assert_eq!(reply.first(), Some(&OP_ERROR));
+    assert!(
+        parse_error_reply(&reply)
+            .unwrap()
+            .contains("unknown opcode")
+    );
+    assert_eq!(vmagent.exit_code(), 1);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn native_console_refuses_a_direct_shutdown_request() {
+    let mut vmagent = VmAgent::start();
+    let body = [
+        b"Q\x01".as_slice(),
+        &[1; 16],
+        &[2; 16],
+        &[3; 16],
+        &1000u32.to_be_bytes(),
+    ]
+    .concat();
+    let reply = vmagent.exchange(&body);
+    assert_eq!(reply.first(), Some(&OP_ERROR));
+    assert!(
+        parse_error_reply(&reply)
+            .unwrap()
+            .contains("unknown opcode")
+    );
+    assert_eq!(vmagent.exit_code(), 1);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn native_agent_log_journal_records_real_ops_without_command_contents() {
+    use micro_rpc::guest_logs::{CAPABILITY, EventKind, LogPage, OP_LOGS};
+    let mut agent = VmAgent::start();
+    assert_eq!(agent.exchange(&CAPABILITY), CAPABILITY);
+    let req = [OP_LOGS.as_slice(), &0u64.to_be_bytes()].concat();
+    let before = LogPage::decode(0, &agent.exchange(&req)).unwrap();
+    assert_eq!(before.events.len(), 1);
+    assert_eq!(before.events[0].kind, EventKind::Initialized);
+    let _reply = agent.exchange(&raw_exec(&[&bin("echo"), "private-workload-value"], &[]));
+    let bytes = agent.exchange(&req);
+    let page = LogPage::decode(0, &bytes).unwrap();
+    assert_eq!(
+        page.events.last().map(|record| record.kind),
+        Some(EventKind::ExecReplied)
+    );
+    assert!(
+        !bytes
+            .windows(22)
+            .any(|part| part == b"private-workload-value")
+    );
 }

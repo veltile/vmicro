@@ -162,8 +162,8 @@ fn hyperv_bridge_refuses_without_protected_state_before_any_dispatch() {
     // refuses before any dispatch or state-directory effect.
     let argv = [
         "__hyperv-bridge",
-        "testvm",
-        "00000000-0000-0000-0000-000000000000",
+        "00112233-4455-6677-8899-aabbccddeeff",
+        "1024",
     ];
     for state in [&missing, &existing] {
         let output = Command::new(env!("CARGO_BIN_EXE_vmicro"))

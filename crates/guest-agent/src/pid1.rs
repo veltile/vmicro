@@ -286,19 +286,16 @@ fn spawn_reaper() {
         .name("vmagent-reaper".into())
         .spawn(|| {
             loop {
-                let mut status: libc::c_int = 0;
-                let rc =
-                    unsafe { libc::waitpid(-1, std::ptr::addr_of_mut!(status), libc::WNOHANG) };
-                if rc > 0 {
-                    exec::store_if_tracked(rc, status);
-                }
+                exec::reap_child();
                 std::thread::sleep(REAP_INTERVAL);
             }
         });
     if let Err(error) = spawned {
         log_line(format_args!(
-            "vmagent: cannot start the zombie reaper: {error} (continuing)"
+            "vmagent: cannot start the zombie reaper: {error} (EXEC disabled)"
         ));
+    } else {
+        exec::reaper_ready();
     }
 }
 

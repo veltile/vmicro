@@ -1,14 +1,14 @@
-//! Inactive VZ peer-observation primitive. No CLI, proof producer, connector
-//! or VM lifecycle path invokes it. The caller must independently verify a
-//! committed helper record and keep its existing lifecycle guard around I/O.
+//! VZ helper observation on the same connected stream as a runner FLUSH.
+//! The caller holds and validates the committed lifecycle binding.
 use std::io;
 use std::mem::{MaybeUninit, size_of};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct HelperIdentity {
+#[allow(clippy::redundant_pub_crate)] // binary-internal VZ identity
+pub(super) struct HelperIdentity {
     pid: libc::pid_t,
     birth: u64,
     euid: libc::uid_t,
@@ -27,7 +27,7 @@ fn denied(reason: &'static str) -> io::Error {
 impl HelperIdentity {
     /// A binding read from an already-validated VZ instance is expected here;
     /// this does not authenticate a raw user-provided PID or record.
-    fn from_committed_snapshot(pid: u32, birth: u64) -> io::Result<Self> {
+    pub(super) fn from_committed_snapshot(pid: u32, birth: u64) -> io::Result<Self> {
         let pid = libc::pid_t::try_from(pid).map_err(|_| denied("invalid VZ helper PID"))?;
         let self_pid = unsafe { libc::getpid() };
         if pid <= 1 || pid == self_pid || birth == 0 {
@@ -44,13 +44,14 @@ impl HelperIdentity {
 /// The kernel observations are tied to the same already-connected stream.
 /// They are snapshots, not process handles, an executable attestation, a
 /// promise the peer stays alive, or protection against same-UID FD transfer.
-struct PeerCheckpoint<'a> {
+#[allow(clippy::redundant_pub_crate)] // binary-internal VZ identity
+pub(super) struct PeerCheckpoint<'a> {
     stream: &'a UnixStream,
     expected: HelperIdentity,
 }
 
 impl<'a> PeerCheckpoint<'a> {
-    fn observe(stream: &'a UnixStream, expected: HelperIdentity) -> io::Result<Self> {
+    pub(super) fn observe(stream: &'a UnixStream, expected: HelperIdentity) -> io::Result<Self> {
         let held = Self { stream, expected };
         held.require_current()?;
         Ok(held)
@@ -73,17 +74,29 @@ impl<'a> PeerCheckpoint<'a> {
 }
 
 #[derive(Debug)]
-enum PeerFlushError {
+#[allow(clippy::redundant_pub_crate)] // binary-internal VZ identity
+pub(super) enum PeerFlushError {
     Deadline,
     Before(io::Error),
     Exchange(micro_rpc::FlushRootError),
     After(io::Error),
 }
 
+impl std::fmt::Display for PeerFlushError {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Deadline => output.write_str("VZ flush deadline elapsed"),
+            Self::Before(error) => write!(output, "VZ peer before flush: {error}"),
+            Self::Exchange(error) => write!(output, "VZ flush exchange: {error}"),
+            Self::After(error) => write!(output, "VZ peer after flush: {error}"),
+        }
+    }
+}
+
 impl PeerCheckpoint<'_> {
     /// The caller keeps the separately validated runtime and its lifecycle
     /// guard current. Neither this observation nor an ACK authorizes STOP.
-    fn flush_exact(
+    pub(super) fn flush_exact(
         stream: &mut UnixStream,
         expected: HelperIdentity,
         deadline: Instant,
@@ -226,5 +239,118 @@ fn local_peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
     Ok(pid)
 }
 
+/// Darwin registers the filter while the process is live and bound to its
+/// birth token. The resulting event belongs to that registered process,
+/// not a fresh lookup of the numeric PID after shutdown.
+#[derive(Debug)]
+#[allow(clippy::redundant_pub_crate)] // binary-internal VZ identity
+pub(super) struct ExitWatch {
+    queue: OwnedFd,
+    helper: HelperIdentity,
+}
+
+impl ExitWatch {
+    pub(super) fn register(helper: HelperIdentity) -> io::Result<Self> {
+        // SAFETY: kqueue takes no pointers and returns a fresh descriptor.
+        let fd = unsafe { libc::kqueue() };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful kqueue transfers this descriptor to the caller.
+        let queue = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: the held descriptor is valid and no pointer is involved.
+        if unsafe { libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let watch = Self { queue, helper };
+        watch.require_live()?;
+        let change = libc::kevent {
+            ident: usize::try_from(helper.pid).map_err(|_| denied("invalid helper PID"))?,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one valid change is borrowed, and there is no output
+        // array or timeout because this call only installs the filter.
+        if unsafe {
+            libc::kevent(
+                watch.queue.as_raw_fd(),
+                &raw const change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        watch.require_live()?;
+        Ok(watch)
+    }
+
+    pub(super) fn require_live(&self) -> io::Result<()> {
+        if read_live_process(self.helper.pid)? != self.helper {
+            return Err(denied(
+                "VZ helper changed after registering death observation",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn confirm_exit(self, deadline: Instant) -> io::Result<()> {
+        let pid = usize::try_from(self.helper.pid).map_err(|_| denied("invalid helper PID"))?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let timeout = libc::timespec {
+                tv_sec: remaining
+                    .as_secs()
+                    .try_into()
+                    .map_err(|_| denied("excessive wait"))?,
+                tv_nsec: remaining.subsec_nanos().into(),
+            };
+            let mut event = MaybeUninit::<libc::kevent>::uninit();
+            // SAFETY: the kernel can write one event to this buffer, and
+            // both the buffer and wait limit live for the call.
+            let count = unsafe {
+                libc::kevent(
+                    self.queue.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    event.as_mut_ptr(),
+                    1,
+                    &raw const timeout,
+                )
+            };
+            if count == 0 {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if let Some(error) = (count < 0).then(io::Error::last_os_error) {
+                match error.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    _ => return Err(error),
+                }
+            }
+            // SAFETY: one event was written into the given buffer.
+            let event = unsafe { event.assume_init() };
+            if event.ident != pid
+                || event.filter != libc::EVFILT_PROC
+                || event.flags & libc::EV_ERROR != 0
+                || event.fflags & libc::NOTE_EXIT == 0
+                || Instant::now() >= deadline
+            {
+                return Err(denied("VZ helper exit event was not confirmed"));
+            }
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
 #[path = "vz_peer_identity/tests.rs"]
 mod tests;

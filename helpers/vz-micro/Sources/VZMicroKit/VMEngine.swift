@@ -4,7 +4,7 @@ import Virtualization
 
 /// Builds the `VZVirtualMachineConfiguration` for a resolved spawn spec.
 ///
-/// Device model (docs/vz-helper.md):
+/// Device model (README.md#build-and-configure):
 /// - `VZLinuxBootLoader` with the guest kernel (+ optional initrd).
 /// - One virtio block device for the boot disk (writable APFS overlay clone
 ///   of the base rootfs, or the base rootfs read-only when no overlay was
@@ -31,6 +31,13 @@ public enum VMConfiguration {
             bootLoader.initialRamdiskURL = URL(fileURLWithPath: initrd)
         }
         bootLoader.commandLine = Self.kernelCommandLine
+        if resolved.spec.owner_run_id != nil, let attempt = resolved.spec.attempt_id,
+           resolved.reservation.diskID != nil,
+           StopControl.validShutdownBootIdentity(attempt),
+           StopControl.validShutdownBootIdentity(resolved.reservation.claim_id) {
+            bootLoader.commandLine += " vmagent.shutdown_attempt=" + attempt
+            bootLoader.commandLine += " vmagent.shutdown_nonce=" + resolved.reservation.claim_id
+        }
         configuration.bootLoader = bootLoader
 
         let disk = try VZDiskImageStorageDeviceAttachment(
@@ -136,7 +143,7 @@ final class BridgePair {
 
     /// Flags the pair dead and best-effort shuts both fds down so the peer
     /// loop's blocking poll/read wakes immediately.
-    private func requestStop() {
+    func requestStop() {
         lock.lock()
         if done {
             lock.unlock()
@@ -199,6 +206,11 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
 
     private var finished = false
     private var requestedStopProof = RequestedVZStopProof()
+    private var quiescingForControlStop = false
+    private var controlRequestAccepted = false
+    private var controlStopFailed = false
+    private var guestOriginStopObserved = false
+    private let stopControl: StopControl?
     private weak var requestedStopMachine: VZVirtualMachine?
     private var lastError: String?
     private var vm: VZVirtualMachine?
@@ -212,9 +224,13 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     private var waitingClients: [Int32] = []
     private var pendingConnection: VZVirtioSocketConnection?
 
-    public init(resolved: ResolvedSpawn, listenerFd: Int32, onReady: @escaping () -> Void) {
+    public init(
+        resolved: ResolvedSpawn, listenerFd: Int32, stopControl: StopControl? = nil,
+        onReady: @escaping () -> Void
+    ) {
         self.resolved = resolved
         self.listenerFd = listenerFd
+        self.stopControl = stopControl
         self.onReady = onReady
         self.guestDelegate = GuestAcceptDelegate()
         super.init()
@@ -232,14 +248,13 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
             finish(ExitCode.usage, message: nil)
         }
 
-        let bootLoader = configuration.bootLoader as? VZLinuxBootLoader
         let consoleAttached = !configuration.serialPorts.isEmpty
         let vsockAttached = !configuration.socketDevices.isEmpty
         fputs(
             "vz-micro: config cpu=\(configuration.cpuCount) memory=\(configuration.memorySize)B " +
                 "kernel=\(resolved.spec.kernel) rootfs=\(resolved.bootDisk) readonly=\(resolved.bootDiskReadOnly) " +
-                "devices(bootLoader=\(bootLoader == nil ? "no" : "yes"),memoryDevice=none,cpuCount=\(configuration.cpuCount),console=\(consoleAttached ? "yes" : "no"),vsock=\(vsockAttached ? "yes" : "no")) " +
-                "kernelCommandLine=\(bootLoader?.commandLine ?? "<none>")\n",
+                "devices(bootLoader=\(configuration.bootLoader is VZLinuxBootLoader ? "yes" : "no"),memoryDevice=none,cpuCount=\(configuration.cpuCount),console=\(consoleAttached ? "yes" : "no"),vsock=\(vsockAttached ? "yes" : "no")) " +
+                "kernelCommandLine=\(VMConfiguration.kernelCommandLine)\n",
             stderr
         )
 
@@ -290,6 +305,10 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         Self.log(
             "vsock listener armed on port \(resolved.vsockPort); bridge socket \(resolved.socketPath)"
         )
+        stopControl?.arm(
+            onAccepted: { [weak self] in self?.requestControlledStop() },
+            armManaged: { [weak self] in self?.armGuestShutdownObservation() ?? false }
+        )
         onReady()
     }
 
@@ -298,7 +317,7 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     /// the agent can retry.
     func offerGuestConnection(_ connection: VZVirtioSocketConnection) -> Bool {
         stateLock.lock()
-        let busy = finished || activePair != nil || pendingConnection != nil
+        let busy = finished || quiescingForControlStop || activePair != nil || pendingConnection != nil
         if !busy { pendingConnection = connection }
         stateLock.unlock()
         if busy {
@@ -315,7 +334,7 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     /// must wait, not be retried by the caller.
     private func registerClient(_ fd: Int32) {
         stateLock.lock()
-        let accept = !finished && waitingClients.count < Self.maxWaitingClients
+        let accept = !finished && !quiescingForControlStop && waitingClients.count < Self.maxWaitingClients
         if accept { waitingClients.append(fd) }
         stateLock.unlock()
         if !accept {
@@ -329,7 +348,7 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
 
     private func tryPair() {
         stateLock.lock()
-        guard !finished, activePair == nil, !waitingClients.isEmpty,
+        guard !finished, !quiescingForControlStop, activePair == nil, !waitingClients.isEmpty,
               let connection = pendingConnection else {
             stateLock.unlock()
             return
@@ -397,13 +416,68 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
     /// SIGTERM/SIGINT requests one provider stop. Only a successful,
     /// same-object completion plus positively observed VZ .stopped can
     /// issue the requested-stop terminal checkpoint.
+    /// Hold current guest RPC pairing while stopping all new ingress. The
+    /// runner sends the separate exact guest shutdown command on this pair.
+    private func armGuestShutdownObservation() -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let owned = resolved.spec.owner_run_id != nil && resolved.spec.attempt_id != nil
+        let running = vm?.state == .running
+        stateLock.lock()
+        guard StopControl.permitsManagedArm(
+            ownedLaunch: owned, vmRunning: running, activePair: activePair != nil,
+            alreadyStopping: finished || quiescingForControlStop || requestedStopProof.requested
+        ) else {
+            stateLock.unlock()
+            return false
+        }
+        quiescingForControlStop = true
+        stateLock.unlock()
+        acceptSource?.cancel()
+        dropPendingPairState()
+        controlRequestAccepted = true
+        return true
+    }
+
+    /// One real guest shutdown request on the current VZ object, with no
+    /// force fallback. A refused request or missing terminal leaves a HOLD.
+    private func requestControlledStop() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard resolved.spec.owner_run_id == nil, resolved.spec.attempt_id == nil,
+              !requestedStopProof.requested, let machine = vm, machine.canRequestStop else {
+            Self.log("authenticated guest shutdown not available; no provider effect")
+            return
+        }
+        stateLock.lock()
+        guard !finished, !quiescingForControlStop else {
+            stateLock.unlock()
+            return
+        }
+        quiescingForControlStop = true
+        let paired = activePair
+        stateLock.unlock()
+        acceptSource?.cancel()
+        paired?.requestStop()
+        dropPendingPairState()
+        do {
+            try machine.requestStop()
+            controlRequestAccepted = true
+        } catch {
+            controlStopFailed = true
+            Self.log("authenticated guest shutdown is unconfirmed; preserving resources")
+        }
+    }
+
     private func gracefulStop() {
         dispatchPrecondition(condition: .onQueue(.main))
+        // OS termination signals have no exact managed control authority.
+        guard resolved.spec.owner_run_id == nil, resolved.spec.attempt_id == nil else { return }
         stateLock.lock()
         let already = finished
+        let inControlStop = quiescingForControlStop
         let machine = vm
         stateLock.unlock()
         guard !already else { parkForever() }
+        guard !inControlStop else { return }
         let decision = requestedStopProof.begin(
             observation: stopObservation(machine), now: DispatchTime.now().uptimeNanoseconds
         )
@@ -485,6 +559,11 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         let already = finished
         stateLock.unlock()
         guard !already else { return }
+        if quiescingForControlStop {
+            if state == .error { controlStopFailed = true }
+            finishControlledGuestStopIfConfirmed(machine)
+            return
+        }
         if requestedStopProof.requested {
             let decision = requestedStopProof.observe(
                 matchesOwner: requestedStopMachine === machine,
@@ -514,8 +593,29 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
         }
     }
 
+    public func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard quiescingForControlStop, vm === virtualMachine else { return }
+        guestOriginStopObserved = true
+        finishControlledGuestStopIfConfirmed(virtualMachine)
+    }
+
+    private func finishControlledGuestStopIfConfirmed(_ machine: VZVirtualMachine) {
+        if StopControl.confirmedGuestStop(
+            sameMachine: vm === machine, acceptedControl: controlRequestAccepted,
+            guestDidStop: guestOriginStopObserved, stopped: machine.state == .stopped, failed: controlStopFailed
+        ) {
+            finishWithTerminal(ExitCode.ok, message: nil, providerState: .stopped)
+        }
+    }
+
     public func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         dispatchPrecondition(condition: .onQueue(.main))
+        if quiescingForControlStop, vm === virtualMachine {
+            controlStopFailed = true
+            Self.log("authenticated guest shutdown failed; preserving resources")
+            return
+        }
         if requestedStopProof.requested, requestedStopMachine === virtualMachine && vm === virtualMachine {
             preserveUnconfirmedRequestedStop()
         }
@@ -562,13 +662,25 @@ public final class VMRuntime: NSObject, VZVirtualMachineDelegate {
             stop_reason: providerState == .stopped ? .requested : (code == ExitCode.ok ? .stopped : .helperExit),
             spawn_claim_id: resolved.reservation.claim_id,
             flush_outcome: .unknown,
-            provider_state: providerState
+            provider_state: providerState,
+            stop_control_claim_id: controlRequestAccepted && guestOriginStopObserved && !controlStopFailed && providerState == .stopped
+                ? resolved.reservation.claim_id : nil
         )
         do {
             try StateStore.writeTerminalEvent(terminal, root: StateStore.stateRoot())
         } catch {
             Self.log("terminal proof could not be saved; preserving marker and socket: \(error)")
             exit(ExitCode.generic)
+        }
+        stopControl?.removeAfterTerminal()
+        // The runner still needs its own accepted guest shutdown exchange,
+        // exact process exit, and durable receipt. An SDK terminal does not
+        // authorize the helper to remove its managed marker or relay path.
+        if StopControl.retainRunnerState(
+            managed: resolved.spec.owner_run_id != nil || resolved.spec.attempt_id != nil,
+            controlled: quiescingForControlStop
+        ) {
+            exit(code)
         }
         let cleanup = StateStore.cleanupInstance(
             dir: URL(fileURLWithPath: resolved.instanceDir, isDirectory: true),

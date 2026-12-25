@@ -1,5 +1,5 @@
 //! Protocol interop: the host client (`SerialRpcClient` from micro-rpc, the
-//! reference client of docs/protocol.md) driven against the NATIVE vmagent
+//! reference client of crates/micro-rpc) driven against the NATIVE vmagent
 //! build in `--listen` mode — the same shape as the python-relay interop in
 //! crates/micro-rpc/tests/relay_v2.rs, with the python relay swapped for
 //! vmagent (which additionally allows `COPY_IN/EXPORT_DIFF` via a workspace
@@ -174,9 +174,9 @@ fn vmagent_v2_client_interop() {
         guest_agent::OP_FEATURES
     );
     #[cfg(target_os = "linux")]
-    assert_eq!(guest_agent::OP_FEATURES, 0x3d);
+    assert_eq!(guest_agent::OP_FEATURES, 0xbd);
     #[cfg(not(target_os = "linux"))]
-    assert_eq!(guest_agent::OP_FEATURES, 0x0d);
+    assert_eq!(guest_agent::OP_FEATURES, 0x8d);
     rpc.probe(Duration::from_secs(2)).unwrap();
 
     let stats = rpc.guest_stats(Duration::from_secs(2)).unwrap();

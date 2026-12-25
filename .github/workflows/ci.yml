@@ -35,7 +35,7 @@ jobs:
       - run: ./scripts/check.sh --lint
 
   clippy-strict:
-    # Promoted strict lane (ARCHITECTURE_RULES.md): the rules live in
+    # Strict lane: the rules live in
     # [workspace.lints] and the audit is clean on macOS, so it is required here.
     name: strict lint (macos-15, required)
     runs-on: macos-15
@@ -75,13 +75,28 @@ jobs:
   test-linux:
     name: tests + inventory (ubuntu-latest, x86_64)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
       - name: Full workspace test run (Windows-only suite appears as a 0-test block)
         run: |
           set -o pipefail
-          ./scripts/check.sh --test 2>&1 | tee test-log.txt
+          # Linux lifecycle fixtures need an actual supported ext-family
+          # filesystem; do not let a tmpfs /tmp mask journal assertions.
+          test_tmp=""
+          for candidate in /tmp /var/tmp; do
+            if [[ "$(stat -f -c %t "$candidate")" == ef53 ]]; then
+              test_tmp="$(mktemp -d "$candidate/vmci.XXXXXX")"
+              break
+            fi
+          done
+          if [[ -z "$test_tmp" ]]; then
+            echo "No short ext-family fixture root available" | tee test-log.txt
+            exit 2
+          fi
+          export TMPDIR="$test_tmp"
+          timeout --signal=TERM --kill-after=10s 12m ./scripts/check.sh --test 2>&1 | tee test-log.txt
       - name: Upload test log
         if: always()
         uses: actions/upload-artifact@v6

@@ -18,7 +18,7 @@
 //!   being drained on another connection.
 //! - `--vsock [port]` **`AF_VSOCK` mode** (linux only): the same sequential
 //!   loop over one connection dialed to the host CID 2 (default port 1024,
-//!   the VZ helper bridge — see `vsock` and `docs/vz-helper.md`). The dial
+//!   the VZ helper bridge — see `vsock` and `README.md#build-and-configure`). The dial
 //!   retries every 250ms for up to 30s (the helper arms its listener after
 //!   the VM starts, so pre-listener refusals are expected); on exhaustion
 //!   the agent logs to stderr and falls back to console stdio serving for
@@ -107,20 +107,25 @@
 #[cfg(not(unix))]
 compile_error!("guest-agent (vmagent) targets unix guests; build on a unix host");
 
+mod agent_logs;
 pub mod exec;
 pub mod forward;
 #[cfg(unix)]
 pub mod hypervsock;
 pub mod pid1;
+#[cfg(target_os = "linux")]
+pub mod routes;
+#[cfg(target_os = "linux")]
+pub mod shutdown;
 #[cfg(any(target_os = "linux", test))]
 mod stats;
 pub mod transfer;
 pub mod vsock;
 
 use micro_rpc::framing::{
-    self, MAX_FRAME_BYTES, OP_CANCEL, OP_COPY_IN, OP_ERROR, OP_EXEC, OP_EXEC2, OP_EXPORT_DIFF,
-    OP_FEATURE_CANCEL, OP_FEATURE_EXEC2, OP_FEATURE_V2, OP_PING, OP_STREAM, PROTOCOL_VERSION,
-    parse_cancel_request,
+    self, MAX_FRAME_BYTES, OP_CANCEL, OP_COPY_IN, OP_ERROR, OP_EXEC, OP_EXEC_RESULT, OP_EXEC2,
+    OP_EXPORT_DIFF, OP_FEATURE_CANCEL, OP_FEATURE_EXEC2, OP_FEATURE_V2, OP_PING, OP_STREAM,
+    PROTOCOL_VERSION, parse_cancel_request,
 };
 use std::any::Any;
 use std::io::{self, ErrorKind, Read, Write};
@@ -131,6 +136,7 @@ use std::path::{Path, PathBuf};
 pub const OP_FEATURES: u8 = OP_FEATURE_V2
     | OP_FEATURE_CANCEL
     | OP_FEATURE_EXEC2
+    | framing::OP_FEATURE_EXEC_RESULT
     | if cfg!(target_os = "linux") {
         micro_rpc::stats::FEATURE_STATS | framing::OP_FEATURE_FLUSH_ROOT
     } else {
@@ -234,6 +240,7 @@ fn flush_requires_the_workspace_after_the_root_and_propagates_failure() {
 pub struct Agent {
     workspace: PathBuf,
     workspace_flush: bool,
+    logs: std::sync::Arc<agent_logs::AgentLogs>,
 }
 
 impl Agent {
@@ -242,6 +249,7 @@ impl Agent {
         Self {
             workspace: workspace.into(),
             workspace_flush: false,
+            logs: std::sync::Arc::new(agent_logs::AgentLogs::new()),
         }
     }
 
@@ -267,9 +275,47 @@ impl Agent {
     /// (frame alignment stays intact) and a `Rejection::Fatal` when the
     /// stream's framing can no longer be trusted, so serving must stop.
     pub fn handle(&self, payload: &[u8]) -> Result<Vec<u8>, Rejection> {
+        use micro_rpc::guest_logs::EventKind;
         let Some(&opcode) = payload.first() else {
             return Err(Rejection::Refused("empty request payload".into()));
         };
+        if let Some(reply) = self.log_request(payload, opcode) {
+            return reply;
+        }
+        let result = self.handle_operation(payload, opcode);
+        let event = match (opcode, result.is_ok()) {
+            (OP_EXEC | OP_EXEC2 | OP_EXEC_RESULT, true) => Some(EventKind::ExecReplied),
+            (OP_EXEC | OP_EXEC2 | OP_EXEC_RESULT, false) => Some(EventKind::ExecRefused),
+            (OP_COPY_IN, true) => Some(EventKind::CopyCompleted),
+            (OP_COPY_IN, false) => Some(EventKind::CopyRefused),
+            (OP_EXPORT_DIFF, true) => Some(EventKind::ExportCompleted),
+            (OP_EXPORT_DIFF, false) => Some(EventKind::ExportRefused),
+            _ => None,
+        };
+        if let Some(event) = event {
+            self.logs.record(event);
+        }
+        result
+    }
+
+    fn log_request(&self, payload: &[u8], opcode: u8) -> Option<Result<Vec<u8>, Rejection>> {
+        use micro_rpc::guest_logs::{CAPABILITY, OP_LOGS, request_cursor};
+        if payload == CAPABILITY {
+            return Some(Ok(CAPABILITY.to_vec()));
+        }
+        if opcode != OP_LOGS[0] {
+            return None;
+        }
+        Some(
+            request_cursor(payload)
+                .and_then(|cursor| self.logs.page(cursor).and_then(|page| page.encode(cursor)))
+                .ok_or_else(|| {
+                    Rejection::Refused("invalid agent log cursor or journal unavailable".into())
+                }),
+        )
+    }
+
+    fn handle_operation(&self, payload: &[u8], opcode: u8) -> Result<Vec<u8>, Rejection> {
         match opcode {
             OP_PING => self.ping_reply(payload),
             #[cfg(target_os = "linux")]
@@ -288,12 +334,18 @@ impl Agent {
             }
             OP_EXEC => {
                 let (argv, stdin_bytes) = framing::parse_exec_body(payload).map_err(refused)?;
-                exec::run(argv, stdin_bytes, None, OP_EXEC)
+                exec::run(argv, &stdin_bytes, None, OP_EXEC)
             }
             OP_EXEC2 => {
                 let (deadline_ms, body) = framing::parse_exec2_request(payload).map_err(refused)?;
                 let (argv, stdin_bytes) = framing::parse_exec_body(&body).map_err(refused)?;
-                exec::run(argv, stdin_bytes, Some(deadline_ms), OP_EXEC2)
+                exec::run(argv, &stdin_bytes, Some(deadline_ms), OP_EXEC2)
+            }
+            OP_EXEC_RESULT => {
+                let (deadline_ms, body) =
+                    framing::parse_exec_result_request(payload).map_err(refused)?;
+                let (argv, stdin_bytes) = framing::parse_exec_body(&body).map_err(refused)?;
+                exec::run(argv, &stdin_bytes, Some(deadline_ms), OP_EXEC_RESULT)
             }
             OP_CANCEL => {
                 let group_id = parse_cancel_request(payload).map_err(refused)?;
@@ -470,6 +522,15 @@ fn panic_message(panic: &Box<dyn Any + Send>) -> String {
 /// the private `read_block` helper, so its conversion to the length array
 /// cannot fail — the `expect` marks that invariant.
 pub fn serve_stream<R: Read, W: Write>(agent: &Agent, reader: &mut R, writer: &mut W) -> i32 {
+    serve_stream_routed(agent, reader, writer, |_, _, _| None)
+}
+
+fn serve_stream_routed<R: Read, W: Write>(
+    agent: &Agent,
+    reader: &mut R,
+    writer: &mut W,
+    mut route_after_read: impl FnMut(&[u8], &mut R, &mut W) -> Option<i32>,
+) -> i32 {
     loop {
         let prefix = match read_block(reader, 4) {
             Ok(prefix) => prefix,
@@ -500,6 +561,9 @@ pub fn serve_stream<R: Read, W: Write>(agent: &Agent, reader: &mut R, writer: &m
             }
             Err(ReadStop::Io) => return 1,
         };
+        if let Some(code) = route_after_read(&payload, reader, writer) {
+            return code;
+        }
         let reply = match std::panic::catch_unwind(AssertUnwindSafe(|| agent.handle(&payload))) {
             Ok(Ok(reply)) => reply,
             Ok(Err(rejection)) => {

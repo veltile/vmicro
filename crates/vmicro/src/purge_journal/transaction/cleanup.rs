@@ -1,7 +1,7 @@
 //! Completion of a held purge preparation, including retained leaf identity.
 use super::{
     DirectoryIdentity, JournalRecord, NEXT_STAGE, PendingFence, PreparedPurge, PurgePhase, SCHEMA,
-    bounded_json, invalid_journal, new_file, open_at, open_directory_at, verify_named,
+    VzCustody, bounded_json, invalid_journal, new_file, open_at, open_directory_at, verify_named,
     verify_namespace_paths,
 };
 use crate::purge_guard::ExpectedPurgeSlot;
@@ -272,17 +272,32 @@ pub(super) enum CompletionSync {
 }
 
 impl PreparedPurge<'_> {
+    pub(super) fn complete_bound(self, state_dir: &Path, custody: VzCustody<'_>) -> io::Result<()> {
+        self.complete_with_custody(state_dir, custody, |file, _| file.sync_all())
+    }
+
+    #[cfg(test)]
     pub(super) fn complete(self, state_dir: &Path) -> io::Result<()> {
-        self.complete_with(state_dir, |file, _| file.sync_all())
+        self.complete_bound(state_dir, VzCustody::SyntheticFixture)
+    }
+
+    #[cfg(test)]
+    pub(super) fn complete_with(
+        self,
+        state_dir: &Path,
+        sync: impl FnMut(&File, CompletionSync) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.complete_with_custody(state_dir, VzCustody::SyntheticFixture, sync)
     }
 
     // Structural debt (r11-s3 inventory): nested dispatch/teardown block; extraction deferred to a dedicated brief.
     #[allow(clippy::excessive_nesting)]
     // Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
     #[allow(clippy::too_many_lines)]
-    pub(super) fn complete_with(
+    pub(super) fn complete_with_custody(
         self,
         state_dir: &Path,
+        custody: VzCustody<'_>,
         mut sync: impl FnMut(&File, CompletionSync) -> io::Result<()>,
     ) -> io::Result<()> {
         let scope = &self.journal.0;
@@ -313,6 +328,7 @@ impl PreparedPurge<'_> {
             stamp: self.stamp.clone(),
         })?;
         let current = |absent| {
+            custody.recheck(scope, &self.stamp.binding, self.stamp.directory)?;
             verify_namespace_paths(state_dir, scope)?;
             verify_named(
                 &scope.scope,
@@ -371,6 +387,7 @@ impl PreparedPurge<'_> {
                     }
                     leaf.verify(slot)?;
                 }
+                custody.recheck(scope, &self.stamp.binding, self.stamp.directory)?;
                 if unsafe { libc::unlinkat(slot.as_raw_fd(), leaf.name.as_ptr(), 0) } != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -381,6 +398,7 @@ impl PreparedPurge<'_> {
             if !read_names(slot)?.is_empty() {
                 return Err(invalid_journal("purge slot is not empty"));
             }
+            custody.recheck(scope, &self.stamp.binding, self.stamp.directory)?;
             if unsafe {
                 libc::unlinkat(
                     scope.state_root.as_raw_fd(),

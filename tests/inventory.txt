@@ -26,12 +26,19 @@
 # linux-x86_64-tagged entry (lib:guest_agent); the untagged minimum stays
 # the all-host floor.
 lib:guest_agent 23                         # real 23 on macos-aarch64 — the all-host floor (vsock 11 of 14 + pid1 6 + hypervsock 3 + stats 1 + forward 1 + the lib.rs flush-ordering test 1)
-lib:guest_agent 25 linux-x86_64            # derived linux-x86_64 floor: 25 (23 minus the 1 #[cfg(not(target_os = "linux"))] test in src/vsock.rs, plus its 3 #[cfg(target_os = "linux")] tests; all other unit-test fns are ungated under #[cfg(test)] mods)
+lib:guest_agent 54 linux-x86_64            # Native Linux enumeration after guest shutdown/logs/route union; must pass full lane
+lib:guest_agent 54 linux-aarch64           # Derived same Linux test cfg; native execution separate
 bin:vmagent 0 none                         # binary harness has no #[cfg(test)] code: 0 unit tests by design; tagged `none` so it is registered but never required
 test:handler 16                            # real 16 on macos-aarch64; derived: 17 on linux-x86_64 (one #[cfg(target_os = "linux")] test)
+test:handler 17 linux-x86_64 # Native Linux non-ignored test enumeration; full lane must pass
+test:handler 17 linux-aarch64 # Derived same Linux cfg; native execution separate
 test:interop 1                             # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates; drives the native vmagent build)
 test:stdio_native 11                       # real 11 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] file gate; all 11 #[test] fns ungated — one inner #[cfg(not(target_os = "linux"))] block gate removes no test)
+test:stdio_native 15 linux-x86_64 # Native Linux non-ignored test enumeration; full lane must pass
+test:stdio_native 15 linux-aarch64 # Derived same Linux cfg; native execution separate
 lib:micro_rpc 12                           # real 12 on macos-aarch64; derived: same on linux-x86_64 (no target_os-gated unit tests)
+lib:micro_rpc 30 linux-x86_64 # Native Linux non-ignored test enumeration; full lane must pass
+lib:micro_rpc 30 linux-aarch64 # Derived same Linux cfg; native execution separate
 test:flush_root 5                          # real 5 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:project_features 4                    # real 4 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:relay_v2 1                            # real 1 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
@@ -40,9 +47,17 @@ test:sec3_decode_properties 2              # real 2 on macos-aarch64; derived: s
 test:serial_rpc 9                          # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:stats_protocol 4                      # real 4 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
 bin:vmicro 149                             # derived linux-x86_64 floor = minimum: 181 real on macos-aarch64 minus the 32 macos-only tests — 5 unit tests in src/main.rs (3 gated #[cfg(target_os = "macos")] — the R4 managed-stop refusal pair and the VZ post-signal death wait — and 2 gated #[cfg(all(test, unix, not(target_os = "linux")))] — the vz_finish evidence refusals), 3 gated #[cfg(target_os = "macos")] in src/purge_guard/tests.rs, 3 gated #[cfg(target_os = "macos")] in src/receipt_storage.rs (the R3-F7 journal-retirement fixtures plus the R3-F9 unlocked-descriptor refusal), and 21 more in the macos-gated modules purge_journal/transaction (14) and vz_peer_identity (7); no linux-only or windows-only unit tests (the 2 hyperv_powershell tests and the Firecracker chain's unit tests are ungated, the three R3-F6 directory-identity tests included — one of them #[cfg(unix)] — the R3-F8 vsock text-protocol tests, the five R3-F10 vsock dial-retry tests, the R4 managed-stop TERM and deadline pair and the R4 rv2-fixups owner-less create admission fixture included)
+bin:vmicro 229 linux-x86_64                 # 229 enumerated by native Linux cargo test --bin vmicro -- --list after the Linux+Mac custody union; full native lane must pass
+bin:vmicro 229 linux-aarch64                # Derived same Linux test cfg; native ARM64 execution remains separate
 test:firecracker_fixtures 69               # real 94 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only; runs the firecracker.rs module unit tests it includes)
+test:firecracker_fixtures 114 linux-x86_64 # Native Linux non-ignored test enumeration; full lane must pass
+test:firecracker_fixtures 114 linux-aarch64 # Derived same Linux cfg; native execution separate
 test:image_manifest 9                      # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
-test:instance_cli 53                       # real 57 on macos-aarch64 (4 tests #[cfg(target_os = "macos")]); derived: 53 on linux-x86_64 (the R3-F7 lifecycle test added in the R3-F7 round is #[cfg(target_os = "macos")] since R3-F9 — it drives the purge journal and the VZ runtime — and the R4 historical-managed-stop refusal joins them, macOS only — leaving 57 minus the 4 macos-gated tests)
+test:linux_lifecycle_containment 7 linux-x86_64 # Native public CLI refusal, architecture gate and side-effect checks; no hypervisor
+test:linux_lifecycle_containment 6 linux-aarch64 # Same native Linux CLI refusals when ARM64 is exercised
+test:instance_cli 53                       # Retain the macOS reference-relay fixture floor; platform-specific modules keep its positive VZ coverage.
+test:instance_cli 69 linux-x86_64          # Linux-specific exact refusal matrix, including mandatory live local socket no-dial tests.
+test:instance_cli 69 linux-aarch64         # Same Linux test cfg; native ARM64 execution remains separate.
 test:spawn 9                               # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:stop_cli_arguments 1                  # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
 test:windows_cli_frontend 4 windows-x86_64 # whole file is #![cfg(windows)]: 0 tests on macos/linux; Windows host CLI only; the R4 rv2-fixups __hyperv-bridge protected-state refusal case is Windows-only like the rest of the file

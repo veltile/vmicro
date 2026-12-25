@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 
@@ -29,7 +30,8 @@ struct HelperTests {
         attemptID: String? = nil,
         intent: String? = nil,
         expectedDiskID: String? = nil,
-        imageDigest: String? = nil
+        imageDigest: String? = nil,
+        resumeFromAttemptID: String? = nil
     ) throws -> SpawnSpec {
         var object: [String: Any] = [
             "kernel": kernel,
@@ -47,6 +49,7 @@ struct HelperTests {
         if let intent { object["intent"] = intent }
         if let expectedDiskID { object["expected_disk_id"] = expectedDiskID }
         if let imageDigest { object["image_digest"] = imageDigest }
+        if let resumeFromAttemptID { object["resume_from_attempt_id"] = resumeFromAttemptID }
         let data = try JSONSerialization.data(withJSONObject: object)
         return try JSONDecoder().decode(SpawnSpec.self, from: data)
     }
@@ -365,10 +368,69 @@ struct HelperTests {
         #expect(!FileManager.default.fileExists(atPath: StateStore.reservationURL(root: root, name: "demo").path))
     }
 
+    /// Synthetic linked prior-stop data for reservation admission tests.
+    /// Does not assert that a guest was actually quiesced or powered off.
+    private func linkedResumeFixture(root: URL, slot: URL, name: String, owner: String,
+                                     generation: String, diskID: String, attempt: String,
+                                     scenario: String) throws -> [String: Any] {
+        let control = slot.appendingPathComponent("ctl")
+        try #require(mkdir(control.path, 0o700) == 0)
+        func identity(_ path: URL) throws -> [String: UInt64] {
+            var info = stat()
+            try #require(lstat(path.path, &info) == 0)
+            return ["device":UInt64(bitPattern:Int64(info.st_dev)), "inode":UInt64(info.st_ino)]
+        }
+        var instanceID = try identity(slot)
+        let ctlID = try identity(control)
+        try #require(rmdir(control.path) == 0)
+        if scenario == "owned-wrong-scope" {
+            instanceID["inode"] = try #require(instanceID["inode"]) &+ 1
+        }
+        let custody: [String: Any] = ["instance":instanceID, "control":ctlID]
+        let terminals = root.appendingPathComponent("terminals")
+        let witnessRoot = root.appendingPathComponent("vz-stop")
+        let terminalScope = terminals.appendingPathComponent(name)
+        let witnessScope = witnessRoot.appendingPathComponent(name)
+        for dir in [terminals, terminalScope, witnessRoot, witnessScope] {
+            try #require(mkdir(dir.path, 0o700) == 0)
+        }
+        let claim = String(repeating: "c", count: 32)
+        let request = String(repeating: "d", count: 32)
+        let terminal = try JSONSerialization.data(withJSONObject: [
+            "schema":1, "name":name, "generation":generation, "attempt_id":attempt,
+            "monotonic_ns":1, "stop_reason":"requested", "provider_state":"stopped",
+            "spawn_claim_id":claim, "stop_control_claim_id":claim, "flush_outcome":"unknown"
+        ])
+        try writeEvidence(terminal, at: terminalScope.appendingPathComponent(attempt + ".json"))
+        func witness(_ phase: String) throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "schema":1, "phase":phase, "name":name, "generation":generation,
+                "owner_run_id":phase == "intent" && scenario == "owned-mismatched-intent" ? "other" : owner,
+                "attempt_id":attempt, "disk_id":diskID, "spawn_claim_id":claim,
+                "helper_pid":999, "helper_proc_start":10,
+                "guest_shutdown_request_id":request, "control_scope":custody
+            ])
+        }
+        let intent = try witness("intent")
+        let flush = try witness("confirmed")
+        try writeEvidence(intent, at: witnessScope.appendingPathComponent(attempt + ".intent.json"))
+        try writeEvidence(flush, at: witnessScope.appendingPathComponent(attempt + ".flush.json"))
+        func digest(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        return ["schema":1, "spawn_claim_id":claim, "helper_pid":999, "helper_proc_start":10,
+            "terminal_sha256":scenario == "owned-digest" ? String(repeating:"0", count:64) : digest(terminal),
+            "stop_intent_sha256":digest(intent), "flush_witness_sha256":digest(flush)]
+    }
+
     @Test func implicitStandaloneResumeCarriesPriorGenerationAndNewAttempt() throws {
         let firstAttempt = String(repeating: "a", count: 32)
         let nextAttempt = String(repeating: "b", count: 32)
-        for scenario in ["exact", "owned-exact", "owned-foreign", "owned-wrong-generation", "foreign-owner", "wrong-disk", "same-attempt", "no-pointer", "bad-flush", "aliased-pointer", "aliased-overlay", "no-attempt"] {
+        for scenario in ["exact", "owned-exact", "owned-foreign", "owned-wrong-generation",
+                         "owned-unlinked", "owned-skipped", "owned-missing-pin", "owned-stale-pin",
+                         "owned-digest", "owned-wrong-scope", "owned-mismatched-intent", "owned-ctl",
+                         "foreign-owner", "wrong-disk", "same-attempt", "no-pointer", "bad-flush",
+                         "aliased-pointer", "aliased-overlay", "no-attempt"] {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("vzp-generation-\(UUID().uuidString)")
             try #require(mkdir(root.path, 0o700) == 0)
             let oldRoot = ProcessInfo.processInfo.environment["VMICRO_STATE_DIR"]
@@ -398,7 +460,18 @@ struct HelperTests {
                 "flush": (scenario == "bad-flush" ? "failed" : "skipped"),
                 "attempt_id":firstAttempt, "generation":create.generation,
                 "disk_id": (scenario == "wrong-disk" ? String(repeating: "0", count: 32) : diskID)]
-            if let owner { evidence["owner_run_id"] = owner }
+            if let owner {
+                evidence["owner_run_id"] = owner
+                if scenario != "owned-unlinked" {
+                    evidence["vz_retirement_proof"] = try linkedResumeFixture(root: root, slot: slot,
+                        name: "demo", owner: owner, generation: create.generation, diskID: diskID,
+                        attempt: firstAttempt, scenario: scenario)
+                    evidence["flush"] = scenario == "owned-skipped" ? "skipped" : "confirmed"
+                }
+                if scenario == "owned-ctl" {
+                    try #require(mkdir(slot.appendingPathComponent("ctl").path, 0o700) == 0)
+                }
+            }
             if scenario == "foreign-owner" || scenario == "owned-foreign" { evidence["owner_run_id"] = "other" }
             let receipt = scope.appendingPathComponent(firstAttempt + ".json")
             let receiptBytes = try JSONSerialization.data(withJSONObject: evidence)
@@ -420,7 +493,9 @@ struct HelperTests {
                 generation: scenario == "owned-wrong-generation" ? "1234" : (owner == nil ? nil : create.generation),
                 ownerRunId: owner,
                 attemptID: scenario == "no-attempt" ? nil : (scenario == "same-attempt" ? firstAttempt : nextAttempt),
-                intent: "resume", expectedDiskID: diskID)
+                intent: "resume", expectedDiskID: diskID,
+                resumeFromAttemptID: owner == nil || scenario == "owned-missing-pin" ? nil :
+                    (scenario == "owned-stale-pin" ? String(repeating:"f", count:32) : firstAttempt))
             if scenario == "exact" || scenario == "owned-exact" {
                 let resumed = try SpawnResolver.resolve(spec: spec)
                 #expect(resumed.generation == create.generation)

@@ -586,3 +586,253 @@ fn darwin_dirent_name_must_fit_the_actual_packed_record_and_include_one_nul() {
     assert!(std::ffi::CStr::from_bytes_with_nul(&b"abcd"[..extent]).is_err());
     assert!(std::ffi::CStr::from_bytes_with_nul(&b"a\0c\0"[..extent]).is_err());
 }
+
+fn private_fixture_write(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+// This synthetic fixture is a frozen completed attempt, not a fake VM that
+// can upgrade a legacy Stop into managed proof. The scope IDs are observed
+// from the fixture's own created directories before removing its own ctl.
+fn synthetic_control_scope(lab: &Lab) -> serde_json::Value {
+    use std::os::unix::fs::MetadataExt as _;
+    for path in [
+        "terminals",
+        "terminals/demo",
+        "vz-stop",
+        "vz-stop/demo",
+        "demo/ctl",
+    ] {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(lab.root.join(path))
+            .unwrap();
+    }
+    let id = |path: &Path| {
+        let meta = fs::metadata(path).unwrap();
+        serde_json::json!({"device":meta.dev(),"inode":meta.ino()})
+    };
+    let control_scope = serde_json::json!({
+        "instance":id(&lab.root.join("demo")),
+        "control":id(&lab.root.join("demo/ctl"))
+    });
+    fs::remove_dir(lab.root.join("demo/ctl")).unwrap();
+    control_scope
+}
+fn install_positive_vz_stop(lab: &Lab) {
+    const CLAIM: &str = "33333333333333333333333333333333";
+    const REQUEST: &str = "44444444444444444444444444444444";
+    let control_scope = synthetic_control_scope(lab);
+    let witness = |phase: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "schema":1,"phase":phase,"name":"demo","owner_run_id":"owner","generation":"a1",
+            "attempt_id":ATTEMPT,"disk_id":DISK,"spawn_claim_id":CLAIM,"helper_pid":4301,
+            "helper_proc_start":20,"guest_shutdown_request_id":REQUEST,"control_scope":control_scope
+        }))
+        .unwrap()
+    };
+    let terminal = serde_json::to_vec(&serde_json::json!({
+        "schema":1,"name":"demo","generation":"a1","attempt_id":ATTEMPT,"spawn_claim_id":CLAIM,
+        "stop_control_claim_id":CLAIM,"stop_reason":"requested","provider_state":"stopped",
+        "flush_outcome":"unknown","monotonic_ns":20
+    }))
+    .unwrap();
+    let intent = witness("intent");
+    let flush = witness("confirmed");
+    private_fixture_write(
+        &lab.root.join(format!("terminals/demo/{ATTEMPT}.json")),
+        &terminal,
+    );
+    private_fixture_write(
+        &lab.root.join(format!("vz-stop/demo/{ATTEMPT}.intent.json")),
+        &intent,
+    );
+    private_fixture_write(
+        &lab.root.join(format!("vz-stop/demo/{ATTEMPT}.flush.json")),
+        &flush,
+    );
+    let receipt = serde_json::to_vec(&serde_json::json!({
+        "schema":1,"name":"demo","owner_run_id":"owner","generation":"a1",
+        "attempt_id":ATTEMPT,"disk_id":DISK,"flush":"confirmed","stopped_unix":1,
+        "vz_retirement_proof":{"schema":1,"spawn_claim_id":CLAIM,"helper_pid":4301,
+            "helper_proc_start":20,"terminal_sha256":crate::sha256_hex(&terminal),
+            "stop_intent_sha256":crate::sha256_hex(&intent),
+            "flush_witness_sha256":crate::sha256_hex(&flush)}
+    }))
+    .unwrap();
+    private_fixture_write(
+        &lab.root.join(format!("receipts/demo/{ATTEMPT}.json")),
+        &receipt,
+    );
+    private_fixture_write(
+        &lab.root.join("receipts/demo/resume.json"),
+        format!(r#"{{"attempt_id":"{ATTEMPT}"}}"#).as_bytes(),
+    );
+}
+
+#[test]
+fn managed_vz_completion_exact_replay_rehashes_all_six_artifacts() {
+    let lab = Lab::new("confirmed");
+    install_positive_vz_stop(&lab);
+    let result = managed_vz_purge(&lab.root, &lab.binding, true).unwrap();
+    assert!(!lab.root.join("demo").exists());
+    assert!(!lab.pending().exists());
+    let proof: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(proof["schema"], "veltile.dev/vz-purge-completion/v1");
+    for (field, path) in [
+        (
+            "prepared_sha256",
+            "receipts/demo/purge.a1.prepared.json".to_string(),
+        ),
+        (
+            "completed_sha256",
+            "receipts/demo/purge.a1.completed.json".to_string(),
+        ),
+        (
+            "stop_receipt_sha256",
+            format!("receipts/demo/{ATTEMPT}.json"),
+        ),
+        ("terminal_sha256", format!("terminals/demo/{ATTEMPT}.json")),
+        (
+            "stop_intent_sha256",
+            format!("vz-stop/demo/{ATTEMPT}.intent.json"),
+        ),
+        (
+            "flush_witness_sha256",
+            format!("vz-stop/demo/{ATTEMPT}.flush.json"),
+        ),
+    ] {
+        assert_eq!(
+            proof[field],
+            crate::sha256_hex(&fs::read(lab.root.join(path)).unwrap())
+        );
+    }
+    assert_eq!(
+        result,
+        managed_vz_purge(&lab.root, &lab.binding, true).unwrap()
+    );
+    let mut foreign = lab.binding.clone();
+    foreign.owner_run_id = "another".into();
+    assert!(managed_vz_purge(&lab.root, &foreign, true).is_err());
+    assert_eq!(
+        recreation_evidence(
+            &lab.root,
+            "demo",
+            Some(("owner", "b2", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+        )
+        .unwrap(),
+        lab.binding
+    );
+}
+
+#[test]
+fn managed_vz_legacy_pending_and_unconfirmed_stop_preserve_slot() {
+    let lab = Lab::new("confirmed");
+    assert!(managed_vz_purge(&lab.root, &lab.binding, false).is_err());
+    assert!(managed_vz_purge(&lab.root, &lab.binding, true).is_err());
+    assert!(!lab.pending().exists());
+    lab.unchanged_slot();
+    // Existing pending fence written by an older implementation is not an
+    // authorization to adopt its missing terminal/intent/flush identity.
+    let before = lab.snapshot();
+    let journal = lab.journal();
+    assert!(
+        journal
+            .prepare_transaction_with(&lab.root, &lab.binding, &before, |file, point| {
+                if point == StageSync::PreparedPayload {
+                    return Err(io::Error::other("interrupt after pending"));
+                }
+                file.sync_all()
+            })
+            .is_err()
+    );
+    drop(journal);
+    let pending = fs::read(lab.pending()).unwrap();
+    assert!(managed_vz_purge(&lab.root, &lab.binding, true).is_err());
+    assert_eq!(fs::read(lab.pending()).unwrap(), pending);
+    lab.unchanged_slot();
+}
+
+#[test]
+fn managed_vz_ctl_presence_or_witness_mismatch_never_prepares() {
+    let lab = Lab::new("confirmed");
+    install_positive_vz_stop(&lab);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(lab.root.join("demo/ctl"))
+        .unwrap();
+    assert!(managed_vz_purge(&lab.root, &lab.binding, true).is_err());
+    assert!(lab.root.join("demo/ctl").is_dir());
+    assert!(!lab.pending().exists());
+    fs::remove_dir(lab.root.join("demo/ctl")).unwrap();
+    private_fixture_write(
+        &lab.root.join(format!("vz-stop/demo/{ATTEMPT}.flush.json")),
+        b"{}",
+    );
+    assert!(managed_vz_purge(&lab.root, &lab.binding, true).is_err());
+    assert!(!lab.pending().exists());
+    lab.unchanged_slot();
+}
+
+#[test]
+fn managed_vz_pending_exact_stop_replays_without_any_provider() {
+    let lab = Lab::new("confirmed");
+    install_positive_vz_stop(&lab);
+    let before = lab.snapshot();
+    let journal = lab.journal();
+    assert!(
+        journal
+            .prepare_transaction_with(&lab.root, &lab.binding, &before, |file, point| {
+                if point == StageSync::PreparedPayload {
+                    return Err(io::Error::other("interrupt after fence"));
+                }
+                file.sync_all()
+            })
+            .is_err()
+    );
+    drop(journal);
+    let completion = managed_vz_purge(&lab.root, &lab.binding, true).unwrap();
+    assert!(!lab.root.join("demo").exists());
+    assert!(!lab.pending().exists());
+    assert_eq!(
+        completion,
+        managed_vz_purge(&lab.root, &lab.binding, true).unwrap()
+    );
+}
+
+#[test]
+fn managed_vz_custody_changes_during_leaf_deletion_block_completion() {
+    let lab = Lab::new("confirmed");
+    install_positive_vz_stop(&lab);
+    let before = lab.snapshot();
+    let journal = lab.journal();
+    let proof = journal
+        .prepare_transaction(&lab.root, &lab.binding, &before)
+        .unwrap();
+    let evidence = super::super::vz_completion::Evidence::open(
+        &journal.0,
+        &lab.binding,
+        proof.stamp.directory,
+    )
+    .unwrap();
+    let result =
+        proof.complete_with_custody(&lab.root, VzCustody::Confirmed(&evidence), |file, point| {
+            if point == cleanup::CompletionSync::SlotBeforeDisk {
+                private_fixture_write(
+                    &lab.root.join(format!("vz-stop/demo/{ATTEMPT}.flush.json")),
+                    b"{}",
+                );
+            }
+            file.sync_all()
+        });
+    assert!(result.is_err());
+    assert!(lab.root.join("demo/disk.json").is_file());
+    assert!(lab.pending().is_file());
+    assert!(
+        !lab.root
+            .join("receipts/demo/purge.a1.completed.json")
+            .exists()
+    );
+}

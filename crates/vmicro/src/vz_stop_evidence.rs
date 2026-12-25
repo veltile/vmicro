@@ -1,12 +1,6 @@
-//! Candidate guard for retirement-specific VZ STOP eligibility. Test-only:
-//! ordinary Stop does not use this and does not publish an authenticated marker.
-//!
-//! Intent shared with the production finish path (`finish_confirmed_dead`
-//! in main.rs): a VZ teardown proceeds only on POSITIVE terminal evidence.
-//! The helper checkpoint is validated there with strict identity matching,
-//! and an absent or non-matching checkpoint (`Ok(false)` or an error)
-//! refuses the finish and preserves every file — evidence absence is never
-//! converted into a confirmed stop.
+//! Exact VZ terminal validation. Only independent helper death and a
+//! runner-owned flush witness for the same committed binding may qualify a
+//! terminal checkpoint for a new scoped retirement receipt.
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -17,28 +11,33 @@ use std::path::Path;
 const MAX_EVENT_BYTES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Binding<'a> {
-    name: &'a str,
-    owner: &'a str,
-    generation: &'a str,
-    attempt: &'a str,
-    disk: &'a str,
-    claim: &'a str,
-    pid: u32,
-    proc_start: u64,
+#[allow(clippy::redundant_pub_crate)] // binary-internal stop evidence
+pub(super) struct Binding<'a> {
+    pub(super) name: &'a str,
+    pub(super) owner: &'a str,
+    pub(super) generation: &'a str,
+    pub(super) attempt: &'a str,
+    pub(super) disk: &'a str,
+    pub(super) claim: &'a str,
+    pub(super) pid: u32,
+    pub(super) proc_start: u64,
 }
 
 /// The future caller must produce this from an independently observed death
 /// of the exact previously committed runtime, not terminal JSON or exit intent.
-enum ProcessObservation<'a> {
+#[allow(clippy::redundant_pub_crate)] // binary-internal stop evidence
+pub(super) enum ProcessObservation<'a> {
     ExactDeath(Binding<'a>),
+    #[cfg(test)]
     Unconfirmed,
 }
 
 /// The future caller must produce this only from an exact runner FLUSH ack.
 /// Helper JSON is not a source of this observation.
-enum RunnerFlush<'a> {
+#[allow(clippy::redundant_pub_crate)] // binary-internal stop evidence
+pub(super) enum RunnerFlush<'a> {
     Confirmed(Binding<'a>),
+    #[cfg(test)]
     Unconfirmed,
 }
 
@@ -53,10 +52,13 @@ struct TerminalEvent {
     stop_reason: String,
     spawn_claim_id: String,
     flush_outcome: String,
+    provider_state: String,
+    stop_control_claim_id: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SyncStage {
+#[allow(clippy::redundant_pub_crate)] // binary-internal stop evidence
+pub(super) enum SyncStage {
     Payload,
     InstanceScope,
     Terminals,
@@ -64,9 +66,34 @@ enum SyncStage {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct EligibleTerminal<'a> {
+#[allow(clippy::redundant_pub_crate)] // binary-internal stop evidence
+pub(super) struct EligibleTerminal<'a> {
     binding: Binding<'a>,
     terminal_sha256: String,
+}
+
+/// Final receipt evidence, only created after the same checked transaction
+/// verified and removed its held empty control namespace and synced its
+/// parent. The digests bind the exact immutable intent and flush witnesses.
+#[derive(Debug)]
+#[allow(clippy::redundant_pub_crate)] // same-invocation Stop writer only
+pub(super) struct RetirementEvidence<'a> {
+    terminal: EligibleTerminal<'a>,
+    stop_intent_sha256: String,
+    flush_witness_sha256: String,
+}
+
+#[allow(clippy::redundant_pub_crate)]
+pub(super) fn link_control_cleanup<'a>(
+    terminal: EligibleTerminal<'a>,
+    intent: &[u8],
+    flush: &[u8],
+) -> RetirementEvidence<'a> {
+    RetirementEvidence {
+        terminal,
+        stop_intent_sha256: crate::sha256_hex(intent),
+        flush_witness_sha256: crate::sha256_hex(flush),
+    }
 }
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -77,7 +104,8 @@ fn validated_component(value: &str) -> bool {
     crate::validate_name(&value.to_ascii_lowercase()).is_ok()
 }
 
-fn expected_binding(binding: &Binding<'_>) -> io::Result<()> {
+#[allow(clippy::redundant_pub_crate)] // binary-internal stop evidence
+pub(super) fn expected_binding(binding: &Binding<'_>) -> io::Result<()> {
     if !validated_component(binding.name)
         || !validated_component(binding.owner)
         || !crate::is_valid_generation(binding.generation)
@@ -161,10 +189,31 @@ fn read_event(file: &File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn validate_control_terminal(event: &TerminalEvent, binding: &Binding<'_>) -> io::Result<()> {
+    if event.schema != 1
+        || event.name != binding.name
+        || event.generation != binding.generation
+        || event.attempt_id != binding.attempt
+        || event.spawn_claim_id != binding.claim
+        || event.monotonic_ns == 0
+        // The helper can corroborate an exit path, but never runner FLUSH.
+        || event.stop_reason != "requested"
+        || event.provider_state != "stopped"
+        || event.stop_control_claim_id != binding.claim
+        || event.flush_outcome != "unknown"
+    {
+        return Err(invalid(
+            "terminal proof does not match the confirmed attempt",
+        ));
+    }
+    Ok(())
+}
+
 /// Run only while a future caller owns the lifecycle lock and has revalidated
 /// its committed instance. Eligibility is not an SDK `.stopped` observation,
 /// and this reader cannot supply the process/runner observations itself.
-fn prove_stop<'a>(
+#[allow(clippy::redundant_pub_crate)] // binary-internal stop evidence
+pub(super) fn prove_stop<'a>(
     state_root: &Path,
     binding: &Binding<'a>,
     process: &ProcessObservation<'_>,
@@ -191,20 +240,7 @@ fn prove_stop<'a>(
     let bytes = read_event(&file)?;
     let event: TerminalEvent = serde_json::from_slice(&bytes)
         .map_err(|_| invalid("terminal proof payload is malformed"))?;
-    if event.schema != 1
-        || event.name != binding.name
-        || event.generation != binding.generation
-        || event.attempt_id != binding.attempt
-        || event.spawn_claim_id != binding.claim
-        || event.monotonic_ns == 0
-        // The helper can corroborate an exit path, but never runner FLUSH.
-        || !matches!(event.stop_reason.as_str(), "requested" | "stopped")
-        || event.flush_outcome != "unknown"
-    {
-        return Err(invalid(
-            "terminal proof does not match the confirmed attempt",
-        ));
-    }
+    validate_control_terminal(&event, binding)?;
     for (f, stage) in [
         (&file, SyncStage::Payload),
         (&scope, SyncStage::InstanceScope),
@@ -237,18 +273,22 @@ fn prove_stop<'a>(
 /// publication; it is not permission to probe an on-disk pathname for absence
 /// then publish with the replace-capable ordinary `ReceiptStore` writer.
 #[derive(Clone, Copy)]
-enum ReceiptSlot {
+#[allow(clippy::redundant_pub_crate)] // binary-internal stop evidence
+pub(super) enum ReceiptSlot {
     NewScoped,
+    #[cfg(test)]
     Existing,
+    #[cfg(test)]
     LegacyOrUnknown,
 }
 
-fn with_retirement_proof<'a>(
+#[allow(clippy::redundant_pub_crate)] // binary-internal stop evidence
+pub(super) fn with_retirement_proof<'a>(
     mut receipt: crate::StopReceiptWrite<'a>,
-    evidence: &'a EligibleTerminal<'a>,
+    evidence: &'a RetirementEvidence<'a>,
     slot: ReceiptSlot,
 ) -> io::Result<crate::StopReceiptWrite<'a>> {
-    let binding = evidence.binding;
+    let binding = evidence.terminal.binding;
     if !matches!(slot, ReceiptSlot::NewScoped)
         || receipt.schema != 1
         || receipt.stopped_unix == 0
@@ -277,12 +317,15 @@ fn with_retirement_proof<'a>(
     receipt.vz_retirement_proof = Some(crate::VzRetirementProofWrite {
         schema: 1,
         spawn_claim_id: binding.claim,
-        terminal_sha256: &evidence.terminal_sha256,
+        terminal_sha256: &evidence.terminal.terminal_sha256,
+        stop_intent_sha256: &evidence.stop_intent_sha256,
+        flush_witness_sha256: &evidence.flush_witness_sha256,
         helper_pid: binding.pid,
         helper_proc_start: binding.proc_start,
     });
     Ok(receipt)
 }
 
+#[cfg(test)]
 #[path = "vz_stop_evidence/tests.rs"]
 mod tests;

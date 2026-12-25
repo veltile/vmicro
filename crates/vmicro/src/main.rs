@@ -8,8 +8,9 @@
 //! | 128 | Deadline timeout |
 //! | 129 | Unknown instance |
 //! | 130 | Cancelled |
+//! | 131 | Typed result mode unavailable on this peer |
 //!
-//! The adopted contract is documented in `docs/contract.md`.
+//! The adopted contract is documented in `README.md#command-contract`.
 
 use clap::{Parser, Subcommand};
 use lifecycle::{
@@ -37,10 +38,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // its Linux-only identity and spawn internals stay `#[cfg(target_os =
 // "linux")]`. The portable Hyper-V model and the Unix Firecracker fixtures
 // stay with their hosts.
+mod exec_result_frame;
 #[cfg(unix)]
 mod firecracker;
+#[cfg(target_os = "linux")]
+mod firecracker_guest;
+#[cfg(target_os = "linux")]
+mod firecracker_launch_journal;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod firecracker_retirement;
+#[cfg(target_os = "linux")]
+mod firecracker_routes;
+#[cfg(target_os = "linux")]
+mod firecracker_stop;
+#[cfg(target_os = "linux")]
+mod firecracker_supervisor;
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+mod helper_probe_capture;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hyperv;
@@ -54,17 +68,25 @@ mod purge_journal;
 mod receipt_storage;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod transfer;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod vz_control_scope;
 #[cfg(target_os = "macos")]
 mod vz_launch;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 mod vz_peer_identity;
-#[cfg(all(test, unix))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod vz_stop_control;
+#[cfg(any(target_os = "macos", all(test, unix)))]
 mod vz_stop_evidence;
+#[cfg(target_os = "macos")]
+mod vz_stop_transaction;
 #[cfg(target_os = "macos")]
 use vz_launch::spawn;
 
 #[derive(Debug, Default, Deserialize)]
 struct Config {
+    #[cfg_attr(any(not(unix), target_os = "linux"), allow(dead_code))]
+    // VZ helper adapter, not used by Linux
     platform_runtime: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     #[cfg(target_os = "linux")]
@@ -85,6 +107,8 @@ struct Config {
 
 #[derive(Debug)]
 struct ResolvedPaths {
+    #[cfg_attr(any(not(unix), target_os = "linux"), allow(dead_code))]
+    // VZ helper resolver diagnostic
     config_path: PathBuf,
     config: Config,
     state_dir: PathBuf,
@@ -210,6 +234,11 @@ fn validate_state_root(path: &std::path::Path, create: bool) -> Result<(), Strin
             path.display()
         ));
     }
+    // SAFETY: geteuid takes no arguments and has no error return. It reads
+    // the effective identity of this process, not an external command.
+    #[cfg(target_os = "linux")]
+    let current_uid = Some(unsafe { libc::geteuid() });
+    #[cfg(not(target_os = "linux"))]
     let current_uid = std::process::Command::new("/usr/bin/id")
         .arg("-u")
         .output()
@@ -264,6 +293,10 @@ struct Cli {
 enum Command {
     /// Advertise supported admission contracts without starting a VM
     Capabilities,
+    /// Validate native Firecracker host/tool prerequisites and the JSON
+    /// Spawn input without creating state or authorizing a VM launch.
+    #[cfg(target_os = "linux")]
+    NativePreflight,
     /// Boot a microVM from a JSON spec on stdin
     Spawn,
     /// Run one command inside the guest
@@ -278,6 +311,9 @@ enum Command {
         attempt: Option<String>,
         #[arg(long, default_value_t = 300_000)]
         timeout_ms: u64,
+        /// Write a binary guest result and return only a management status.
+        #[arg(long, requires_all = ["owner", "attempt"])]
+        result_frame: bool,
         #[arg(last = true, required = true)]
         argv: Vec<std::ffi::OsString>,
     },
@@ -338,6 +374,17 @@ enum Command {
         #[arg(long, requires = "owner")]
         attempt: Option<String>,
     },
+    /// Read the bounded live journal of intentional guest-agent events.
+    GuestLogs {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        generation: String,
+        #[arg(long)]
+        attempt: String,
+    },
     /// Report the status of a microVM
     Status {
         #[arg(long)]
@@ -362,7 +409,7 @@ enum ImageCommand {
         #[arg(long)]
         path: PathBuf,
         /// The digest the caller expects; it must equal the computed
-        /// canonical bundle digest (see docs/contract.md) or the command
+        /// canonical bundle digest (see README.md#images) or the command
         /// fails.
         #[arg(long)]
         digest: Option<String>,
@@ -387,6 +434,19 @@ fn version_line() -> Result<String, String> {
     ))
 }
 
+fn is_version_request() -> bool {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let is_version = |arg: std::ffi::OsString| arg == "--version" || arg == "-V";
+    if args.peek().is_some_and(|arg| arg == "stop") {
+        // Keep the documented per-verb version by itself, but never report
+        // successful version output for a malformed lifecycle request.
+        args.next();
+        args.next().is_some_and(is_version) && args.next().is_none()
+    } else {
+        args.take_while(|arg| arg != "--").any(is_version)
+    }
+}
+
 // CLI console contract: this function writes the pinned stdout/stderr
 // protocol lines.
 #[allow(clippy::print_stdout)]
@@ -399,11 +459,16 @@ fn main() -> ExitCode {
         .strip_prefix(&["__hyperv-bridge".into()])
     {
         if args.len() == 2 {
-            let name = args[0].to_string_lossy();
-            let text = args[1].to_string_lossy();
-            let bytes = match parse_guid(&text) {
-                Some(v) => v,
-                None => return ExitCode::from(2),
+            let vm_id = match hyperv::VmId::parse(&args[0].to_string_lossy()) {
+                Ok(id) => id,
+                Err(error) => {
+                    eprintln!("vmicro bridge: {error}");
+                    return ExitCode::from(2);
+                }
+            };
+            let Ok(port @ 1..) = args[1].to_string_lossy().parse::<u16>() else {
+                eprintln!("vmicro bridge: expected a nonzero VSOCK port");
+                return ExitCode::from(2);
             };
             // Internal entry points must not bypass the protected-state
             // prerequisite enforced on the public VM-affecting commands.
@@ -413,24 +478,18 @@ fn main() -> ExitCode {
                 eprintln!("vmicro bridge: {error}");
                 return ExitCode::from(2);
             }
-            if let Err(error) = hyperv::bridge_main(&name, &bytes) {
+            if let Err(error) = hyperv::require_launch_qualification() {
+                eprintln!("vmicro bridge: {error}");
+                return ExitCode::from(2);
+            }
+            if let Err(error) = hyperv::bridge_main(vm_id, port) {
                 eprintln!("vmicro bridge: {error}");
                 return ExitCode::from(1);
             }
             return ExitCode::SUCCESS;
         }
     }
-    let mut args = std::env::args_os().skip(1).peekable();
-    let is_version = |arg: std::ffi::OsString| arg == "--version" || arg == "-V";
-    let show_version = if args.peek().is_some_and(|arg| arg == "stop") {
-        // Keep the documented per-verb version by itself, but never report
-        // successful version output for a malformed lifecycle request.
-        args.next();
-        args.next().is_some_and(is_version) && args.next().is_none()
-    } else {
-        args.take_while(|arg| arg != "--").any(is_version)
-    };
-    if show_version {
+    if is_version_request() {
         match version_line() {
             Ok(line) => println!("{line}"),
             Err(error) => {
@@ -439,6 +498,13 @@ fn main() -> ExitCode {
             }
         }
         return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == firecracker_supervisor::INTERNAL)
+    {
+        return ExitCode::from(firecracker_supervisor::worker_entry());
     }
     let cli = Cli::parse();
     ExitCode::from(run(cli.command))
@@ -574,19 +640,6 @@ struct ForwardSpec {
     guest_socket: String,
 }
 
-#[cfg(windows)]
-fn parse_guid(value: &str) -> Option<[u8; 16]> {
-    let compact = value.replace('-', "");
-    if compact.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&compact[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
 fn instance_dir(name: &str, state_dir: &std::path::Path) -> Result<PathBuf, String> {
     validate_name(name)?;
     Ok(state_dir.join(name))
@@ -630,7 +683,7 @@ fn is_valid_attempt_id(s: &str) -> bool {
 /// 12 random hex digits identifying one spawn attempt. Generation-keyed
 /// working files (Firecracker workspace, jail, vsock socket) isolate the
 /// disks and names of different generations from each other.
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg(any(windows, all(test, unix)))]
 fn fresh_generation() -> String {
     #[cfg(unix)]
     {
@@ -661,7 +714,7 @@ fn fresh_generation() -> String {
 }
 /// The caller's generation when valid, a fresh one otherwise. An invalid
 /// explicit generation is a refused spawn, never a silent replacement.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(windows)]
 fn spawn_generation(spec_generation: Option<&str>) -> Result<String, String> {
     match spec_generation {
         Some(g) if is_valid_generation(g) => Ok(g.to_string()),
@@ -677,7 +730,15 @@ fn validate_name(name: &str) -> Result<(), String> {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
         || name == "."
         || name == ".."
-        || ["locks", "receipts", "images", "reservations", "terminals"].contains(&name)
+        || [
+            "locks",
+            "receipts",
+            "images",
+            "reservations",
+            "terminals",
+            "vz-stop",
+        ]
+        .contains(&name)
     {
         return Err("invalid instance name".into());
     }
@@ -708,15 +769,174 @@ fn read_instance(name: &str, paths: &ResolvedPaths) -> Result<(PathBuf, Instance
     }
     Ok((dir, instance))
 }
+/// Linux runtime operands must bind the exact managed attempt before any
+/// host/tool or state effect. Name-only Status is a read-only observation.
+#[cfg(target_os = "linux")]
+fn linux_operands_bound(command: &Command) -> bool {
+    use firecracker_launch_journal::{canonical_owner, canonical_run_id};
+    let exact = |owner: Option<&str>, attempt: Option<&str>| {
+        owner.is_some_and(canonical_owner) && attempt.is_some_and(canonical_run_id)
+    };
+    let name = |name: &str| validate_name(name).is_ok();
+    match command {
+        Command::CopyIn { .. } | Command::ExportDiff { .. } => false,
+        Command::Stop {
+            name: key,
+            generation,
+            attempt,
+            owner,
+            flush_guest,
+        } => {
+            name(key)
+                && exact(owner.as_deref(), attempt.as_deref())
+                && generation.as_deref().is_some_and(canonical_run_id)
+                && *flush_guest
+        }
+        Command::Purge {
+            name: key,
+            generation,
+            attempt,
+            owner,
+            disk_id,
+            flush_guest,
+        } => {
+            name(key)
+                && exact(owner.as_deref(), attempt.as_deref())
+                && canonical_run_id(generation)
+                && disk_id.as_deref().is_some_and(canonical_run_id)
+                && *flush_guest
+        }
+        Command::Exec {
+            name: key,
+            owner,
+            attempt,
+            ..
+        }
+        | Command::Stats {
+            name: key,
+            owner,
+            attempt,
+        } => name(key) && exact(owner.as_deref(), attempt.as_deref()),
+        Command::GuestLogs {
+            name: key,
+            owner,
+            generation,
+            attempt,
+        } => name(key) && exact(Some(owner), Some(attempt)) && canonical_run_id(generation),
+        Command::Status { name: key, .. } => name(key),
+        Command::Spawn
+        | Command::Image { .. }
+        | Command::Capabilities
+        | Command::NativePreflight => true,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn validate_linux_operands(command: &Command) -> Result<(), &'static str> {
+    if matches!(command, Command::CopyIn { .. } | Command::ExportDiff { .. }) {
+        return Err("managed Linux transfer is unsupported");
+    }
+    if linux_operands_bound(command) {
+        Ok(())
+    } else {
+        Err("invalid or missing exact managed Linux operands")
+    }
+}
+
+/// Managed Firecracker growth is currently reviewed only on Linux ARM64.
+/// This gate never consults environment, configuration or provider tools;
+/// existing exact owned observations and retirement are separate operations.
+#[cfg(target_os = "linux")]
+fn require_reviewed_linux_growth_architecture() -> Result<(), String> {
+    if cfg!(target_arch = "aarch64") {
+        Ok(())
+    } else {
+        Err(format!(
+            "firecracker_unsupported_target: managed Linux growth is reviewed only for aarch64 (binary target {})",
+            std::env::consts::ARCH
+        ))
+    }
+}
+
+/// Public and supervisor launches use the same real host prerequisites.
+/// This is not an environment override or a validation-only bypass.
+#[cfg(target_os = "linux")]
+fn admit_linux_host(paths: &ResolvedPaths) -> Result<(), String> {
+    prepare_firecracker_host(paths).map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+fn run(command: Command) -> u8 {
+    if let Err(error) = validate_linux_operands(&command) {
+        eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
+    // Capabilities must not probe tools on an unreviewed architecture.
+    // Reject new growth and diagnostic Spawn preflight before configuration,
+    // input, state or provider access. Retained exact operations remain routed.
+    if matches!(
+        &command,
+        Command::Spawn | Command::NativePreflight | Command::Capabilities
+    ) && let Err(error) = require_reviewed_linux_growth_architecture()
+    {
+        if matches!(&command, Command::Capabilities) {
+            println!("{}", linux_capabilities(Err(error)));
+            return 0;
+        }
+        eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
+    // Only explicit independent image import uses the existing registry
+    // setup. Every managed runtime capability and operation is read-only
+    // with respect to generic state setup and logging.
+    let image_import = matches!(
+        &command,
+        Command::Image {
+            command: ImageCommand::Add { .. }
+        }
+    );
+    let paths = match resolve_paths(image_import) {
+        Ok(paths) => paths,
+        Err(error) if matches!(&command, Command::Capabilities) => {
+            println!("{}", linux_capabilities(Err(error)));
+            return 0;
+        }
+        Err(error) => {
+            eprintln!("firecracker_runtime_refused: {error}");
+            return 2;
+        }
+    };
+    // New provider growth requires real host admission. Retained exact
+    // Stop/Purge/observations use their own held evidence instead; losing a
+    // formatter or launch tool must not strand an already owned instance.
+    if matches!(&command, Command::Spawn)
+        && let Err(error) = admit_linux_host(&paths)
+    {
+        eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
+    // Exact Linux dispatch branches in run_resolved never call an
+    // ownerless provider fallback, even when host prerequisites succeed.
+    run_resolved(command, &paths)
+}
+
 // CLI console contract: this function writes the pinned stderr protocol lines.
+#[cfg(not(target_os = "linux"))]
 #[allow(clippy::print_stderr)]
 fn run(command: Command) -> u8 {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    if matches!(&command, Command::GuestLogs { .. }) {
+        eprintln!("authenticated guest logs unavailable on this host");
+        return 131;
+    }
     // Resolve never creates or appends anything: it is the read-only
     // manifest lookup delegated admissions rely on.
     let write_log = !matches!(
         &command,
         Command::Capabilities
             | Command::Stats { .. }
+            | Command::GuestLogs { .. }
             | Command::Status {
                 read_only: true,
                 ..
@@ -745,7 +965,56 @@ fn run(command: Command) -> u8 {
 #[allow(clippy::print_stdout)]
 #[allow(clippy::print_stderr)]
 fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
+    #[cfg(target_os = "linux")]
+    if let Command::Purge {
+        name,
+        generation,
+        attempt,
+        owner,
+        disk_id,
+        flush_guest,
+    } = &command
+    {
+        let (Some(attempt), Some(owner), Some(disk)) =
+            (attempt.as_deref(), owner.as_deref(), disk_id.as_deref())
+        else {
+            eprintln!("purge: HOLD: Linux requires exact generation, attempt, owner and disk");
+            return 1;
+        };
+        let target = firecracker_launch_journal::RetirementInput {
+            name,
+            generation,
+            attempt,
+            owner,
+            disk,
+        };
+        return match firecracker_retirement::purge_generation(&target, *flush_guest, paths) {
+            Ok(raw) => std::str::from_utf8(&raw).map_or(1, |text| {
+                println!("{text}");
+                0
+            }),
+            Err(error) => {
+                eprintln!("purge: {error}");
+                1
+            }
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    if matches!(
+        &command,
+        Command::CopyIn { .. } | Command::ExportDiff { .. }
+    ) {
+        eprintln!("HOLD: managed Linux transfer requires exact owned attempt operands");
+        return 2;
+    }
     match command {
+        #[cfg(target_os = "linux")]
+        Command::Capabilities => {
+            println!("{}", reviewed_linux_capabilities(paths));
+            0
+        }
+        #[cfg(not(target_os = "linux"))]
         Command::Capabilities => {
             let helpers = capabilities_helpers(paths);
             println!(
@@ -763,6 +1032,7 @@ fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
             owner,
             attempt,
             timeout_ms,
+            result_frame,
             argv,
         } => exec(
             &name,
@@ -771,13 +1041,83 @@ fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
             timeout_ms,
             &argv,
             paths,
+            result_frame,
         ),
-        Command::Status { name, .. } => status(&name, paths),
+        Command::GuestLogs {
+            name,
+            owner,
+            generation,
+            attempt,
+        } => {
+            #[cfg(target_os = "macos")]
+            {
+                read_bound_guest_logs(&name, &owner, &generation, &attempt, paths)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                firecracker_guest::logs(&name, &owner, &generation, &attempt, paths)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                let _ = (name, owner, generation, attempt, paths);
+                131
+            }
+        }
+        Command::Status { name, .. } => {
+            #[cfg(target_os = "linux")]
+            {
+                firecracker_guest::status(&name, paths)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                status(&name, paths)
+            }
+        }
         Command::Stats {
             name,
             owner,
             attempt,
-        } => stats(&name, owner.as_deref(), attempt.as_deref(), paths),
+        } => {
+            #[cfg(target_os = "linux")]
+            {
+                firecracker_guest::stats(&name, owner.as_deref(), attempt.as_deref(), paths)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                stats(&name, owner.as_deref(), attempt.as_deref(), paths)
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Command::Stop {
+            name,
+            generation,
+            attempt,
+            owner,
+            flush_guest,
+        } => match firecracker_stop::stop(
+            &name,
+            generation.as_deref(),
+            attempt.as_deref(),
+            owner.as_deref(),
+            flush_guest,
+            paths,
+        ) {
+            Ok(terminal) => {
+                if let Err(error) = std::io::stdout()
+                    .write_all(&terminal)
+                    .and_then(|()| std::io::stdout().write_all(b"\n"))
+                {
+                    eprintln!("stop: cannot write durable terminal receipt: {error}");
+                    return 1;
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!("stop: {error}");
+                1
+            }
+        },
+        #[cfg(not(target_os = "linux"))]
         Command::Stop {
             name,
             generation,
@@ -802,6 +1142,9 @@ fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
                     paths,
                 );
             }
+            #[cfg(target_os = "macos")]
+            let flushed = flush_guest;
+            #[cfg(not(target_os = "macos"))]
             let flushed = if flush_guest {
                 if let Err(error) = flush_bound_guest(
                     &name,
@@ -848,52 +1191,43 @@ fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
                 return 2;
             }
             #[cfg(target_os = "macos")]
-            let modern_binding = match (&owner, &attempt, &disk_id) {
-                (Some(owner), Some(attempt), Some(disk)) => Some(purge_history::PurgeBinding {
+            if owner.is_some() || attempt.is_some() || disk_id.is_some() {
+                let (Some(owner), Some(attempt), Some(disk)) = (&owner, &attempt, &disk_id) else {
+                    eprintln!(
+                        "managed VZ purge requires complete owner, attempt and disk identity"
+                    );
+                    return 2;
+                };
+                let binding = purge_history::PurgeBinding {
                     name: name.clone(),
                     owner_run_id: owner.clone(),
                     generation: generation.clone(),
                     attempt_id: attempt.clone(),
                     disk_id: disk.clone(),
-                }),
-                _ => None,
-            };
-            #[cfg(target_os = "macos")]
-            if let Some(binding) = &modern_binding {
+                };
                 if let Err(error) = binding.validate(&name, &generation) {
                     eprintln!("purge binding refused: {error}");
                     return 2;
                 }
-                let pending = paths
-                    .state_dir
-                    .join("locks")
-                    .join(format!("{name}.purge-pending"));
-                if !matches!(std::fs::symlink_metadata(pending), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-                {
-                    return match purge_journal::retry(&paths.state_dir, binding, flush_guest) {
-                        Ok(()) => 0,
-                        Err(error) => {
-                            eprintln!("purge reconciliation refused: {error}");
-                            1
-                        }
-                    };
-                }
-                if matches!(std::fs::symlink_metadata(paths.state_dir.join(&name)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-                    && matches!(receipt_scope(&name, paths), Ok(Some(_)))
-                {
-                    match purge_journal::acknowledge_completed(
-                        &paths.state_dir,
-                        binding,
-                        flush_guest,
-                    ) {
-                        Ok(true) => return 0,
-                        Ok(false) => {}
-                        Err(error) => {
-                            eprintln!("completed purge acknowledgement refused: {error}");
-                            return 1;
-                        }
+                return match purge_journal::managed_vz_purge(
+                    &paths.state_dir,
+                    &binding,
+                    flush_guest,
+                ) {
+                    Ok(receipt) => {
+                        println!("{receipt}");
+                        0
                     }
-                }
+                    Err(error) => {
+                        eprintln!("managed VZ purge refused or incomplete: {error}");
+                        1
+                    }
+                };
+            }
+            #[cfg(target_os = "macos")]
+            if let Err(error) = require_legacy_vz_purge_only(&name, paths) {
+                eprintln!("legacy VZ purge refused: {error}");
+                return 1;
             }
             #[cfg(unix)]
             if let Err(error) =
@@ -974,6 +1308,9 @@ fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
                 eprintln!("purge refused or failed: {error}");
                 return 1;
             }
+            #[cfg(target_os = "macos")]
+            let flushed = flush_guest;
+            #[cfg(not(target_os = "macos"))]
             let flushed = if flush_guest {
                 if let Err(error) = flush_bound_guest(
                     &name,
@@ -1036,19 +1373,6 @@ fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
                     return 1;
                 }
             };
-            #[cfg(target_os = "macos")]
-            if let Some(binding) = &modern_binding
-                && matches!(receipt_scope(&name, paths), Ok(Some(_)))
-            {
-                return match purge_journal::execute(&paths.state_dir, binding, &purge_stop, flushed)
-                {
-                    Ok(()) => 0,
-                    Err(error) => {
-                        eprintln!("transactional purge refused or incomplete: {error}");
-                        1
-                    }
-                };
-            }
             #[cfg(unix)]
             let lifecycle = match purge_guard::PurgeLifecycleLock::acquire(
                 &paths.state_dir,
@@ -1145,6 +1469,8 @@ fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
         }
         Command::CopyIn { name, src, dst } => copy(&name, &src, &dst, paths),
         Command::ExportDiff { name, out } => export(&name, &out, paths),
+        #[cfg(target_os = "linux")]
+        Command::NativePreflight => firecracker_native_preflight(paths),
         Command::Spawn => spawn(paths),
         Command::Image { command } => match command {
             ImageCommand::Add { path, digest } => image_add(&path, digest.as_deref(), paths),
@@ -1682,7 +2008,7 @@ fn valid_digest(s: &str) -> bool {
 /// bounded by this buffer no matter how large the rootfs is.
 const IMAGE_CHUNK_BYTES: usize = 64 * 1024;
 
-/// The canonical bundle digest (docs/contract.md): version-tagged,
+/// The canonical bundle digest (README.md#images): version-tagged,
 /// length-framed SHA-256 over `vmlinux` then `rootfs.ext4`, in that fixed
 /// order. Deterministic for the same bundle bytes. The bytes are streamed
 /// in bounded chunks; when `copy_to` is given, the same bytes are written
@@ -1864,7 +2190,7 @@ fn resolve_spawn_spec(mut spec: SpawnInput) -> Result<(PathBuf, PathBuf, SpawnIn
 }
 
 /// Publish a pinned boot bundle from the exact bytes copied to the store.
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn pin_spawn_bundle(
     kernel: PathBuf,
     rootfs: PathBuf,
@@ -1968,12 +2294,13 @@ fn hash_file(path: &std::path::Path) -> Result<String, String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn spawn(paths: &ResolvedPaths) -> u8 {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some() {
-        return spawn_firecracker(paths);
+    return spawn_firecracker(paths);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = paths;
+        eprintln!("no platform runtime for this host yet");
+        2
     }
-    let _ = paths;
-    eprintln!("no platform runtime for this host yet");
-    2
 }
 
 /// Admit the provider's JSON before resolving image files or pinning a bundle.
@@ -1984,6 +2311,9 @@ fn decode_firecracker_spawn_spec(input: &[u8]) -> Result<SpawnInput, String> {
     if !spec.forwards.is_empty() {
         return Err("port forwards are not supported on the Firecracker provider".into());
     }
+    if spec.vsock_port_id.is_some_and(|port| port != 1024) {
+        return Err("Firecracker requires the built-in guest control port (1024)".into());
+    }
     Ok(spec)
 }
 
@@ -1993,104 +2323,244 @@ fn decode_firecracker_spawn_spec(input: &[u8]) -> Result<SpawnInput, String> {
 #[allow(clippy::print_stderr)]
 #[cfg(target_os = "linux")]
 fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
-    let mut input = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
-        eprintln!("spawn: stdin: {e}");
+    firecracker_supervisor::launch(paths)
+}
+
+#[cfg(target_os = "linux")]
+fn resolved_firecracker_input(
+    input: &[u8],
+) -> Result<
+    (
+        firecracker_launch_journal::Binding,
+        PathBuf,
+        PathBuf,
+        SpawnInput,
+    ),
+    String,
+> {
+    let spec = decode_firecracker_spawn_spec(input)?;
+    let binding = firecracker_launch_journal::Binding::from_spec(&spec, input)?;
+    if spec.intent == "create" && binding.disk != binding.attempt {
+        return Err("managed Firecracker Create requires disk_id equal to attempt".into());
+    }
+    let (kernel, rootfs, spec) = resolve_spawn_spec(spec)?;
+    Ok((binding, kernel, rootfs, spec))
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_firecracker_host(paths: &ResolvedPaths) -> Result<firecracker::HostPreflight, String> {
+    require_reviewed_linux_growth_architecture()?;
+    firecracker::preflight_host(
+        firecracker::HostPaths {
+            firecracker: &firecracker_configured_bin(paths),
+            jailer: &firecracker_configured_jailer(paths),
+            mkfs: std::path::Path::new("mkfs.ext4"),
+        },
+        paths.config.fc_uid.unwrap_or(1000),
+        paths.config.fc_gid.unwrap_or(1000),
+        &hash_file,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn reviewed_linux_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
+    linux_capabilities(prepare_firecracker_host(paths))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_capabilities(host: Result<firecracker::HostPreflight, String>) -> serde_json::Value {
+    let (ready, report) = match host {
+        Ok(witness) => (
+            true,
+            serde_json::json!({"status":"ready","evidence":witness.diagnostic()}),
+        ),
+        Err(error) => (
+            false,
+            serde_json::json!({"status":"unavailable","detail":error}),
+        ),
+    };
+    let helpers = if ready {
+        serde_json::json!({"process_identity":true,"disk_id":true,"intent":true})
+    } else {
+        helper_probe_unavailable()
+    };
+    serde_json::json!({
+        "schema_version":1,
+        "managed_firecracker_lifecycle_implementation_v2":true,
+        "delegated_spawn":ready,
+        "project_flush":ready,
+        "managed_firecracker_lifecycle_v2":ready,
+        "helpers":helpers,
+        "firecracker_host":report,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_firecracker_launch(
+    paths: &ResolvedPaths,
+    binding: &firecracker_launch_journal::Binding,
+) -> Result<firecracker::LaunchPreflight, String> {
+    require_reviewed_linux_growth_architecture()?;
+    firecracker::preflight_launch(
+        firecracker::PreflightPaths {
+            state: &paths.state_dir,
+            firecracker: &firecracker_configured_bin(paths),
+            jailer: &firecracker_configured_jailer(paths),
+            mkfs: std::path::Path::new("mkfs.ext4"),
+        },
+        &jail_short_id(&binding.attempt),
+        paths.config.fc_uid.unwrap_or(1000),
+        paths.config.fc_gid.unwrap_or(1000),
+        &hash_file,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn native_preflight_record(
+    paths: &ResolvedPaths,
+    input: &[u8],
+) -> Result<serde_json::Value, String> {
+    require_reviewed_linux_growth_architecture()?;
+    let (binding, _kernel, _rootfs, spec) = resolved_firecracker_input(input)?;
+    let prepared = prepare_firecracker_launch(paths, &binding)?;
+    prepared.revalidate(&hash_file)?;
+    let boot = firecracker_launch_journal::boot_id().map_err(|e| e.to_string())?;
+    let mut report = prepared.diagnostic();
+    report["schema"] = "veltile.dev/firecracker-native-preflight/v1".into();
+    report["qualification"] = "preflight_only".into();
+    report["managed_firecracker_lifecycle_v2"] = false.into();
+    report["boot_id"] = boot.into();
+    report["binding"] = serde_json::to_value(&binding).map_err(|e| e.to_string())?;
+    report["intent"] = spec.intent.into();
+    Ok(report)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+fn firecracker_native_preflight(paths: &ResolvedPaths) -> u8 {
+    if let Err(error) = require_reviewed_linux_growth_architecture() {
+        eprintln!("firecracker_runtime_refused: {error}");
         return 2;
     }
-    let spec = match decode_firecracker_spawn_spec(&input) {
-        Ok(spec) => spec,
+    match firecracker_supervisor::read_spec()
+        .map_err(|e| e.to_string())
+        .and_then(|input| native_preflight_record(paths, &input))
+    {
+        Ok(report) => {
+            println!("{report}");
+            0
+        }
+        Err(error) => {
+            eprintln!("native-preflight: {error}");
+            2
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines, clippy::print_stderr)]
+fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
+    if let Err(error) = require_reviewed_linux_growth_architecture() {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
+    let (binding, kernel, rootfs, spec) = match resolved_firecracker_input(input) {
+        Ok(value) => value,
         Err(error) => {
             eprintln!("spawn: {error}");
             return 2;
         }
     };
-    let (kernel, rootfs, spec) = match resolve_spawn_spec(spec) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("spawn: {e}");
-            return 2;
-        }
-    };
-    if spec.intent == "resume"
-        && (spec.disk_id.is_none()
-            || !verify_resume_ownership(
-                &spec.name,
-                &OwnershipExpected {
-                    generation: spec.generation.as_deref(),
-                    attempt_id: None,
-                    owner_run_id: spec.owner_run_id.as_deref(),
-                    disk_id: spec.disk_id.as_deref(),
-                },
-                spec.attempt_id.as_deref(),
-                paths,
-            ))
-    {
-        eprintln!("spawn: resume ownership proof missing or mismatched");
-        return 2;
-    }
-    let (kernel, rootfs) = match pin_spawn_bundle(kernel, rootfs, &spec, paths) {
-        Ok(bundle) => bundle,
+    let generation = binding.generation.clone();
+    let attempt_id = binding.attempt.clone();
+    // Read-only host/tool admission precedes even the lifecycle lock.
+    // A routinely unsupported host must not claim a generation or CID.
+    let prepared = match prepare_firecracker_launch(paths, &binding) {
+        Ok(prepared) => prepared,
         Err(error) => {
-            eprintln!("spawn: cannot pin boot bundle: {error}");
+            eprintln!("spawn: {error}");
             return 2;
         }
     };
-    let fc = firecracker_configured_bin(paths);
-    let jailer = firecracker_configured_jailer(paths);
-    let generation = match spawn_generation(spec.generation.as_deref()) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("spawn: {e}");
-            return 2;
-        }
-    };
-    let attempt_id = spec.attempt_id.clone().unwrap_or_else(|| {
-        mint_attempt_id(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-        )
-    });
-    let disk_id = spec.disk_id.clone().unwrap_or_else(|| attempt_id.clone());
-    let digest = spec.image_digest.clone().unwrap_or_else(|| {
-        hash_bundle(kernel.parent().unwrap_or(&kernel), None)
-            .unwrap_or_else(|_| "unverified-local-image".into())
-    });
-    // D6: the vsock CID is allocated per attempt under the lifecycle lock
-    // and persisted in the record; the dialer later reads it back from the
-    // record instead of deriving it from the name. The allocation lock is a
-    // crash-safe flock held only for the scan-and-pick window; the
-    // lifecycle lock spans the whole provider start and record write.
-    let _lifecycle = match lock_instance_lifecycle(&paths.state_dir, &spec.name) {
+    let disk_id = binding.disk.clone();
+    let digest = binding.image_digest.clone();
+    let resume = spec.intent == "resume";
+    let lifecycle = match firecracker_launch_journal::LifecycleGuard::acquire(
+        &paths.state_dir,
+        &spec.name,
+        resume,
+    ) {
         Ok(lock) => lock,
         Err(error) => {
             eprintln!("spawn: cannot lock instance {}: {error}", spec.name);
             return 2;
         }
     };
-    if spec.intent == "create"
-        && let Err(error) = firecracker_retirement::admit_create(
-            &spec.name,
-            spec.owner_run_id.as_deref(),
-            &generation,
-            &attempt_id,
-            &disk_id,
-            paths,
-        )
+    let scope = match firecracker_launch_journal::LaunchScope::from_held_guard(
+        &paths.state_dir,
+        &spec.name,
+        &lifecycle,
+    ) {
+        Ok(scope) => scope,
+        Err(error) => {
+            eprintln!("spawn: {error}");
+            return 2;
+        }
+    };
+    let preflight = if resume {
+        scope.validate_resume(&binding)
+    } else {
+        scope.validate_create(&binding)
+    };
+    if let Err(error) = preflight {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
+    // Refuse unexplained runtime objects before any cache pin/import effect.
+    // Recheck the same inventory under the CID guard at actual reservation.
+    let inventory = scope.lock_cid_allocation(true).and_then(|guard| {
+        let _ = scope.inventory_cids()?;
+        guard.verify()
+    });
+    if let Err(error) = inventory {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
+    let Some(source) = kernel.parent() else {
+        eprintln!("spawn: pinned Linux image has no bundle root");
+        return 2;
+    };
+    if rootfs.parent() != Some(source) || spec.initrd.is_some() {
+        eprintln!("spawn: Linux pinned bundle requires exact kernel/rootfs assets");
+        return 2;
+    }
+    let (kernel, rootfs) = match scope.pin_linux_bundle(source, &digest, &attempt_id) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            eprintln!("spawn: cannot pin boot bundle: {error}");
+            return 2;
+        }
+    };
+    // Recheck host/tool custody and actual pinned bundle readability while
+    // holding the lifecycle lock, still before any attempt/CID publication.
+    if let Err(error) = prepared
+        .revalidate(&hash_file)
+        .and_then(|()| prepared.check_bundle(&kernel, &rootfs))
     {
         eprintln!("spawn: {error}");
         return 2;
     }
-    let cid = match lock_cid_allocation(&paths.state_dir) {
-        Ok(_guard) => match firecracker::scan_used_vsock_cids(&paths.state_dir) {
-            Ok(used) => firecracker::allocate_cid(used),
-            Err(error) => {
-                eprintln!("spawn: {error}");
-                return 2;
-            }
-        },
+    // The immutable intent protects the CID after the allocation lock
+    // drops, even if the provider started and left no instance marker.
+    let (intent, cid) = match reserve_firecracker_launch(&scope, binding, resume) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("spawn: {error}");
+            return 2;
+        }
+    };
+    let boot_args = match intent.shutdown_boot_args(std::env::consts::ARCH) {
+        Ok(args) => args,
         Err(error) => {
             eprintln!("spawn: {error}");
             return 2;
@@ -2112,73 +2582,69 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             port: spec.vsock_port_id.unwrap_or(1024),
             cid,
         },
-        &paths.state_dir,
-        &fc,
-        &jailer,
-        &PathBuf::from("mkfs.ext4"),
-        paths.config.fc_uid.unwrap_or(1000),
-        paths.config.fc_gid.unwrap_or(1000),
+        &prepared,
         &hash_file,
+        &attempt_id,
+        &boot_args,
+        &intent,
     );
     match result {
-        Ok(spawned) => {
-            let dir = paths.state_dir.join(&spec.name);
-            // Every failure of the supervisor AFTER the provider spawn
-            // returned runs the same failure guard: the started VMM is
-            // stopped, the jail is swept fail-closed, and the recorded
-            // artifacts are removed per the verdict — never an unmanaged
-            // VM with no record.
+        Ok(mut spawned) => {
             let recorded = (|| -> Result<(), String> {
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    return Err(format!("state directory: {e}"));
-                }
+                let identity = spawned.provider_witness()?;
                 let instance = Instance {
-                    pid: spawned.pid,
+                    pid: identity.pid,
                     socket_path: spawned.vsock_socket.clone(),
                     image: kernel.parent().unwrap_or(&kernel).display().to_string(),
                     created_unix: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs(),
-                    generation: Some(generation),
-                    attempt_id: Some(attempt_id),
-                    disk_id: Some(disk_id),
+                    generation: Some(generation.clone()),
+                    attempt_id: Some(attempt_id.clone()),
+                    disk_id: Some(disk_id.clone()),
                     spawn_claim_id: None,
                     service_id: None,
                     hyperv_vmid: None,
                     owner_run_id: spec.owner_run_id.clone(),
-                    proc_start: Some(spawned.proc_start),
+                    proc_start: Some(identity.birth),
                     transport: Some(Transport::Vsock),
                     vsock_cid: Some(cid),
                     forwards: spec.forwards.clone(),
                 };
                 let bytes = serde_json::to_vec(&instance)
                     .map_err(|e| format!("write instance registry: {e}"))?;
-                std::fs::write(dir.join("instance.json"), &bytes)
-                    .map_err(|e| format!("write instance registry: {e}"))?;
-                // The recorded identity must re-derive immediately after the
-                // record exists: the same start token must still answer for the
-                // recorded pid, or this spawn fails and the started VMM is
-                // cleaned up instead of leaking an unmanaged provider.
-                let verified = instance.proc_start.is_some()
-                    && process_start_token(spawned.pid) == instance.proc_start
-                    && non_running_process_state(spawned.pid).is_none();
-                if !verified {
-                    return Err("recorded provider identity failed verification".into());
-                }
+                intent
+                    .record_instance(&bytes, &spawned)
+                    .map_err(|error| format!("launch commitment: {error}"))?;
                 Ok(())
             })();
             match recorded {
-                Ok(()) => 0,
+                Ok(()) => {
+                    let owner = spec.owner_run_id.as_deref().unwrap_or_default();
+                    let key = firecracker_launch_journal::StopKey {
+                        generation: &generation,
+                        attempt: &attempt_id,
+                        owner,
+                    };
+                    let prepared =
+                        firecracker_supervisor::ready_from_scope(&scope, key, &spec.name, input);
+                    let (ready, reaper) = match prepared
+                        .and_then(|ready| spawned.take_reaper().map(|r| (ready, r)))
+                    {
+                        Ok(value) => value,
+                        Err(error) => {
+                            eprintln!("spawn: {error}");
+                            return 2;
+                        }
+                    };
+                    drop(intent);
+                    drop(scope);
+                    drop(lifecycle);
+                    firecracker_supervisor::announce_and_reap(paths, &ready, reaper)
+                }
                 Err(what) => {
-                    // No instance record survives a failed spawn — not
-                    // even a partial one; the jail removal takes the
-                    // vsock socket with it.
-                    let _ = std::fs::remove_file(dir.join("instance.json"));
-                    eprintln!(
-                        "spawn: {}",
-                        firecracker::supervisor_spawn_failure(&spawned, &spec.intent, &what)
-                    );
+                    eprintln!("spawn: {}", firecracker::retain_spawn_failure(&what));
                     2
                 }
             }
@@ -2188,6 +2654,28 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             2
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn reserve_firecracker_launch<'a>(
+    scope: &'a firecracker_launch_journal::LaunchScope<'a>,
+    binding: firecracker_launch_journal::Binding,
+    resume: bool,
+) -> Result<(firecracker_launch_journal::PublishedIntent<'a>, u32), String> {
+    let cid_guard = scope
+        .lock_cid_allocation(true)
+        .map_err(|error| error.to_string())?;
+    let intents = scope.inventory_cids().map_err(|error| error.to_string())?;
+    let cid = firecracker::allocate_cid(intents);
+    cid_guard.verify().map_err(|error| error.to_string())?;
+    let published = if resume {
+        scope.publish_resume(binding, cid)
+    } else {
+        scope.publish(binding, cid)
+    }
+    .map_err(|error| error.to_string())?;
+    cid_guard.verify().map_err(|error| error.to_string())?;
+    Ok((published, cid))
 }
 
 #[cfg(windows)]
@@ -2245,6 +2733,19 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
         eprintln!("spawn: resume ownership proof missing or mismatched");
         return 2;
     }
+    let ownership = match hyperv::OwnerMarker::for_attempt(
+        &spec.name,
+        spec.generation.as_deref(),
+        spec.attempt_id.as_deref(),
+        spec.owner_run_id.as_deref(),
+        spec.disk_id.as_deref(),
+    ) {
+        Ok(ownership) => ownership,
+        Err(error) => {
+            eprintln!("spawn: {error}");
+            return 2;
+        }
+    };
     let image = match (
         spec.image.clone(),
         spec.kernel.as_ref(),
@@ -2263,15 +2764,21 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
         .overlay
         .clone()
         .unwrap_or_else(|| dir.join("rootfs-overlay.vhdx"));
+    let control_port = spec.vsock_port_id.unwrap_or(1024);
+    if control_port == 0 {
+        eprintln!("spawn: Hyper-V requires a nonzero VSOCK control port");
+        return 2;
+    }
     let hyper_spec = hyperv::SpawnSpec {
         name: spec.name.clone(),
         image: image.clone(),
         overlay,
         cpu: spec.cpu,
         memory_mb: spec.memory_mb,
+        control_port,
     };
     let powershell = hyperv_powershell(paths);
-    let vm_id = match hyperv::spawn_hyper_v(&hyper_spec, &paths.state_dir, &powershell) {
+    let vm_id = match hyperv::spawn_hyper_v(&hyper_spec, &ownership, &powershell) {
         Ok(vm_id) => vm_id,
         Err(e) => {
             eprintln!("spawn: {e}");
@@ -2284,23 +2791,17 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
     }
     let instance = Instance {
         pid: std::process::id(),
-        socket_path: hyperv::rpc_pipe(&spec.name),
+        socket_path: hyperv::rpc_pipe(vm_id),
         image: image.to_string_lossy().into_owned(),
         created_unix: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
-        generation: Some(match spawn_generation(spec.generation.as_deref()) {
-            Ok(generation) => generation,
-            Err(e) => {
-                eprintln!("spawn: {e}");
-                return 2;
-            }
-        }),
+        generation: spec.generation.clone(),
         attempt_id: spec.attempt_id.clone(),
         disk_id: spec.disk_id.clone(),
         spawn_claim_id: None,
-        service_id: Some(hyperv::format_guid(&hyperv::service_id(&spec.name))),
+        service_id: Some(hyperv::format_guid(&hyperv::service_id(control_port))),
         hyperv_vmid: Some(vm_id.format()),
         owner_run_id: spec.owner_run_id.clone(),
         proc_start: process_start_token(std::process::id()),
@@ -2320,40 +2821,20 @@ fn spawn(paths: &ResolvedPaths) -> u8 {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn supports_delegated_spawn(paths: &ResolvedPaths) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let Ok((helper, _)) = runtime_path(paths) else {
-            return false;
-        };
-        let Ok(result) = std::process::Command::new(helper)
-            .arg("capabilities")
-            .output()
-        else {
-            return false;
-        };
-        let payload: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap_or_default();
-        result.status.success()
-            && payload
-                .get("schema_version")
-                .and_then(serde_json::Value::as_u64)
-                == Some(1)
-            && payload
-                .get("owner_generation")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
+        macos_capability_handshake(paths)
     }
-    #[cfg(target_os = "linux")]
-    {
-        std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = paths;
         false
     }
 }
 
+#[cfg(any(test, all(unix, not(target_os = "linux"))))]
 fn helper_capability_fields(payload: &serde_json::Value) -> serde_json::Value {
     let handshake_ok = payload
         .get("schema_version")
@@ -2372,112 +2853,176 @@ fn helper_capability_fields(payload: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-/// Probe the configured platform helper once for its v1 ownership handshake
-/// and forward only positively advertised helper capabilities. Failure,
-/// malformed JSON, and legacy helper output all fail closed to false fields.
-fn probe_helper_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
-    use std::process::Stdio;
-    let unavailable = || {
-        serde_json::json!({
-            "process_identity": false, "disk_id": false, "intent": false
-        })
-    };
-    let Ok((helper, _)) = runtime_path(paths) else {
-        return unavailable();
-    };
-    let Ok(mut child) = std::process::Command::new(helper)
-        .arg("capabilities")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return unavailable();
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                let Ok(output) = child.wait_with_output() else {
-                    return unavailable();
+/// One helper capability probe attempt's deadline: the hard per-exec wait
+/// a slow (or wedged) helper is given before the attempt counts as
+/// "could not assess in time".
+#[cfg(any(test, all(unix, not(target_os = "linux"))))]
+const HELPER_PROBE_DEADLINE: Duration = Duration::from_secs(2);
+/// The warm-up/retry budget for the capability probe: one initial attempt
+/// plus two retries with a short backoff, so a fresh-install first exec
+/// that misses the deadline (the recorded r22-macos finding) gets a
+/// bounded second chance. Worst case is 3 x 2 s deadlines plus 2 x 200 ms
+/// backoffs = 6.4 s of added wall time before the fail-closed refusal.
+#[cfg(any(test, all(unix, not(target_os = "linux"))))]
+const HELPER_PROBE_ATTEMPTS: u32 = 3;
+#[cfg(any(test, all(unix, not(target_os = "linux"))))]
+const HELPER_PROBE_RETRY_BACKOFF: Duration = Duration::from_millis(200);
+
+/// One probe attempt's verdict. `DefinitiveNegative` means the helper was
+/// assessed (or could not be spawned/read at all) and the answer is a hard
+/// no: a signature/capability check failure is final and never retried.
+/// Only `PastDeadline` ("could not assess in time") is retryable.
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+enum HelperProbeAttempt {
+    Advertised(serde_json::Value),
+    DefinitiveNegative,
+    PastDeadline,
+}
+
+/// The bounded probe's outcome: the capability table (the all-false form on
+/// any refusal) plus the attempt count and whether the refusal came from
+/// exhausted deadlines, so the diagnostic can name the attempts.
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+struct HelperProbeOutcome {
+    capabilities: serde_json::Value,
+    attempts: u32,
+    exhausted_deadlines: bool,
+}
+
+/// The typed fail-closed refusal: no capability is advertised.
+fn helper_probe_unavailable() -> serde_json::Value {
+    serde_json::json!({
+        "process_identity": false, "disk_id": false, "intent": false
+    })
+}
+
+/// Run one helper `capabilities` exec under the given deadline and classify
+/// its verdict. A success exit with parseable JSON classifies through the
+/// ownership handshake; a nonzero exit, unreadable output, malformed or
+/// legacy JSON, an unspawnable helper, or a wait error is a definitive
+/// negative; only running past the deadline is retryable.
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+fn probe_helper_attempt(helper: &std::path::Path, deadline: Duration) -> HelperProbeAttempt {
+    use helper_probe_capture::CaptureFailure;
+    match helper_probe_capture::capture(helper, deadline) {
+        Ok(output) => serde_json::from_slice(&output)
+            .map_or(HelperProbeAttempt::DefinitiveNegative, |payload| {
+                HelperProbeAttempt::Advertised(helper_capability_fields(&payload))
+            }),
+        Err(CaptureFailure::Unavailable) => HelperProbeAttempt::DefinitiveNegative,
+        Err(CaptureFailure::Deadline) => HelperProbeAttempt::PastDeadline,
+    }
+}
+
+/// The bounded warm-up/retry probe: only a deadline miss ("could not assess
+/// in time", the fresh-install first-exec case) is retried within the
+/// attempt budget; a definitive negative (the helper ran and the
+/// signature/capability check failed) is never retried into success and
+/// refuses immediately. The reported attempt count is the attempt that
+/// produced the verdict.
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+fn probe_helper_capabilities_bounded(
+    helper: &std::path::Path,
+    attempts: u32,
+    deadline: Duration,
+    retry_backoff: Duration,
+) -> HelperProbeOutcome {
+    let attempts = attempts.max(1);
+    for attempt in 1..attempts {
+        match probe_helper_attempt(helper, deadline) {
+            HelperProbeAttempt::Advertised(capabilities) => {
+                return HelperProbeOutcome {
+                    capabilities,
+                    attempts: attempt,
+                    exhausted_deadlines: false,
                 };
-                let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                else {
-                    return unavailable();
+            }
+            HelperProbeAttempt::DefinitiveNegative => {
+                return HelperProbeOutcome {
+                    capabilities: helper_probe_unavailable(),
+                    attempts: attempt,
+                    exhausted_deadlines: false,
                 };
-                return helper_capability_fields(&payload);
             }
-            Ok(Some(_)) => return unavailable(),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return unavailable();
-            }
+            HelperProbeAttempt::PastDeadline => std::thread::sleep(retry_backoff),
         }
     }
+    // The final attempt: a deadline miss here exhausts the budget, and its
+    // refusal carries the exhausted-deadlines diagnostic count.
+    match probe_helper_attempt(helper, deadline) {
+        HelperProbeAttempt::Advertised(capabilities) => HelperProbeOutcome {
+            capabilities,
+            attempts,
+            exhausted_deadlines: false,
+        },
+        HelperProbeAttempt::DefinitiveNegative => HelperProbeOutcome {
+            capabilities: helper_probe_unavailable(),
+            attempts,
+            exhausted_deadlines: false,
+        },
+        HelperProbeAttempt::PastDeadline => HelperProbeOutcome {
+            capabilities: helper_probe_unavailable(),
+            attempts,
+            exhausted_deadlines: true,
+        },
+    }
+}
+
+/// The stderr diagnostic for the exhausted warm-up/retry budget: it names
+/// the attempt count so a refusal trace shows the probe was retried, not
+/// silently short-circuited.
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+fn helper_probe_refusal_diagnostic(attempts: u32) -> String {
+    format!(
+        "helper capability probe timed out after {attempts} attempt(s) of {} ms; refusing fail-closed",
+        HELPER_PROBE_DEADLINE.as_millis()
+    )
+}
+
+/// Probe the configured platform helper for its v1 ownership handshake and
+/// forward only positively advertised helper capabilities. A deadline miss
+/// (first-exec warm-up on a fresh install) is retried within the bounded
+/// budget; failure, malformed JSON, and legacy helper output fail closed
+/// immediately to false fields. The exhausted-budget refusal names the
+/// attempt count on stderr; stdout stays the pinned all-false form.
+#[allow(clippy::print_stderr)]
+#[cfg(all(unix, not(target_os = "linux")))]
+fn probe_helper_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
+    let Ok((helper, _)) = runtime_path(paths) else {
+        return helper_probe_unavailable();
+    };
+    let outcome = probe_helper_capabilities_bounded(
+        &helper,
+        HELPER_PROBE_ATTEMPTS,
+        HELPER_PROBE_DEADLINE,
+        HELPER_PROBE_RETRY_BACKOFF,
+    );
+    if outcome.exhausted_deadlines {
+        eprintln!("{}", helper_probe_refusal_diagnostic(outcome.attempts));
+    }
+    outcome.capabilities
 }
 
 /// The `helpers` answer for `vmicro capabilities`: on Linux the selected
 /// Firecracker provider answers from its own launch facts, never from a
 /// VZ helper probe; every other host keeps the platform-helper probe and
 /// fails closed.
+#[cfg(not(target_os = "linux"))]
 fn capabilities_helpers(paths: &ResolvedPaths) -> serde_json::Value {
-    #[cfg(target_os = "linux")]
-    if supports_delegated_spawn(paths) {
-        return firecracker_provider_capabilities(paths);
+    // A configured macOS helper is not proof for a Windows provider.
+    // Do not execute it or claim any of its capabilities on Windows.
+    if cfg!(windows) {
+        return helper_probe_unavailable();
     }
-    probe_helper_capabilities(paths)
+    #[cfg(unix)]
+    return probe_helper_capabilities(paths);
+    #[cfg(not(unix))]
+    {
+        let _ = paths;
+        helper_probe_unavailable()
+    }
 }
 
-/// The pure capability table over provider launch facts (the
-/// `helper_capability_fields` style): `process_identity` needs the proc
-/// files the spawn path reads, `disk_id` needs the launch tools AND kvm,
-/// and the provider always carries the intent evidence.
-#[cfg(any(target_os = "linux", test))]
-fn firecracker_helper_capability_fields(
-    identity_readable: bool,
-    launch_tools_resolved: bool,
-    kvm_readable: bool,
-) -> serde_json::Value {
-    serde_json::json!({
-        "process_identity": identity_readable,
-        "disk_id": launch_tools_resolved && kvm_readable,
-        "intent": true
-    })
-}
-
-/// Gather the Firecracker provider's own launch facts (the same
-/// resolutions as the spawn path) for the capabilities answer.
-#[cfg(target_os = "linux")]
-fn firecracker_provider_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
-    use std::os::unix::fs::FileTypeExt;
-    let identity_readable = std::fs::read_to_string("/proc/self/stat").is_ok()
-        && std::fs::read_dir("/proc/self/fd").is_ok();
-    let launch_tools_resolved = firecracker::resolve_launch_tools(
-        &firecracker_configured_bin(paths),
-        &firecracker_configured_jailer(paths),
-        &PathBuf::from("mkfs.ext4"),
-        firecracker::resolve_executable,
-    )
-    .is_ok();
-    // The same probe the spawn path's kvm preflight uses: /dev/kvm must be
-    // a character device (never a regular file) and open for read and
-    // write. A regular-file stand-in must not advertise disk_id.
-    let kvm_readable = firecracker::kvm_accessible_from_probe(
-        std::fs::metadata("/dev/kvm").is_ok_and(|metadata| metadata.file_type().is_char_device()),
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/kvm")
-            .is_ok(),
-    );
-    firecracker_helper_capability_fields(identity_readable, launch_tools_resolved, kvm_readable)
-}
-
-/// The configured Firecracker binary: `VMICRO_FC_BIN`, then `fc_bin` in
-/// the config, then PATH (`firecracker`).
 #[cfg(target_os = "linux")]
 fn firecracker_configured_bin(paths: &ResolvedPaths) -> PathBuf {
     std::env::var_os("VMICRO_FC_BIN")
@@ -2498,57 +3043,30 @@ fn firecracker_configured_jailer(paths: &ResolvedPaths) -> PathBuf {
 
 #[cfg(target_os = "macos")]
 fn supports_project_flush(paths: &ResolvedPaths) -> bool {
-    use std::process::Stdio;
+    macos_capability_handshake(paths)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_capability_handshake(paths: &ResolvedPaths) -> bool {
     let Ok((helper, _)) = runtime_path(paths) else {
         return false;
     };
-    let Ok(mut child) = std::process::Command::new(helper)
-        .arg("capabilities")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
+    let Ok(output) = helper_probe_capture::capture(&helper, HELPER_PROBE_DEADLINE) else {
         return false;
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return false;
-                }
-                let Ok(output) = child.wait_with_output() else {
-                    return false;
-                };
-                let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                else {
-                    return false;
-                };
-                return payload["schema_version"].as_u64() == Some(1)
-                    && payload["owner_generation"].as_bool() == Some(true);
-            }
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                return false;
-            }
-        }
-    }
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&output) else {
+        return false;
+    };
+    payload["schema_version"].as_u64() == Some(1)
+        && payload["owner_generation"].as_bool() == Some(true)
 }
-/// Linux advertises guest root flush when the Firecracker provider is
-/// configured: the flush dials the sealed transport and the Linux agent
-/// negotiates the `FLUSH_ROOT` feature bit (D5).
-#[cfg(target_os = "linux")]
-fn supports_project_flush(paths: &ResolvedPaths) -> bool {
-    std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some()
-}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn supports_project_flush(_paths: &ResolvedPaths) -> bool {
     false
 }
 
+#[cfg(all(unix, not(target_os = "linux")))]
 fn runtime_path(paths: &ResolvedPaths) -> Result<(PathBuf, &'static str), String> {
     if let Some(path) = std::env::var_os("VMICRO_VZ_HELPER") {
         let path = PathBuf::from(path);
@@ -2575,16 +3093,10 @@ fn runtime_path(paths: &ResolvedPaths) -> Result<(PathBuf, &'static str), String
     ))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn is_executable(path: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-}
-#[cfg(not(unix))]
-fn is_executable(path: &std::path::Path) -> bool {
-    // Executability is a unix permission facet; on this host a regular
-    // file is the whole check.
-    path.is_file()
 }
 #[cfg(target_os = "linux")]
 fn transfer_client(
@@ -2619,6 +3131,10 @@ fn transfer_client(
     paths: &ResolvedPaths,
 ) -> Result<SerialRpcClient<DialerKind>, String> {
     let (_, instance) = read_instance(name, paths)?;
+    #[cfg(target_os = "macos")]
+    if instance.spawn_claim_id.is_some() && instance.owner_run_id.is_some() {
+        return Err("raw transfer is unavailable for managed VZ instances".into());
+    }
     let dialer = DialerKind::for_path(&instance.socket_path)?;
     Ok(SerialRpcClient::new(dialer))
 }
@@ -2717,6 +3233,7 @@ fn export(name: &str, out: &std::path::Path, paths: &ResolvedPaths) -> u8 {
 #[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(not(target_os = "linux"))]
 struct PendingSpawnReservation {
     schema: u8,
     claim_id: String,
@@ -2727,6 +3244,7 @@ struct PendingSpawnReservation {
 #[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(not(target_os = "linux"))]
 struct PendingSpawnBinding {
     name: String,
     owner_run_id: String,
@@ -2738,6 +3256,7 @@ struct PendingSpawnBinding {
 /// A pending claim describes only an admitted start that has not handed off
 /// its name yet. It is not evidence of a running or absent instance.
 #[cfg(unix)]
+#[cfg(not(target_os = "linux"))]
 fn observe_pending_spawn(
     name: &str,
     paths: &ResolvedPaths,
@@ -2807,6 +3326,7 @@ fn observe_pending_spawn(
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::print_stdout)]
 #[allow(clippy::print_stderr)]
+#[cfg(not(target_os = "linux"))]
 fn status(name: &str, paths: &ResolvedPaths) -> u8 {
     if let Err(error) = validate_name(name) {
         eprintln!("{error}");
@@ -2987,6 +3507,7 @@ fn status(name: &str, paths: &ResolvedPaths) -> u8 {
 // CLI console contract: this function writes the pinned stdout/stderr protocol lines.
 #[allow(clippy::print_stdout)]
 #[allow(clippy::print_stderr)]
+#[cfg(not(target_os = "linux"))]
 fn stats(name: &str, owner: Option<&str>, attempt: Option<&str>, paths: &ResolvedPaths) -> u8 {
     if let Err(error) = validate_name(name) {
         eprintln!("{error}");
@@ -3004,9 +3525,75 @@ fn stats(name: &str, owner: Option<&str>, attempt: Option<&str>, paths: &Resolve
     0
 }
 
+#[cfg(target_os = "macos")]
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+fn read_bound_guest_logs(
+    name: &str,
+    owner: &str,
+    generation: &str,
+    attempt: &str,
+    paths: &ResolvedPaths,
+) -> u8 {
+    match bound_log_snapshot(name, owner, generation, attempt, paths) {
+        Ok(page) => {
+            let events: Vec<_> = page.events.iter().map(|event| serde_json::json!({
+                "sequence": event.sequence, "millis": event.millis, "kind": event.kind.label(),
+            })).collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "schema_version": 1, "name":name, "owner_run_id":owner,
+                    "generation":generation,"attempt_id":attempt,
+                    "source":"live_agent","oldest":page.oldest,"next":page.next,"events":events
+                })
+            );
+            0
+        }
+        Err(micro_rpc::guest_logs::LogError::Unsupported) => 131,
+        Err(_) => {
+            eprintln!("bound guest logs unavailable or unconfirmed");
+            2
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn bound_log_snapshot(
+    name: &str,
+    owner: &str,
+    generation: &str,
+    attempt: &str,
+    paths: &ResolvedPaths,
+) -> Result<micro_rpc::guest_logs::LogPage, micro_rpc::guest_logs::LogError> {
+    use micro_rpc::{ByteStreamDialer as _, guest_logs::LogError};
+    let refused = |_| LogError::Transport;
+    let (_, instance) = read_instance(name, paths).map_err(refused)?;
+    if instance.generation.as_deref() != Some(generation)
+        || instance.owner_run_id.as_deref() != Some(owner)
+        || instance.attempt_id.as_deref() != Some(attempt)
+    {
+        return Err(LogError::Transport);
+    }
+    let _guard = begin_bound_guest_operation(name, &instance, Some(owner), Some(attempt), paths)
+        .map_err(refused)?;
+    let birth = instance.proc_start.ok_or(LogError::Transport)?;
+    let helper = vz_peer_identity::HelperIdentity::from_committed_snapshot(instance.pid, birth)
+        .map_err(|_| LogError::Transport)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut stream = UnixSocketDialer::new(instance.socket_path.clone())
+        .map_err(|_| LogError::Transport)?
+        .dial(deadline)
+        .map_err(|_| LogError::Transport)?;
+    vz_peer_identity::PeerCheckpoint::observe(&stream, helper).map_err(|_| LogError::Transport)?;
+    let page = micro_rpc::guest_logs::read_logs(&mut stream, 0, deadline)?;
+    vz_peer_identity::PeerCheckpoint::observe(&stream, helper).map_err(|_| LogError::Transport)?;
+    validate_bound_guest(name, &instance, Some(owner), Some(attempt), paths).map_err(refused)?;
+    Ok(page)
+}
 // CLI console contract: this function writes the pinned stderr protocol lines
 // (the Linux-gated stats diagnostics).
 #[allow(clippy::print_stderr)]
+#[cfg(not(target_os = "linux"))]
 fn guest_stats_for_instance(
     name: &str,
     instance: &Instance,
@@ -3059,6 +3646,7 @@ fn guest_stats_for_instance(
 
 /// Return None only for a PID that exists (including a permission denial).
 #[cfg(unix)]
+#[cfg(not(target_os = "linux"))]
 fn non_running_process_state(pid: u32) -> Option<&'static str> {
     if unsafe { libc::kill(pid_to_pidt(pid), 0) } == 0 {
         return None;
@@ -3081,6 +3669,7 @@ fn non_running_process_state(_pid: u32) -> Option<&'static str> {
 /// re-derived: a record without a start token (the pre-D1 Firecracker
 /// format recorded the jailer launcher) is `process_unknown`, never stopped.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 fn stopped_state_for_record(observed: &'static str, proc_start: Option<u64>) -> &'static str {
     match (observed, proc_start) {
         ("stopped", None) => "process_unknown",
@@ -3115,7 +3704,7 @@ fn client_for_instance(
 /// lifecycle lock, record identity, live process identity, and the caller's
 /// generation/attempt/owner binding. Returns the validated record so each
 /// provider dials its own transport.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 fn admit_flush(
     name: &str,
     generation: Option<&str>,
@@ -3145,6 +3734,7 @@ fn admit_flush(
     Ok(record)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn flush_bound_guest(
     name: &str,
     generation: Option<&str>,
@@ -3152,16 +3742,6 @@ fn flush_bound_guest(
     owner: Option<&str>,
     paths: &ResolvedPaths,
 ) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let record = admit_flush(name, generation, attempt, owner, paths)?;
-        let client = SerialRpcClient::new(
-            UnixSocketDialer::new(record.socket_path).map_err(|error| error.to_string())?,
-        );
-        client
-            .flush_root(Duration::from_secs(4))
-            .map_err(|error| error.to_string())
-    }
     #[cfg(target_os = "linux")]
     {
         let record = admit_flush(name, generation, attempt, owner, paths)?;
@@ -3253,6 +3833,11 @@ fn stop(
                 return 1;
             }
         };
+    #[cfg(target_os = "macos")]
+    if managed_graceful && let Err(reason) = managed_vz_command_gate(flush) {
+        eprintln!("instance {name}: {reason}; preserving marker and reservation");
+        return 1;
+    }
     #[cfg(not(target_os = "macos"))]
     if instance.spawn_claim_id.is_some()
         && instance.owner_run_id.is_some()
@@ -3280,6 +3865,10 @@ fn stop(
     }
     #[cfg(windows)]
     {
+        if generation.is_none() || attempt_id.is_none() || owner_run_id.is_none() {
+            eprintln!("Hyper-V stop requires generation, attempt and owner");
+            return 2;
+        }
         stop_windows(name, &dir, &instance, flush, retain_reservation, paths)
     }
 }
@@ -3468,6 +4057,29 @@ fn evidence_bytes(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn require_legacy_vz_purge_only(name: &str, paths: &ResolvedPaths) -> Result<(), String> {
+    if receipt_scope(name, paths)?.is_some() {
+        return Err("scoped stop history requires exact managed purge identity".into());
+    }
+    match read_instance(name, paths) {
+        Ok((_, record)) if record.owner_run_id.is_some() || record.attempt_id.is_some() => {
+            return Err("managed runtime cannot use generation-only purge".into());
+        }
+        Ok(_) => {}
+        Err(error) if error.starts_with("unknown instance:") => {}
+        Err(error) => return Err(error),
+    }
+    let flat = evidence_path(&paths.state_dir, "receipts", name, None)?;
+    if let Some(bytes) = evidence_bytes(&flat)? {
+        let receipt = decode_receipt(&bytes)?;
+        if receipt.owner_run_id.is_some() || receipt.attempt_id.is_some() {
+            return Err("managed or attempt-bound receipt cannot use generation-only purge".into());
+        }
+    }
+    Ok(())
+}
+
 fn receipt_scope(name: &str, paths: &ResolvedPaths) -> Result<Option<PathBuf>, String> {
     validate_name(name)?;
     let dir = paths.state_dir.join("receipts").join(name);
@@ -3550,6 +4162,7 @@ fn read_resume_receipt_ref(
     Ok(Some(receipt))
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 fn read_resume_receipt(name: &str, paths: &ResolvedPaths) -> Result<Option<StopReceipt>, String> {
     if let Some(dir) = receipt_scope(name, paths)? {
         // A partial modern publication must not silently fall back to history.
@@ -3734,6 +4347,7 @@ fn verify_ownership(name: &str, e: &OwnershipExpected<'_>, p: &ResolvedPaths) ->
         && v["name"].as_str() == Some(name)
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn verify_resume_ownership(
     name: &str,
     expected: &OwnershipExpected<'_>,
@@ -3866,6 +4480,8 @@ struct VzRetirementProofWrite<'a> {
     schema: u8,
     spawn_claim_id: &'a str,
     terminal_sha256: &'a str,
+    stop_intent_sha256: &'a str,
+    flush_witness_sha256: &'a str,
     helper_pid: u32,
     helper_proc_start: u64,
 }
@@ -3949,7 +4565,29 @@ fn provider_disk_id(name: &str, paths: &ResolvedPaths) -> Option<String> {
 
 // Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
 #[allow(clippy::too_many_lines)]
+#[cfg(any(not(target_os = "macos"), test))]
 fn write_stop_receipt(
+    name: &str,
+    instance: &Instance,
+    flush: bool,
+    paths: &ResolvedPaths,
+    held: Option<&std::fs::File>,
+) -> Result<(), String> {
+    write_stop_receipt_inner(
+        name,
+        instance,
+        flush,
+        paths,
+        held,
+        #[cfg(target_os = "macos")]
+        None,
+    )
+}
+
+// The proof-bearing and ordinary paths share the scoped binding and pointer
+// checks. Only the exact fresh retirement path uses an exclusive publish.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn write_stop_receipt_inner(
     name: &str,
     instance: &Instance,
     flush: bool,
@@ -3958,6 +4596,7 @@ fn write_stop_receipt(
     // only on platforms without the unix flock): the retirement query
     // below refuses without it, so no unlocked journal read can happen.
     held: Option<&std::fs::File>,
+    #[cfg(target_os = "macos")] retirement: Option<&vz_stop_evidence::RetirementEvidence<'_>>,
 ) -> Result<(), String> {
     let attempt = instance.attempt_id.as_deref();
     let path = evidence_path(&paths.state_dir, "receipts", name, attempt)?;
@@ -3990,6 +4629,10 @@ fn write_stop_receipt(
             || existing.disk_id != disk_id)
     {
         return Err("existing stop receipt has a different binding; preserving it".into());
+    }
+    #[cfg(target_os = "macos")]
+    if retirement.is_some() && (existing.is_some() || attempt.is_none()) {
+        return Err("cannot attach VZ retirement proof to an existing or legacy receipt".into());
     }
     let previous = scoped
         .as_deref()
@@ -4031,14 +4674,34 @@ fn write_stop_receipt(
                 "skipped"
             },
             schema: 1,
-            // Legacy or boolean-only flush remains valid for ordinary stop;
-            // never backfill proof via this replace-capable writer. A future
-            // producer must publish the first exact scoped receipt with a
-            // no-overwrite operation under the same verified lifecycle lock.
+            // The ordinary replace-capable path cannot attach retirement
+            // proof. Only the checked new-scoped publication below can.
             vz_retirement_proof: None,
+        };
+        #[cfg(target_os = "macos")]
+        let receipt = if let Some(evidence) = retirement {
+            vz_stop_evidence::with_retirement_proof(
+                receipt,
+                evidence,
+                vz_stop_evidence::ReceiptSlot::NewScoped,
+            )
+            .map_err(|error| error.to_string())?
+        } else {
+            receipt
         };
         let bytes = serde_json::to_vec(&receipt)
             .map_err(|error| format!("cannot encode stop receipt: {error}"))?;
+        #[cfg(target_os = "macos")]
+        if retirement.is_some() {
+            store
+                .publish_new(ReceiptArtifact::Stop, &path, &bytes)
+                .map_err(|error| error.to_string())?;
+        } else {
+            store
+                .publish(ReceiptArtifact::Stop, &path, &bytes)
+                .map_err(|error| error.to_string())?;
+        }
+        #[cfg(not(target_os = "macos"))]
         store
             .publish(ReceiptArtifact::Stop, &path, &bytes)
             .map_err(|error| error.to_string())?;
@@ -4278,12 +4941,23 @@ fn stop_windows(
             return 2;
         }
     };
+    let ownership = match hyperv::OwnerMarker::for_attempt(
+        name,
+        instance.generation.as_deref(),
+        instance.attempt_id.as_deref(),
+        instance.owner_run_id.as_deref(),
+        instance.disk_id.as_deref(),
+    ) {
+        Ok(ownership) => ownership,
+        Err(error) => {
+            eprintln!("instance {name}: {error}; preserving metadata");
+            return 2;
+        }
+    };
     let powershell = hyperv_powershell(paths);
-    // D7: the stop addresses the VM by Id and observes the terminal Off
-    // state through the existing decoder with a deadline. A stop or
-    // observation failure refuses: no receipt is written and no file is
-    // removed.
-    if let Err(e) = hyperv::stop_hyper_v(&vm_id, &paths.state_dir, &powershell) {
+    // Stop has no name/force fallback. A later exact owner-bound Off
+    // observation is required before any receipt or local cleanup.
+    if let Err(e) = hyperv::stop_hyper_v(vm_id, &ownership, &powershell) {
         eprintln!("failed to stop instance {name}: {e}");
         return 1;
     }
@@ -4293,7 +4967,6 @@ fn stop_windows(
         eprintln!("instance {name}: stop checkpoint not committed: {error}; no runner cleanup");
         return 1;
     }
-    let _ = std::fs::remove_file(&instance.socket_path);
     if let Err(error) = std::fs::remove_file(dir.join("instance.json")) {
         eprintln!("instance {name}: failed to remove marker: {error}");
         return 1;
@@ -4302,36 +4975,6 @@ fn stop_windows(
         release_reservation(name, instance.generation.as_deref(), paths);
     }
     0
-}
-
-/// D6: exclusive, crash-safe guard for the CID allocation window: an
-/// flock on a persistent lock file, released by the kernel when the holder
-/// dies, so a stale lock can never wedge future spawns.
-#[cfg(target_os = "linux")]
-fn lock_cid_allocation(state_dir: &std::path::Path) -> Result<std::fs::File, String> {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-    let lock_dir = state_dir.join("locks");
-    std::fs::create_dir_all(&lock_dir).map_err(|e| format!("cannot create locks dir: {e}"))?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(lock_dir.join("vsock-cid.lock"))
-        .map_err(|e| format!("cannot open the CID allocation lock: {e}"))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        // SAFETY: flock on an open descriptor.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err("the CID allocation lock is held by another spawn".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 #[cfg(unix)]
@@ -4387,6 +5030,8 @@ fn stop_unix(
 ) -> u8 {
     let pid = pid_to_pidt(instance.pid);
     let signal = |target, sig| unsafe { libc::kill(target, sig) };
+    #[cfg(target_os = "macos")]
+    let mut requested_stop = None;
     let expected = generation.or(instance.generation.as_deref());
     let matches_instance = |current: &Instance| {
         current.generation.as_deref() == expected
@@ -4412,9 +5057,33 @@ fn stop_unix(
                     eprintln!("{error}; stop refused");
                     return 1;
                 }
+                #[cfg(target_os = "macos")]
+                if let Err(error) = vz_stop_transaction::require_no_intent(name, &current, paths) {
+                    eprintln!("{error}; stop refused");
+                    return 1;
+                }
                 match verify_process_identity(name, pid, &current) {
-                    Ok(true) =>
-                    {
+                    Ok(true) => {
+                        #[cfg(target_os = "macos")]
+                        if flush {
+                            if managed_graceful {
+                                let transaction = match vz_stop_transaction::shutdown_guest_exact(
+                                    name, instance, paths, &lock,
+                                ) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        eprintln!(
+                                            "guest shutdown refused for {name}: {error}; preserving the attempt"
+                                        );
+                                        return 1;
+                                    }
+                                };
+                                requested_stop = Some(transaction);
+                            } else if let Err(error) = flush_standalone_vz(&current, generation) {
+                                eprintln!("guest flush refused for {name}: {error}");
+                                return 1;
+                            }
+                        }
                         #[cfg(target_os = "linux")]
                         if let Err(reason) = plan_provider_stop(instance, expected) {
                             eprintln!("stop refused for instance {name}: {reason}");
@@ -4422,6 +5091,13 @@ fn stop_unix(
                         }
                     }
                     Ok(false) => {
+                        #[cfg(target_os = "macos")]
+                        if flush {
+                            eprintln!(
+                                "instance {name}: helper was already gone before requested flush"
+                            );
+                            return 1;
+                        }
                         return finish_confirmed_dead(
                             name,
                             dir,
@@ -4439,6 +5115,8 @@ fn stop_unix(
                 }
             }
             Err(error) if error.starts_with("unknown instance:") && process_confirmed_dead(pid) => {
+                // The absent acknowledgement takes this same lock.
+                drop(lock);
                 if let Some(attempt) = instance.attempt_id.as_deref() {
                     return stop_absent_attempt(
                         name,
@@ -4459,16 +5137,42 @@ fn stop_unix(
         }
         // The helper can use the same lock during graceful exit, so release
         // it before waiting. The exact identity is checked again to clean up.
-        if let Err(error) = request_unix_stop(pid, managed_graceful, signal) {
+        #[cfg(target_os = "macos")]
+        let request = if managed_graceful {
+            if requested_stop.is_some() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "managed VZ guest shutdown has no exact ACK",
+                ))
+            }
+        } else {
+            request_unix_stop(pid, false, signal)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let request = request_unix_stop(pid, managed_graceful, signal);
+        if let Err(error) = request {
             eprintln!(
                 "instance {name}: managed VZ shutdown request failed: {error}; preserving marker and reservation"
             );
             return 1;
         }
     }
+    let managed_deadline = std::time::Instant::now() + MANAGED_VZ_STOP_WAIT;
+    #[cfg(target_os = "macos")]
+    let observed_stop = match requested_stop {
+        Some(transaction) => match transaction.wait(managed_deadline) {
+            Ok(observed) => Some(observed),
+            Err(error) => {
+                eprintln!("instance {name}: {error}; no cleanup or retirement proof");
+                return 1;
+            }
+        },
+        None => None,
+    };
     let dead = if managed_graceful {
         if !wait_for_managed_vz_death(
-            std::time::Instant::now() + MANAGED_VZ_STOP_WAIT,
+            managed_deadline,
             || process_confirmed_dead(pid),
             std::time::Instant::now,
             std::thread::sleep,
@@ -4563,6 +5267,17 @@ fn stop_unix(
             return 1;
         }
     };
+    #[cfg(target_os = "macos")]
+    let retirement = match observed_stop
+        .map(|observation| observation.terminal(paths))
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("instance {name}: {error}; no retirement proof or cleanup");
+            return 1;
+        }
+    };
     match read_instance(name, paths) {
         Ok((_, current)) if matches_instance(&current) => {
             match verify_process_identity(name, pid, &current) {
@@ -4576,7 +5291,7 @@ fn stop_unix(
                     );
                     1
                 }
-                Ok(false) => finish_confirmed_dead(
+                Ok(false) => finish_confirmed_dead_inner(
                     name,
                     dir,
                     &current,
@@ -4584,6 +5299,8 @@ fn stop_unix(
                     retain_reservation,
                     paths,
                     &lock,
+                    #[cfg(target_os = "macos")]
+                    retirement,
                 ),
                 Err(msg) => {
                     eprintln!("{msg} (final teardown identity check)");
@@ -4592,9 +5309,24 @@ fn stop_unix(
             }
         }
         Err(error) if error.starts_with("unknown instance:") => {
-            // The helper may have completed cleanup. The process identity was
-            // checked before signaling and death is now confirmed.
-            finish_confirmed_dead(name, dir, instance, flush, retain_reservation, paths, &lock)
+            #[cfg(target_os = "macos")]
+            if retirement.is_some() {
+                eprintln!("instance {name}: managed runtime marker disappeared; cleanup refused");
+                return 1;
+            }
+            // The standalone helper may have completed cleanup. The process
+            // identity was checked before signaling and death is now confirmed.
+            finish_confirmed_dead_inner(
+                name,
+                dir,
+                instance,
+                flush,
+                retain_reservation,
+                paths,
+                &lock,
+                #[cfg(target_os = "macos")]
+                retirement,
+            )
         }
         _ => {
             eprintln!("instance identity changed for {name}; cleanup refused");
@@ -4602,6 +5334,26 @@ fn stop_unix(
         }
     }
 }
+#[cfg(target_os = "macos")]
+fn flush_standalone_vz(instance: &Instance, generation: Option<&str>) -> Result<(), String> {
+    use micro_rpc::ByteStreamDialer as _;
+    if generation.is_none() || generation != instance.generation.as_deref() {
+        return Err("standalone VZ flush needs its exact generation".into());
+    }
+    let birth = instance
+        .proc_start
+        .ok_or("standalone VZ flush needs its helper birth token")?;
+    let helper = vz_peer_identity::HelperIdentity::from_committed_snapshot(instance.pid, birth)
+        .map_err(|error| error.to_string())?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let mut stream = UnixSocketDialer::new(instance.socket_path.clone())
+        .map_err(|error| error.to_string())?
+        .dial(deadline)
+        .map_err(|error| error.to_string())?;
+    vz_peer_identity::PeerCheckpoint::flush_exact(&mut stream, helper, deadline)
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(target_os = "macos")]
 fn managed_vz_stop_policy(
     instance: &Instance,
@@ -4651,6 +5403,22 @@ fn managed_vz_stop_policy(
         );
     }
     Ok(true)
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+const fn managed_vz_command_gate(flush: bool) -> Result<(), &'static str> {
+    if !flush {
+        return Err("managed VZ stop requires authenticated guest quiescence; use --flush-guest");
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn managed_vz_stop_does_not_fall_back_without_quiescence() {
+    let (yes, no) = (std::hint::black_box(true), std::hint::black_box(false));
+    assert!(managed_vz_command_gate(no).is_err());
+    assert!(managed_vz_command_gate(yes).is_ok());
 }
 
 // The paired Swift RequestedVZStopProof gives the provider callback five
@@ -4850,6 +5618,35 @@ fn finish_confirmed_dead(
     paths: &ResolvedPaths,
     held: &std::fs::File,
 ) -> u8 {
+    finish_confirmed_dead_inner(
+        name,
+        dir,
+        instance,
+        flush,
+        retain_reservation,
+        paths,
+        held,
+        #[cfg(target_os = "macos")]
+        None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::print_stderr
+)]
+#[cfg(unix)]
+fn finish_confirmed_dead_inner(
+    name: &str,
+    dir: &std::path::Path,
+    instance: &Instance,
+    flush: bool,
+    retain_reservation: bool,
+    paths: &ResolvedPaths,
+    held: &std::fs::File,
+    #[cfg(target_os = "macos")] retirement: Option<vz_stop_transaction::CompletedStop<'_>>,
+) -> u8 {
     // Positive terminal evidence is provider-specific and must be positive:
     // a Firecracker record requires the recorded VMM (pid + start token)
     // provably gone AND the per-attempt API socket provably silent; a VZ
@@ -4882,8 +5679,35 @@ fn finish_confirmed_dead(
             return 1;
         }
     }
+    // The exact checked transaction still holds the authenticated ctl
+    // directory. A failed or uncertain removal keeps its durable intent
+    // and runtime marker; do not publish a successful Stop receipt.
+    #[cfg(target_os = "macos")]
+    let retirement = match retirement
+        .map(|proof| proof.finish_control_scope(dir))
+        .transpose()
+    {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            eprintln!(
+                "instance {name}: stop-control cleanup unconfirmed: {error}; preserving marker"
+            );
+            return 1;
+        }
+    };
     // A failed payload or namespace sync must not advance runner cleanup.
-    if let Err(error) = write_stop_receipt(name, instance, flush, paths, Some(held)) {
+    #[cfg(target_os = "macos")]
+    let publication = write_stop_receipt_inner(
+        name,
+        instance,
+        flush,
+        paths,
+        Some(held),
+        retirement.as_ref(),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let publication = write_stop_receipt(name, instance, flush, paths, Some(held));
+    if let Err(error) = publication {
         eprintln!("instance {name}: stop checkpoint not committed: {error}; no runner cleanup");
         return 1;
     }
@@ -5062,12 +5886,34 @@ fn exec_timeout_error(message: &str) -> bool {
     message.contains("timed out") || message.contains("deadline exceeded")
 }
 
+const TYPED_EXEC_UNAVAILABLE: &str =
+    "guest does not advertise EXEC_RESULT; no command was dispatched";
+
+#[derive(Clone, Copy)]
+enum ExecMode {
+    Standalone,
+    Bound,
+    BoundResult,
+}
+
+impl ExecMode {
+    const fn from_cli(bound: bool, result_frame: bool) -> Self {
+        if result_frame {
+            Self::BoundResult
+        } else if bound {
+            Self::Bound
+        } else {
+            Self::Standalone
+        }
+    }
+}
+
 fn exec_client<D: micro_rpc::ByteStreamDialer>(
     client: &SerialRpcClient<D>,
     argv: &[std::ffi::OsString],
     input: &[u8],
     timeout: Option<Duration>,
-    require_exec2: bool,
+    mode: ExecMode,
 ) -> Result<micro_rpc::ExecOutcome, String> {
     let started = std::time::Instant::now();
     let budget = timeout.unwrap_or(Duration::from_secs(5));
@@ -5075,6 +5921,15 @@ fn exec_client<D: micro_rpc::ByteStreamDialer>(
     let negotiation = client
         .negotiate(probe_budget)
         .map_err(|error| format!("connect to agent negotiation failed: {error:?}"))?;
+    let typed_peer = matches!(
+        negotiation,
+        micro_rpc::NegotiationOutcome::V2 { features }
+            if features & (micro_rpc::OP_FEATURE_EXEC2 | micro_rpc::OP_FEATURE_EXEC_RESULT)
+                == (micro_rpc::OP_FEATURE_EXEC2 | micro_rpc::OP_FEATURE_EXEC_RESULT)
+    );
+    if matches!(mode, ExecMode::BoundResult) && !typed_peer {
+        return Err(TYPED_EXEC_UNAVAILABLE.into());
+    }
     let remaining = budget.saturating_sub(started.elapsed());
     if matches!(negotiation, micro_rpc::NegotiationOutcome::V2 { features } if features & micro_rpc::OP_FEATURE_EXEC2 != 0)
     {
@@ -5083,10 +5938,15 @@ fn exec_client<D: micro_rpc::ByteStreamDialer>(
             .unwrap_or(SystemTime::UNIX_EPOCH);
         // EXEC2 carries a Unix epoch deadline. Host/guest clock skew can
         // shorten or extend the guest's effective runtime by that skew.
-        client
-            .exec2_with_budget(argv, Some(input), deadline, remaining)
-            .map_err(|error| error.to_string())
-    } else if require_exec2 || matches!(negotiation, micro_rpc::NegotiationOutcome::V2 { .. }) {
+        if typed_peer {
+            client.exec_result(argv, Some(input), deadline, remaining)
+        } else {
+            client.exec2_with_budget(argv, Some(input), deadline, remaining)
+        }
+        .map_err(|error| error.to_string())
+    } else if !matches!(mode, ExecMode::Standalone)
+        || matches!(negotiation, micro_rpc::NegotiationOutcome::V2 { .. })
+    {
         Err("agent does not advertise EXEC2; refusing v2 exec".into())
     } else {
         let limits = ExecLimits {
@@ -5142,41 +6002,33 @@ fn exec(
     timeout_ms: u64,
     argv: &[std::ffi::OsString],
     paths: &ResolvedPaths,
+    result_frame: bool,
 ) -> u8 {
-    let (_, instance) = match read_instance(name, paths) {
-        Ok(v) => v,
-        Err(e) if e.starts_with("unknown instance") => {
-            eprintln!("{e}");
-            return 129;
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            return 126;
-        }
-    };
-    if let Err(reason) = validate_bound_guest(name, &instance, owner, attempt, paths) {
-        eprintln!("exec: {reason} for instance {name}; exec refused");
-        return 126;
-    }
     let (input, timeout) = match exec_input(timeout_ms) {
         Ok(result) => result,
         Err(error) => return stdin_exit(&error),
     };
-    let _guard = match begin_bound_guest_operation(name, &instance, owner, attempt, paths) {
-        Ok(guard) => guard,
-        Err(reason) => {
-            eprintln!("exec: {reason} for instance {name}; exec refused");
-            return 126;
-        }
-    };
-    let client = match client_for_instance(name, &instance, paths) {
-        Ok(client) => client,
+    match firecracker_guest::with_client(name, owner, attempt, paths, |client| {
+        exec_client(
+            client,
+            argv,
+            &input,
+            timeout,
+            ExecMode::from_cli(true, result_frame),
+        )
+    }) {
+        Ok(out) => write_exec_result(&out, result_frame),
         Err(error) => {
-            eprintln!("exec: {error} for instance {name}; exec refused");
-            return 126;
+            eprintln!("exec: {error}");
+            if error == TYPED_EXEC_UNAVAILABLE {
+                131
+            } else if exec_timeout_error(&error) {
+                128
+            } else {
+                126
+            }
         }
-    };
-    exec_with_client(&client, timeout, argv, &input, owner.is_some())
+    }
 }
 // CLI console contract: this function writes the pinned stderr protocol lines.
 // Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
@@ -5192,6 +6044,7 @@ fn exec(
     timeout_ms: u64,
     argv: &[std::ffi::OsString],
     paths: &ResolvedPaths,
+    result_frame: bool,
 ) -> u8 {
     let (_, instance) = match read_instance(name, paths) {
         Ok(v) => v,
@@ -5229,16 +6082,20 @@ fn exec(
             return 126;
         }
     };
-    match exec_client(&client, argv, &input, timeout, owner.is_some()) {
-        Ok(out) => {
-            let _ = std::io::stdout().write_all(&out.stdout);
-            let _ = std::io::stderr().write_all(&out.stderr);
-            out.exit_code.min(125)
-        }
+    match exec_client(
+        &client,
+        argv,
+        &input,
+        timeout,
+        ExecMode::from_cli(owner.is_some(), result_frame),
+    ) {
+        Ok(out) => write_exec_result(&out, result_frame),
         Err(e) => {
             let message = e;
             eprintln!("exec: {message}");
-            if exec_timeout_error(&message) {
+            if message == TYPED_EXEC_UNAVAILABLE {
+                131
+            } else if exec_timeout_error(&message) {
                 128
             } else if message.contains("cannot stat")
                 || message.contains("connect to")
@@ -5260,6 +6117,7 @@ fn exec(
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn exec_binding_mismatch(
     instance: &Instance,
     owner: Option<&str>,
@@ -5280,6 +6138,7 @@ fn exec_binding_mismatch(
     None
 }
 
+#[cfg(not(target_os = "linux"))]
 fn validate_bound_guest(
     name: &str,
     instance: &Instance,
@@ -5303,11 +6162,13 @@ fn validate_bound_guest(
     validate_committed_vz_record(name, instance, paths)
 }
 
+#[cfg(not(target_os = "linux"))]
 struct BoundGuestGuard {
     #[cfg(target_os = "macos")]
     _lifecycle: Option<purge_history::ExistingExclusiveLifecycleGuard>,
 }
 
+#[cfg(not(target_os = "linux"))]
 fn begin_bound_guest_operation(
     name: &str,
     instance: &Instance,
@@ -5316,11 +6177,16 @@ fn begin_bound_guest_operation(
     paths: &ResolvedPaths,
 ) -> Result<BoundGuestGuard, String> {
     #[cfg(target_os = "macos")]
+    if instance.spawn_claim_id.is_some() && instance.owner_run_id.is_some() && owner.is_none() {
+        return Err("managed VZ guest operations require owner and attempt".into());
+    }
+    #[cfg(target_os = "macos")]
     let lifecycle = if owner.is_some() && instance.spawn_claim_id.is_some() {
         let guard = purge_history::ExistingExclusiveLifecycleGuard::acquire(&paths.state_dir, name)
             .map_err(|error| format!("cannot hold existing lifecycle lock: {error}"))?;
         purge_history::require_no_pending_purge(&paths.state_dir, name, false)
             .map_err(|error| format!("guest operation blocked by lifecycle state: {error}"))?;
+        vz_stop_transaction::require_no_intent(name, instance, paths)?;
         Some(guard)
     } else {
         None
@@ -5331,26 +6197,22 @@ fn begin_bound_guest_operation(
         _lifecycle: lifecycle,
     })
 }
-// CLI console contract: this function writes the pinned stderr protocol lines.
-#[allow(clippy::print_stderr)]
-#[cfg(target_os = "linux")]
-fn exec_with_client<D: micro_rpc::ByteStreamDialer>(
-    client: &SerialRpcClient<D>,
-    timeout: Option<Duration>,
-    argv: &[std::ffi::OsString],
-    input: &[u8],
-    require_exec2: bool,
-) -> u8 {
-    match exec_client(client, argv, input, timeout, require_exec2) {
-        Ok(out) => {
-            let _ = std::io::stdout().write_all(&out.stdout);
-            let _ = std::io::stderr().write_all(&out.stderr);
-            out.exit_code.min(125)
-        }
-        Err(e) => {
-            eprintln!("exec: {e}");
-            if exec_timeout_error(&e) { 128 } else { 126 }
-        }
+fn write_exec_result(outcome: &micro_rpc::ExecOutcome, result_frame: bool) -> u8 {
+    let mut stdout = std::io::stdout();
+    if result_frame {
+        let mut output = stdout.lock();
+        let status = exec_result_frame::write(outcome, &mut output).and_then(|()| output.flush());
+        return if status.is_ok() { 0 } else { 126 };
+    }
+    let written = stdout
+        .write_all(&outcome.stdout)
+        .and_then(|()| std::io::stderr().write_all(&outcome.stderr));
+    // Standalone shell compatibility only; project callers use the frame
+    // to get the full guest result independently of the management code.
+    if written.is_ok() {
+        outcome.exit_code.min(125)
+    } else {
+        126
     }
 }
 
@@ -5551,7 +6413,7 @@ fn sha256_hex(input: &[u8]) -> String {
 }
 
 /// A spawn attempt id: 32 lowercase hex digits of the minting timestamp.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(all(unix, test))]
 fn mint_attempt_id(nanos: u128) -> String {
     format!("{nanos:032x}")
 }
@@ -5587,6 +6449,99 @@ mod tests {
     // Test-only module: fail-fast unwrap/panic keeps a broken fixture
     // loud. Scoped test allowance sanctioned by the r11-s3 brief.
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    /// A minimal Linux host may have no id binary. Refuse child execs in
+    /// this disposable test thread so the owner check cannot shell out,
+    /// even on a developer machine where /usr/bin/id exists.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_state_root_checks_native_identity_without_exec() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("vmicro-uid-{}-{unique}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let checked_root = root.clone();
+        let checked = std::thread::spawn(move || {
+            deny_exec_in_test_thread();
+            assert!(super::validate_state_root(&checked_root, false).is_ok());
+            std::fs::set_permissions(&checked_root, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert!(
+                super::validate_state_root(&checked_root, false)
+                    .unwrap_err()
+                    .contains("private mode 0700")
+            );
+        })
+        .join();
+        std::fs::remove_dir(&root).unwrap();
+        checked.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn deny_exec_in_test_thread() {
+        // seccomp_data.nr is the first u32 in the kernel seccomp data ABI.
+        let load_nr = u16::try_from(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS).unwrap();
+        let jump_eq = u16::try_from(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K).unwrap();
+        let return_code = u16::try_from(libc::BPF_RET | libc::BPF_K).unwrap();
+        let instruction = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+        let mut filter = [
+            instruction(load_nr, 0, 0, 0),
+            instruction(jump_eq, 1, 0, u32::try_from(libc::SYS_execve).unwrap()),
+            instruction(jump_eq, 0, 1, u32::try_from(libc::SYS_execveat).unwrap()),
+            instruction(
+                return_code,
+                0,
+                0,
+                libc::SECCOMP_RET_ERRNO | u32::try_from(libc::EPERM).unwrap(),
+            ),
+            instruction(return_code, 0, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: u16::try_from(filter.len()).unwrap(),
+            filter: filter.as_mut_ptr(),
+        };
+        // SAFETY: fixed integer prctl operands, then a live valid BPF program
+        // copied by the kernel. The irreversible filter affects only this
+        // disposable test thread and its children, never the test process.
+        assert_eq!(
+            unsafe {
+                libc::prctl(
+                    libc::PR_SET_NO_NEW_PRIVS,
+                    1 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::c_ulong::from(libc::SECCOMP_MODE_FILTER),
+                    &raw const program,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            std::process::Command::new("/proc/self/exe")
+                .arg("--help")
+                .status()
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM),
+        );
+    }
+
     #[cfg(unix)]
     #[cfg(unix)]
     #[test]
@@ -5718,6 +6673,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     use super::signal_after_recheck;
     // The stop-writer tests hold the same lifecycle lock the stop command
     // holds; finish_confirmed_dead is unix-only, and the D3 regression
@@ -5727,13 +6683,17 @@ mod tests {
     #[cfg(unix)]
     use super::lock_instance_lifecycle;
     use super::{
-        Config, ForwardSpec, Instance, ResolvedPaths, Sha256State, SpawnInput,
-        firecracker_helper_capability_fields, forwarded_cmdline, helper_capability_fields,
-        hyperv_powershell, jail_short_id, resolve_spawn_spec, sha256_hex, stopped_state_for_record,
-        validate_forwards, version_line, write_stop_receipt,
+        Config, ForwardSpec, HELPER_PROBE_ATTEMPTS, HELPER_PROBE_DEADLINE,
+        HELPER_PROBE_RETRY_BACKOFF, Instance, ResolvedPaths, Sha256State, SpawnInput,
+        forwarded_cmdline, helper_capability_fields, hyperv_powershell, jail_short_id,
+        resolve_spawn_spec, sha256_hex, stopped_state_for_record, validate_forwards, version_line,
+        write_stop_receipt,
     };
     #[cfg(unix)]
-    use super::{manifest_matches_attempt, mint_attempt_id};
+    use super::{
+        helper_probe_refusal_diagnostic, helper_probe_unavailable, manifest_matches_attempt,
+        mint_attempt_id, probe_helper_capabilities_bounded,
+    };
 
     /// A gone pid is a confirmed stop only for records whose identity can
     /// be re-derived: pre-D1 Firecracker records (jailer launcher pid, no
@@ -6257,36 +7217,19 @@ mod tests {
         }));
     }
 
-    /// F5: the Firecracker provider answers for its own helpers — the
-    /// pure table never consults a VZ helper and always carries intent.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn firecracker_provider_capabilities_table_answers_from_launch_facts() {
-        let full = firecracker_helper_capability_fields(true, true, true);
+    fn firecracker_host_witness_unavailable_refuses_every_runtime_capability() {
+        let host = super::linux_capabilities(Err("missing exact tool or kernel witness".into()));
+        assert_eq!(host["firecracker_host"]["status"], "unavailable");
+        assert_eq!(host["delegated_spawn"], false);
+        assert_eq!(host["project_flush"], false);
+        assert_eq!(host["managed_firecracker_lifecycle_v2"], false);
         assert_eq!(
-            full,
-            serde_json::json!({
-                "process_identity": true, "disk_id": true, "intent": true
-            })
-        );
-        // disk_id needs BOTH the launch tools and readable kvm.
-        assert_eq!(
-            firecracker_helper_capability_fields(true, true, false)["disk_id"],
-            false
-        );
-        assert_eq!(
-            firecracker_helper_capability_fields(true, false, true)["disk_id"],
-            false
-        );
-        // identity alone fails closed without the proc files.
-        assert_eq!(
-            firecracker_helper_capability_fields(false, true, true)["process_identity"],
-            false
-        );
-        // intent is provider-native evidence, never a helper negotiation.
-        assert_eq!(
-            firecracker_helper_capability_fields(false, false, false)["intent"],
+            host["managed_firecracker_lifecycle_implementation_v2"],
             true
         );
+        assert_eq!(host["helpers"], helper_probe_unavailable());
     }
 
     #[test]
@@ -6318,6 +7261,149 @@ mod tests {
                 "process_identity": false, "disk_id": false, "intent": false
             })
         );
+    }
+
+    /// A throwaway fake `capabilities` helper: the probe execs the file and
+    /// reads its stdout, so a POSIX shell script is enough to inject the
+    /// timing. Each test gets its own directory keyed by the test name.
+    #[cfg(unix)]
+    fn fake_probe_helper(test_name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("vmicro-probe-{}-{test_name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let helper = root.join("helper.sh");
+        std::fs::write(&helper, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        helper
+    }
+
+    /// The production warm-up/retry budget stays bounded and small: three
+    /// attempts at the 2 s deadline with two 200 ms backoffs, a 6.4 s worst
+    /// case — never an unbounded retry loop.
+    #[test]
+    fn probe_warmup_budget_stays_bounded() {
+        assert_eq!(HELPER_PROBE_ATTEMPTS, 3);
+        assert_eq!(HELPER_PROBE_DEADLINE, std::time::Duration::from_secs(2));
+        assert_eq!(
+            HELPER_PROBE_RETRY_BACKOFF,
+            std::time::Duration::from_millis(200)
+        );
+        let worst_case = HELPER_PROBE_DEADLINE * HELPER_PROBE_ATTEMPTS
+            + HELPER_PROBE_RETRY_BACKOFF * (HELPER_PROBE_ATTEMPTS - 1);
+        assert_eq!(worst_case, std::time::Duration::from_millis(6400));
+    }
+
+    /// Branch (a) of the r22-macos finding: the first-exec probe misses the
+    /// deadline (the fresh-install warm-up case) and a retry then succeeds —
+    /// the capability is accepted, never refused. The fake helper marks its
+    /// own cold run beside its script; the retry count stays at least 2 (one
+    /// missed deadline) and the budget is never exhausted even when a loaded
+    /// host slows the warm exec once more.
+    #[cfg(unix)]
+    #[test]
+    fn probe_timeout_once_then_succeed_is_accepted() {
+        let helper = fake_probe_helper(
+            "timeout-once",
+            "c=\"$(dirname \"$0\")/warmup.count\"\nif [ -f \"$c\" ]; then\n  printf '%s\\n' '{\"schema_version\":1,\"owner_generation\":true,\"process_identity\":true,\"disk_id\":true,\"intent\":true}'\nelse\n  : > \"$c\"\n  exec sleep 30\nfi",
+        );
+        let outcome = probe_helper_capabilities_bounded(
+            &helper,
+            3,
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(20),
+        );
+        assert_eq!(
+            outcome.capabilities,
+            serde_json::json!({
+                "process_identity": true, "disk_id": true, "intent": true
+            })
+        );
+        assert!(
+            outcome.attempts >= 2,
+            "a deadline miss must precede acceptance"
+        );
+        assert!(!outcome.exhausted_deadlines);
+        let _ = std::fs::remove_dir_all(helper.parent().unwrap());
+    }
+
+    /// Branch (b): every attempt misses the deadline, so the probe returns
+    /// the same typed all-false refusal as before, exhausted after the full
+    /// attempt budget, and the refusal diagnostic names the attempt count.
+    #[cfg(unix)]
+    #[test]
+    fn probe_always_timeout_refuses_with_attempt_count() {
+        let helper = fake_probe_helper("always-timeout", "exec sleep 30");
+        let outcome = probe_helper_capabilities_bounded(
+            &helper,
+            HELPER_PROBE_ATTEMPTS,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_millis(20),
+        );
+        assert_eq!(outcome.capabilities, helper_probe_unavailable());
+        assert_eq!(outcome.attempts, HELPER_PROBE_ATTEMPTS);
+        assert!(outcome.exhausted_deadlines);
+        let diagnostic = helper_probe_refusal_diagnostic(outcome.attempts);
+        assert!(
+            diagnostic.contains("timed out after 3 attempt(s)"),
+            "diagnostic must name the attempt count: {diagnostic}"
+        );
+        let _ = std::fs::remove_dir_all(helper.parent().unwrap());
+    }
+
+    /// A definitive negative is final: the helper ran and failed the
+    /// signature/capability check, so the refusal happens on attempt 1 and
+    /// no retry can turn it into an acceptance. The production deadline is
+    /// used because an instantly-exiting helper answers within it; the
+    /// assertion pins the no-retry semantics, not fixture timing.
+    #[cfg(unix)]
+    #[test]
+    fn probe_definitive_negative_is_never_retried() {
+        let helper = fake_probe_helper("definitive-negative", "exit 3");
+        let outcome = probe_helper_capabilities_bounded(
+            &helper,
+            HELPER_PROBE_ATTEMPTS,
+            HELPER_PROBE_DEADLINE,
+            HELPER_PROBE_RETRY_BACKOFF,
+        );
+        assert_eq!(outcome.capabilities, helper_probe_unavailable());
+        assert_eq!(outcome.attempts, 1);
+        assert!(!outcome.exhausted_deadlines);
+        let _ = std::fs::remove_dir_all(helper.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_deadline_includes_eof_after_direct_child_exits() {
+        let helper = fake_probe_helper("late-eof", "(sleep 1) & exit 0");
+        let started = std::time::Instant::now();
+        let outcome = probe_helper_capabilities_bounded(
+            &helper,
+            1,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::ZERO,
+        );
+        assert!(outcome.exhausted_deadlines);
+        assert_eq!(outcome.capabilities, helper_probe_unavailable());
+        assert!(started.elapsed() < std::time::Duration::from_millis(800));
+        std::fs::remove_dir_all(helper.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_output_larger_than_cap_is_not_parsed_or_retried() {
+        let helper = fake_probe_helper("oversized", "head -c 65536 /dev/zero");
+        let outcome = probe_helper_capabilities_bounded(
+            &helper,
+            3,
+            HELPER_PROBE_DEADLINE,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(outcome.attempts, 1);
+        assert!(!outcome.exhausted_deadlines);
+        assert_eq!(outcome.capabilities, helper_probe_unavailable());
+        std::fs::remove_dir_all(helper.parent().unwrap()).unwrap();
     }
 
     /// The Hyper-V PowerShell executable is resolved from the

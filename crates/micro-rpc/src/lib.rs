@@ -42,6 +42,8 @@
 
 pub mod dial;
 pub mod framing;
+pub mod guest_logs;
+pub mod shutdown;
 pub mod stats;
 
 #[cfg(unix)]
@@ -50,10 +52,14 @@ pub mod unix;
 pub use dial::{ByteStream, ByteStreamDialer, DialerKind};
 pub use framing::{
     ExecOutcome, MAX_FRAME_BYTES, MAX_TRANSFER_BLOB_BYTES, OP_CANCEL, OP_COPY_IN, OP_ERROR,
-    OP_EXEC, OP_EXEC2, OP_EXPORT_DIFF, OP_FEATURE_CANCEL, OP_FEATURE_EXEC2, OP_FEATURE_STREAM,
-    OP_FEATURE_V2, OP_PING, OP_STREAM, PROTOCOL_VERSION, TransferEntry,
+    OP_EXEC, OP_EXEC_RESULT, OP_EXEC2, OP_EXPORT_DIFF, OP_FEATURE_CANCEL, OP_FEATURE_EXEC_RESULT,
+    OP_FEATURE_EXEC2, OP_FEATURE_STREAM, OP_FEATURE_V2, OP_PING, OP_STREAM, PROTOCOL_VERSION,
+    TransferEntry,
 };
 pub use framing::{OP_FEATURE_FLUSH_ROOT, OP_FEATURE_FLUSH_WORKSPACE, OP_FLUSH_ROOT};
+pub use shutdown::{
+    GuestShutdownAck, ShutdownError, ShutdownRequest, shutdown_guest, shutdown_guest_checked,
+};
 #[cfg(unix)]
 pub use unix::UnixSocketDialer;
 
@@ -220,6 +226,12 @@ fn flush_filesystems_on_stream<S: ByteStream>(
 #[derive(Debug)]
 pub struct SerialRpcClient<D: ByteStreamDialer> {
     dialer: D,
+}
+
+#[derive(Clone, Copy)]
+struct ExecTiming {
+    deadline: SystemTime,
+    budget: Duration,
 }
 
 impl<D: ByteStreamDialer> SerialRpcClient<D> {
@@ -442,18 +454,45 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
         deadline: SystemTime,
         budget: Duration,
     ) -> Result<ExecOutcome> {
+        self.deadline_exec(argv, stdin, ExecTiming { deadline, budget }, OP_EXEC2)
+    }
+
+    /// Run `EXEC_RESULT` on a peer that advertises its feature. A signal is
+    /// distinct from a normal exit (for example, exit 143 vs SIGTERM).
+    ///
+    /// # Errors
+    /// Returns an error for an invalid request or an unconfirmed reply.
+    pub fn exec_result(
+        &self,
+        argv: &[OsString],
+        stdin: Option<&[u8]>,
+        deadline: SystemTime,
+        budget: Duration,
+    ) -> Result<ExecOutcome> {
+        self.deadline_exec(argv, stdin, ExecTiming { deadline, budget }, OP_EXEC_RESULT)
+    }
+
+    fn deadline_exec(
+        &self,
+        argv: &[OsString],
+        stdin: Option<&[u8]>,
+        timing: ExecTiming,
+        opcode: u8,
+    ) -> Result<ExecOutcome> {
         if argv.is_empty() {
             bail!("guest command argv must not be empty");
         }
-        let deadline_ms: u64 = deadline
+        let deadline_ms: u64 = timing
+            .deadline
             .duration_since(UNIX_EPOCH)
             .map_err(|_| anyhow!("EXEC2 deadline predates Unix epoch"))?
             .as_millis()
             .try_into()
             .map_err(|_| anyhow!("EXEC2 deadline is out of range"))?;
-        let request = framing::build_exec2_request(argv, stdin.unwrap_or(&[]), deadline_ms)?;
+        let mut request = framing::build_exec2_request(argv, stdin.unwrap_or(&[]), deadline_ms)?;
+        request[0] = opcode;
         let host_deadline = deadline_after(
-            budget.min(Duration::from_hours(24)),
+            timing.budget.min(Duration::from_hours(24)),
             "serial RPC timeout is out of range",
         )?;
         let mut stream = self.dialer.dial(host_deadline)?;
@@ -463,17 +502,21 @@ impl<D: ByteStreamDialer> SerialRpcClient<D> {
                 .context("malformed serial RPC ERROR reply")?;
             bail!("serial RPC relay reported an error: {message}");
         }
-        if response.first() != Some(&OP_EXEC2) {
-            bail!("unexpected serial RPC reply opcode for EXEC2");
+        if response.first() != Some(&opcode) {
+            bail!("unexpected serial RPC reply opcode for deadline-bearing EXEC");
         }
-        response[0] = OP_EXEC;
         let limits = ExecLimits {
             timeout: Duration::from_hours(24),
             max_stdin_bytes: MAX_FRAME_BYTES,
             max_stdout_bytes: MAX_FRAME_BYTES,
             max_stderr_bytes: MAX_FRAME_BYTES,
         };
-        framing::parse_exec_reply(&response, &limits)
+        if opcode == OP_EXEC_RESULT {
+            framing::parse_exec_result_reply(&response, &limits)
+        } else {
+            response[0] = OP_EXEC;
+            framing::parse_exec_reply(&response, &limits)
+        }
     }
 
     /// Cancel an active process group and validate the echoed-id acknowledgement.
@@ -556,3 +599,6 @@ fn deadline_after(budget: Duration, message: &'static str) -> Result<Instant> {
         .checked_add(budget)
         .ok_or_else(|| anyhow!(message))
 }
+
+/// Experimental authenticated-route extension (not advertised).
+pub mod route;

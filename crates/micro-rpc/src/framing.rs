@@ -39,6 +39,8 @@ pub const OP_STREAM: u8 = b'S';
 pub const OP_CANCEL: u8 = b'X';
 /// EXEC request with an absolute guest deadline in Unix milliseconds.
 pub const OP_EXEC2: u8 = b'e';
+/// Deadline-bearing EXEC request with a typed terminal outcome.
+pub const OP_EXEC_RESULT: u8 = b'r';
 /// Copy regular file entries into the guest workspace.
 pub const OP_COPY_IN: u8 = b'I';
 /// Return the guest workspace snapshot.
@@ -62,6 +64,8 @@ pub const OP_FEATURE_EXEC2: u8 = 0x08;
 pub const OP_FEATURE_FLUSH_ROOT: u8 = 0x20;
 /// The `FLUSH_ROOT` acknowledgement also covers the writable guest workspace.
 pub const OP_FEATURE_FLUSH_WORKSPACE: u8 = 0x40;
+/// Advertises the typed `EXEC_RESULT` operation.
+pub const OP_FEATURE_EXEC_RESULT: u8 = 0x80;
 /// Flush root filesystem; one-byte request and one-byte acknowledgement.
 pub const OP_FLUSH_ROOT: u8 = b'F';
 
@@ -75,6 +79,8 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub struct ExecOutcome {
     /// Guest process exit code, including relay signal conventions.
     pub exit_code: u8,
+    /// Exact guest signal, present only in a typed `EXEC_RESULT` reply.
+    pub signal: Option<u8>,
     /// Bytes captured from guest stdout.
     pub stdout: Vec<u8>,
     /// Bytes captured from guest stderr.
@@ -288,8 +294,20 @@ pub fn build_exec2_request(argv: &[OsString], input: &[u8], deadline_ms: u64) ->
 /// Returns an error when the payload exceeds the frame cap, the opcode is
 /// unexpected, the deadline bytes are missing, or the v1 body is invalid.
 pub fn parse_exec2_request(payload: &[u8]) -> Result<(u64, Vec<u8>)> {
+    parse_deadline_exec(payload, OP_EXEC2)
+}
+
+/// Validate an `EXEC_RESULT` request, returning its deadline and EXEC body.
+///
+/// # Errors
+/// Returns an error for invalid input, a missing deadline, or an invalid body.
+pub fn parse_exec_result_request(payload: &[u8]) -> Result<(u64, Vec<u8>)> {
+    parse_deadline_exec(payload, OP_EXEC_RESULT)
+}
+
+fn parse_deadline_exec(payload: &[u8], expected: u8) -> Result<(u64, Vec<u8>)> {
     ensure_payload_size(payload)?;
-    if payload.first() != Some(&OP_EXEC2) || payload.len() < 13 {
+    if payload.first() != Some(&expected) || payload.len() < 13 {
         bail!("malformed serial RPC EXEC2 request");
     }
     let split = payload.len() - 8;
@@ -493,6 +511,18 @@ pub(crate) fn read_frame_bounded<S: ByteStream>(
 /// stderr above the configured caps, or is truncated or carries trailing
 /// bytes.
 pub fn parse_exec_reply(response: &[u8], limits: &ExecLimits) -> Result<ExecOutcome> {
+    parse_exec_reply_for(response, limits, OP_EXEC)
+}
+
+/// Decode the terminal outcome of an `EXEC_RESULT` request.
+///
+/// # Errors
+/// Rejects malformed, oversized, or out-of-range terminal results.
+pub fn parse_exec_result_reply(response: &[u8], limits: &ExecLimits) -> Result<ExecOutcome> {
+    parse_exec_reply_for(response, limits, OP_EXEC_RESULT)
+}
+
+fn parse_exec_reply_for(response: &[u8], limits: &ExecLimits, expected: u8) -> Result<ExecOutcome> {
     let opcode = response
         .first()
         .copied()
@@ -501,13 +531,12 @@ pub fn parse_exec_reply(response: &[u8], limits: &ExecLimits) -> Result<ExecOutc
         let message = parse_error_reply(response)?;
         bail!("serial RPC relay reported an error: {message}");
     }
-    if opcode != OP_EXEC {
+    if opcode != expected {
         bail!("unexpected serial RPC reply opcode 0x{opcode:02X}");
     }
     let mut cursor = 1;
     let code = take_u32(response, &mut cursor)?;
-    let exit_code = u8::try_from(code)
-        .map_err(|_| anyhow!("serial RPC relay reported an out-of-range exit code {code}"))?;
+    let (exit_code, signal) = decode_exec_status(code, expected == OP_EXEC_RESULT)?;
     let stdout_length = take_u32(response, &mut cursor)? as usize;
     if stdout_length > limits.max_stdout_bytes {
         bail!(
@@ -532,9 +561,21 @@ pub fn parse_exec_reply(response: &[u8], limits: &ExecLimits) -> Result<ExecOutc
     }
     Ok(ExecOutcome {
         exit_code,
+        signal,
         stdout,
         stderr,
     })
+}
+
+fn decode_exec_status(status: u32, typed: bool) -> Result<(u8, Option<u8>)> {
+    if let Ok(code) = u8::try_from(status) {
+        return Ok((code, None));
+    }
+    if typed && (257..=383).contains(&status) {
+        let signal = u8::try_from(status - 256)?;
+        return Ok((128 + signal, Some(signal)));
+    }
+    bail!("serial RPC relay reported an out-of-range exit code {status}");
 }
 
 /// Parse an ERROR reply (`0x21` + u32 length + UTF-8 message).

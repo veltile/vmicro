@@ -55,9 +55,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
+source "$SCRIPT_DIR/rootfs-mountpoints.sh"
+source "$SCRIPT_DIR/rootfs-guest-tools.sh"
+require_fresh_rootfs_output "$OUTPUT_DIR" || die "fresh output directory required"
 mkdir -p "$OUTPUT_DIR" "$ROOTFS_MOUNT"
 VMAGENT_BIN="${VMAGENT_BIN:-}"
-REQUIRED_COMMANDS=(curl sha256sum truncate mkfs.ext4 mount umount tar od dd tr install readelf grep)
+REQUIRED_COMMANDS=(curl sha256sum truncate mkfs.ext4 mount umount tar od dd tr install readelf grep stat debugfs e2fsck find readlink)
 [[ -n "$KERNEL_BIN" ]] || REQUIRED_COMMANDS+=(gunzip)
 if [[ -z "$VMAGENT_BIN" ]]; then
     REQUIRED_COMMANDS+=(cargo rustc rustup uname)
@@ -67,7 +70,7 @@ for command in "${REQUIRED_COMMANDS[@]}"; do
 done
 (( EUID == 0 )) || die "run as root on Linux (loop mounts are required)"
 
-# --- vmagent: the image's only payload, exec'd by the kernel as PID 1 -------
+# --- vmagent: exec'd directly by the kernel as PID 1 -----------------------
 #
 # Preferred: a static musl build (prerequisite: `rustup target add
 # aarch64-unknown-linux-musl x86_64-unknown-linux-musl`). Fail-closed
@@ -136,18 +139,19 @@ mount -o loop "$ROOTFS_IMAGE" "$ROOTFS_MOUNT"
 MOUNTED=1
 tar -xzf "$WORK_DIR/minirootfs.tar.gz" -C "$ROOTFS_MOUNT"
 
-# No init script and no shell: the kernel execs /vmagent directly
-# (cmdline init=/vmagent). Retire busybox and every applet symlink so the
-# image ships exactly one executable payload. (No apk packages are needed:
-# the agent is a static binary, and the python relay is retired from the
-# image — it stays in the repository as the reference peer for tests.)
-find "$ROOTFS_MOUNT/bin" "$ROOTFS_MOUNT/sbin" "$ROOTFS_MOUNT/usr/bin" "$ROOTFS_MOUNT/usr/sbin" \
-    -maxdepth 1 \( -name 'busybox*' -o -lname '*busybox*' \) -delete 2>/dev/null || true
-rm -f "$ROOTFS_MOUNT/bin/busybox" "$ROOTFS_MOUNT/init"
+# The kernel still execs /vmagent directly. Retain the exact reviewed
+# BusyBox shell and minimal applet links for permitted guest Exec workloads.
+prepare_guest_tools "$ROOTFS_MOUNT" "$ARCH" || die "guest tool input verification failed"
+rm -f "$ROOTFS_MOUNT/init"
 install -m 0755 "$VMAGENT_BIN" "$ROOTFS_MOUNT/vmagent"
 
 umount "$ROOTFS_MOUNT"
 MOUNTED=0
+
+# The Firecracker root is read-only: PID 1 cannot create absent mountpoints.
+# Prepare and verify the new, unmounted ext4 image before committing its hash.
+prepare_rootfs_mountpoints "$ROOTFS_IMAGE" || die "rootfs mountpoint verification failed"
+verify_guest_tools "$ROOTFS_IMAGE" "$ARCH" "$WORK_DIR" || die "guest tool image verification failed"
 
 ROOTFS_SHA256="$(sha256sum "$ROOTFS_IMAGE" | cut -d ' ' -f 1)"
 cat > "$OUTPUT_DIR/manifest" <<EOF

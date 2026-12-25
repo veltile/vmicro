@@ -109,6 +109,7 @@ struct TerminalEvent: Codable, Equatable {
     var spawn_claim_id: String? = nil
     let flush_outcome: FlushOutcome
     var provider_state: ProviderState? = nil
+    var stop_control_claim_id: String? = nil
 }
 
 public enum StateStore {
@@ -272,6 +273,36 @@ public enum StateStore {
         return false
     }
 
+    /// A direct helper client must already have its own exact exit observation.
+    /// Never infer a terminal result from an absent marker or socket.
+    static func confirmAuthenticatedStop(name: String, record: InstanceRecord) throws {
+        guard let claim = record.spawn_claim_id else {
+            throw HelperError.runtime("exact stop-control claim is absent")
+        }
+        let root = stateRoot()
+        let url = try terminalURL(root: root, name: name, attemptID: record.attempt_id)
+        let event = try readTerminalEvent(at: url) { event, descriptor in
+            var file = stat()
+            guard fstat(descriptor, &file) == 0, file.st_uid == geteuid(),
+                  file.st_nlink == 1, file.st_mode & 0o077 == 0,
+                  event.schema == 1, event.name == name, event.generation == record.generation,
+                  event.attempt_id == record.attempt_id, event.spawn_claim_id == claim,
+                  event.stop_control_claim_id == claim, event.stop_reason == .requested,
+                  event.provider_state == .stopped, event.monotonic_ns > 0 else {
+                throw HelperError.runtime("authenticated provider terminal proof is unconfirmed")
+            }
+            try syncTerminalDescriptor(descriptor, subject: "payload")
+            try withTerminalDirectories(root: root, destination: url, creating: false) { directories in
+                for directory in directories.reversed() {
+                    try syncTerminalDirectory(directory.fd, directory: directory.url)
+                }
+            }
+        }
+        guard event != nil else {
+            throw HelperError.runtime("authenticated provider terminal proof is absent")
+        }
+    }
+
     /// Publish once before removing the marker/socket. A matching proof is
     /// idempotent but is synchronized again. Neither malformed evidence nor
     /// another attempt is replaced.
@@ -280,7 +311,9 @@ public enum StateStore {
         syncDirectory: (Int32, URL) throws -> Void = syncTerminalDirectory
     ) throws {
         guard event.schema == 1, event.monotonic_ns > 0,
-              (event.stop_reason == .requested) == (event.provider_state == .stopped) else {
+              (event.stop_reason == .requested) == (event.provider_state == .stopped),
+              event.stop_control_claim_id == nil ||
+                (event.provider_state == .stopped && event.stop_control_claim_id == event.spawn_claim_id) else {
             throw HelperError.runtime("invalid terminal proof")
         }
         let url = try terminalURL(root: root, name: event.name, attemptID: event.attempt_id)
@@ -291,7 +324,8 @@ public enum StateStore {
                     throw HelperError.runtime("terminal proof belongs to another attempt")
                 }
                 if event.provider_state != nil,
-                   proof.provider_state != event.provider_state || proof.stop_reason != event.stop_reason {
+                   proof.provider_state != event.provider_state || proof.stop_reason != event.stop_reason
+                    || proof.stop_control_claim_id != event.stop_control_claim_id {
                     throw HelperError.runtime("cannot upgrade older terminal proof to observed provider stop")
                 }
                 try syncTerminalDescriptor(fd, subject: "payload")
@@ -429,7 +463,8 @@ public enum StateStore {
     @discardableResult
     static func reserve(
         name: String, generation: String?, ownerRunID: String? = nil,
-        attemptID: String? = nil, diskID: String? = nil, resuming: Bool = false
+        attemptID: String? = nil, diskID: String? = nil, resuming: Bool = false,
+        resumeFromAttemptID: String? = nil
     ) throws -> SpawnReservation {
         try SpawnSpec.validateInstanceName(name)
         let root = stateRoot()
@@ -461,7 +496,8 @@ public enum StateStore {
                 throw HelperError.invalidSpec("resume requires the previous disk, a fresh attempt and its owner binding")
             }
             resolvedGeneration = try ResumeEvidence.generation(root: root, name: name, owner: ownerRunID,
-                expectedGeneration: generation, diskID: diskID, nextAttempt: attemptID, heldLock: lock)
+                expectedGeneration: generation, diskID: diskID, nextAttempt: attemptID,
+                previousAttempt: resumeFromAttemptID, heldLock: lock)
         } else {
             guard let generation else { throw HelperError.invalidSpec("create requires a generation") }
             resolvedGeneration = generation

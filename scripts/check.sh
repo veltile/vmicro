@@ -16,13 +16,14 @@ lint() {
 test_workspace() (
     log="$(mktemp "${TMPDIR:-/tmp}/vmicro-tests.XXXXXXXX")"
     trap 'rm -f -- "$log"' EXIT
-    cargo test --workspace --locked --all-targets --all-features --no-fail-fast 2>&1 | tee "$log"
+    cargo test --workspace --locked --all-targets --all-features --no-fail-fast -- --show-output 2>&1 | tee "$log"
     python3 -I scripts/check-test-inventory.py tests/inventory.txt < "$log"
     cargo test --workspace --locked --doc --all-features
 )
 
 docs() {
     RUSTDOCFLAGS="${RUSTDOCFLAGS:+$RUSTDOCFLAGS }-D warnings" cargo doc --no-deps --locked
+    python3 -I scripts/check-docs.py
 }
 
 strict_lint() {
