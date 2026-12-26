@@ -10,6 +10,7 @@
 #![allow(clippy::redundant_pub_crate)]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(not(target_os = "linux"))]
 pub(super) struct RunProof<'a> {
     pub name: &'a str,
     pub owner_run_id: Option<&'a str>,
@@ -19,6 +20,7 @@ pub(super) struct RunProof<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(not(target_os = "linux"))]
 pub(super) enum ProofVerdict {
     Valid,
     Missing,
@@ -38,6 +40,7 @@ pub(super) struct StopReceipt {
     pub schema: u8,
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(super) fn validate_run_proof(
     proof: &RunProof<'_>,
     record: Option<&crate::Instance>,
@@ -100,6 +103,7 @@ pub(super) fn validate_run_proof(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
+#[cfg(not(target_os = "linux"))]
 pub(super) enum LifecycleAction {
     Create,
     Resume,
@@ -107,12 +111,14 @@ pub(super) enum LifecycleAction {
     Purge,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(not(target_os = "linux"))]
 pub(super) enum LifecycleDecision {
     Proceed(LifecycleAction),
     Refuse(&'static str),
     Unknown(&'static str),
 }
 
+#[cfg(not(target_os = "linux"))]
 pub(super) const fn classify_lifecycle(
     action: LifecycleAction,
     record: bool,
