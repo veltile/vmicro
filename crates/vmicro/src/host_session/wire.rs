@@ -25,10 +25,12 @@ pub(super) fn decode_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
     }
     let mut out = [0; N];
     for (slot, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
-        let digit = |value| match value {
-            b'0'..=b'9' => Ok(value - b'0'),
-            b'a'..=b'f' => Ok(value - b'a' + 10),
-            _ => bail!("noncanonical hex"),
+        let digit = |value| -> Result<u8> {
+            match value {
+                b'0'..=b'9' => Ok(value - b'0'),
+                b'a'..=b'f' => Ok(value - b'a' + 10),
+                _ => bail!("noncanonical hex"),
+            }
         };
         *slot = digit(pair[0])? << 4 | digit(pair[1])?;
     }

@@ -2,7 +2,7 @@ name: Engine Linux ARM64 host session transport qualification
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-host-session-r1]
+    branches: [ci/qualification-linux-arm64-host-session-r2]
 
 permissions:
   contents: read
@@ -12,14 +12,14 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-host-session-r1' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-host-session-r2' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 55
     env:
-      BASE_SHA: aa4a4ab4ef0240794afd0e742170ca218a82a696
-      PRODUCT_TREE: 3cc57137afa446d1ab9aecc578603b8540e5be8d
+      BASE_SHA: ee8dbd40a285d97cde5aacdffa8b845ff259b91d
+      PRODUCT_TREE: b2443ff19478ff3035850bfeac25a52b9a1d0316
       TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
       RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
       LC_ALL: C
@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: |
           test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = \
-            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-host-session-r1:1"
+            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-host-session-r2:1"
           python3 -I -c 'import json, os; event=json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")); assert event["created"] is True and event["deleted"] is False and event["forced"] is False; assert event["before"] == "0"*40 and event["after"] == os.environ["GITHUB_SHA"] and event["ref"] == os.environ["GITHUB_REF"] and event["repository"]["id"] == 1494298072 and event["repository"]["full_name"] == "veltile/vmicro"'
           test "$(uname -s):$(uname -m)" = Linux:aarch64
           test "$(id -u)" -ne 0
@@ -124,7 +124,7 @@ jobs:
           # unregistered or below-floor logs are failures, never a test pass.
           capture inventory 2m python3 -I scripts/check-test-inventory.py tests/inventory.txt < "$logs/test.txt"
           capture target-counts 2m python3 -I -c 'import json, pathlib, runpy, sys; p=runpy.run_path("scripts/check-test-inventory.py"); blocks, errors=p["parse_log"](pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")); print(json.dumps({"counts": blocks, "parse_errors":errors}, sort_keys=True, indent=2)); sys.exit(bool(errors))' "$logs/test.txt"
-          # Require all seven new tests by exact qualified name as successful
+          # Require all eight new tests by exact qualified name as successful
           # Rust harness lines; separate from unmodified inventory floors.
           printf '%s\n' 'test host_session::native::exact_reply_eof_accepts_half_close_without_closing_the_held_stream ... ok' 'test host_session::native::exact_reply_eof_rejects_trailing_byte_and_unsolicited_rights ... ok' 'test host_session::native::exact_reply_eof_requires_bounded_terminal_frame ... ok' 'test host_session::native::unsolicited_rights_are_not_adopted_by_reply_reader ... ok' 'test host_session::tests::p2_preparation_binds_canonical_exact_spawn_map_without_provider ... ok' 'test host_session::tests::p2_preparation_held_initial_scope_refuses_existing_slot_without_effect ... ok' 'test host_session::wire::identical_p2_wire_golden_and_strict_hold_only ... ok' 'test host_session::wire::tests::strict_hex_and_canonical_requests ... ok' > "$logs/transport-test-names.txt"
           capture transport-regressions 2m bash -ec '
@@ -182,7 +182,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-host-session-r1
+          name: linux-arm64-host-session-r2
           path: ${{ runner.temp }}/native-proof
           if-no-files-found: warn
           retention-days: 7

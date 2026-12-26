@@ -9,7 +9,7 @@ use std::{
     io::{self, Read as _, Write as _},
     mem::MaybeUninit,
     os::{
-        fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+        fd::{AsRawFd, FromRawFd as _, OwnedFd},
         unix::{fs::MetadataExt as _, net::UnixStream},
     },
     time::{Duration, Instant},

@@ -237,7 +237,6 @@ mod tests {
         let fixture = Fixture::new()?;
         let state = fixture.0.join("state");
         let paths = ResolvedPaths {
-            config_path: fixture.0.join("vmicro.toml"),
             config: crate::Config::default(),
             state_dir: state.clone(),
         };
