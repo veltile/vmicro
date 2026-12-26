@@ -542,20 +542,69 @@ fn a_contended_scope_open_retries_within_the_budget_then_acquires() {
     let acquisition = std::thread::spawn(move || {
         entered.send(()).unwrap();
         let started = Instant::now();
-        LockedPurgeJournal::lock(&root, NAME).map(|journal| (journal, started.elapsed()))
+        let journal =
+            LockedPurgeJournal::lock(&root, NAME).map(|journal| (journal, started.elapsed()));
+        // A fresh thread observes exactly this acquisition's attempt count.
+        let attempts = scope_flock_attempts_entered();
+        (journal, attempts)
     });
     entered_ack
         .recv()
         .expect("the contended acquisition thread must enter");
     std::thread::sleep(hold);
     drop(holder);
-    let (journal, elapsed) = acquisition.join().expect("join").expect("acquire");
+    let (journal, attempts) = acquisition.join().expect("join");
+    let (journal, elapsed) = journal.expect("acquire");
     drop(journal);
     // Success is only reachable on a retried attempt: every attempt before
     // the release failed, and the holder outlived at least one backoff.
     assert!(
         elapsed >= hold,
         "acquired after {elapsed:?}; the holder was kept for {hold:?}"
+    );
+    // The elapsed lower bound alone could be met by a late-scheduled single
+    // attempt, so pin the retry itself: the acquisition must have entered at
+    // least two attempts.
+    assert!(
+        attempts >= 2,
+        "only {attempts} attempt(s) entered; the retry was not observed"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the bounded budget must stay sub-second-paced, took {elapsed:?}"
+    );
+}
+
+/// A holder that never releases must consume the whole bounded budget: every
+/// attempt makes its `LOCK_NB` flock call, each failed attempt sleeps one
+/// backoff, and only then does the holder's own `WouldBlock` propagate — the
+/// budget is actually spent before the fail-closed refusal, never skipped.
+#[test]
+fn a_holder_that_never_releases_exhausts_the_budget() {
+    let fixture = Fixture::new();
+    let holder = crate::lock_instance_lifecycle(&fixture.root, NAME).unwrap();
+    let worst_case = SCOPE_FLOCK_RETRY_BACKOFF * (SCOPE_FLOCK_ATTEMPTS - 1);
+    reset_scope_flock_attempts();
+    let started = Instant::now();
+    let error = match LockedPurgeJournal::lock(&fixture.root, NAME) {
+        Ok(_) => panic!("a holder that never releases must not be acquired"),
+        Err(error) => error,
+    };
+    let elapsed = started.elapsed();
+    drop(holder);
+    assert_eq!(
+        error.kind(),
+        io::ErrorKind::WouldBlock,
+        "an exhausted budget must propagate the holder's own WouldBlock"
+    );
+    assert_eq!(
+        scope_flock_attempts_entered(),
+        u64::from(SCOPE_FLOCK_ATTEMPTS),
+        "exhaustion must enter every attempt, not leave the budget unspent"
+    );
+    assert!(
+        elapsed >= worst_case,
+        "refused after {elapsed:?}; the budget ({worst_case:?}) was not consumed"
     );
     assert!(
         elapsed < Duration::from_secs(2),
