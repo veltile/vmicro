@@ -1,5 +1,5 @@
 //! Linux P2 protected root endpoint. Administrator/root is the trust
-//! boundary: no cross-UID /proc/<broker>/exe measurement is claimed here.
+//! boundary: no cross-UID `/proc/<broker>/exe` measurement is claimed here.
 //! No provider admission is obtainable from this transport.
 #![allow(dead_code, reason = "Private non-authorizing P2 client not wired")]
 use serde::Deserialize;
