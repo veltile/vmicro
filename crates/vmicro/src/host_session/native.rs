@@ -647,7 +647,7 @@ fn send_rights_header(
         return Err(hold());
     }
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = space.try_into().map_err(io::Error::other)?;
+    msg.msg_controllen = space;
     // SAFETY: aligned control memory sized for 3 rights.
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
@@ -659,10 +659,12 @@ fn send_rights_header(
         (*cmsg).cmsg_len = libc::CMSG_LEN(length)
             .try_into()
             .map_err(io::Error::other)?;
+        // Copy the exact native descriptor bytes without imposing typed
+        // alignment on the ancillary payload returned by CMSG_DATA.
         std::ptr::copy_nonoverlapping(
-            rights.as_ptr(),
-            libc::CMSG_DATA(cmsg).cast::<libc::c_int>(),
-            3,
+            rights.as_ptr().cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            size_of_val(&rights),
         );
     }
     // SAFETY: initializes one ancillary rights bundle attached to first header bytes.

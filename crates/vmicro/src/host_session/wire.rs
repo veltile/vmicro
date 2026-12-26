@@ -24,7 +24,7 @@ pub(super) fn decode_hex<const N: usize>(text: &str) -> Result<[u8; N]> {
         bail!("invalid fixed-width hex");
     }
     let mut out = [0; N];
-    for (slot, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+    for (slot, pair) in out.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
         let digit = |value| -> Result<u8> {
             match value {
                 b'0'..=b'9' => Ok(value - b'0'),
@@ -369,11 +369,11 @@ pub(super) fn exact_spawn(
     image: &Path,
 ) -> Result<[u8; 32]> {
     proposal.validate()?;
-    if encoded.is_empty() || encoded.len() > MAX_SPAWN * 2 || encoded.len() % 2 != 0 {
+    if encoded.is_empty() || encoded.len() > MAX_SPAWN * 2 || !encoded.len().is_multiple_of(2) {
         bail!("invalid exact spawn byte extent");
     }
     let mut bytes = Vec::with_capacity(encoded.len() / 2);
-    for pair in encoded.as_bytes().chunks_exact(2) {
+    for pair in encoded.as_bytes().as_chunks::<2>().0 {
         bytes.push(decode_hex::<1>(std::str::from_utf8(pair).map_err(|e| e.to_string())?)?[0]);
     }
     let spawn: Spawn = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
