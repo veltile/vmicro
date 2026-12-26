@@ -2,7 +2,7 @@ name: Linux ARM64 L1 host kernel qualification
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-l1-kernel-r1]
+    branches: [ci/qualification-linux-arm64-l1-kernel-r2]
 
 permissions:
   actions: read
@@ -13,17 +13,17 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-l1-kernel-r1' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-l1-kernel-r2' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 75
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
     env:
-      BASE_SHA: 9ba8da4f7dc8f01215eababff3a62649eb312aec
-      BASE_TREE: 2a91e14a6ef4d1715dc5bc71ba9d62396efa1e7b
+      BASE_SHA: 746c3b1142e1e44acc9060a16603d75d0e03581a
+      BASE_TREE: 62deba06cf0e428c3df97d8be94c64c703ce2af2
       BASE_KERNEL_ARTIFACT: '16642989952'
       BASE_KERNEL_RUN: '49032605921'
       BASE_KERNEL_HEAD: ee189462195dde5894f83731371775737379378b
@@ -47,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-l1-kernel-r1:1"
+          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-l1-kernel-r2:1"
           python3 -I -c 'import json,os; e=json.load(open(os.environ["GITHUB_EVENT_PATH"])); assert e["created"] is True and e["deleted"] is False and e["forced"] is False; assert e["before"]=="0"*40 and e["after"]==os.environ["GITHUB_SHA"] and e["ref"]==os.environ["GITHUB_REF"] and e["repository"]["id"]==1494298072 and e["repository"]["full_name"]=="veltile/vmicro"'
           test "$(uname -s):$(uname -m)" = Linux:aarch64
           test "$(id -u)" -ne 0
@@ -56,7 +56,7 @@ jobs:
           test "$(git show -s --format=%P HEAD)" = "$BASE_SHA"
           test "$(git rev-parse "$BASE_SHA^{tree}")" = "$BASE_TREE"
           file=.github/workflows/qualification-linux-arm64-l1-kernel.yml
-          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t%s' "$file")"
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'M\t%s' "$file")"
           test -z "$(git status --porcelain --untracked-files=all)"
           for key in /etc/veltile-compute /var/lib/veltile /run/veltile/host-v3.sock; do
             [[ ! -e "$key" && ! -L "$key" ]]
@@ -69,6 +69,7 @@ jobs:
           [[ ! -e "$receipts" && ! -e "$scratch" ]]
           mkdir -m 700 "$receipts" "$scratch"
           printf 'commit %s\nparent %s\nproduct-tree %s\nrun %s\narchitecture %s\n' "$GITHUB_SHA" "$BASE_SHA" "$BASE_TREE" "$GITHUB_RUN_ID" "$(uname -s -m)" > "$receipts/source.txt"
+          printf 'prior failed run 52021639812\nprior receipt 17940548302 SHA256 f9e2677f19c84b8ff229ef25997c2fe23266b0d8d2e99a484b09a473cc27d244\n' > "$receipts/prior-failed-run.txt"
           {
             uname -srm
             id -u
@@ -80,12 +81,161 @@ jobs:
             test "$(aarch64-linux-gnu-gcc -dumpfullversion)" = 13.3.0
             aarch64-linux-gnu-gcc --version
             aarch64-linux-gnu-ld --version
-            pkg-config --exists libelf openssl
-          } 2>&1 | tee "$receipts/dependencies.txt"
-          # If runner prerequisites are missing, fail; never sudo/install a provider.
+            } 2>&1 | tee "$receipts/dependencies.txt"
+          # No privileged dependencies; the next step resolves only missing modules.
           timeout 5m rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal 2>&1 | tee "$receipts/rustup.txt"
           rustc "+$RUSTUP_TOOLCHAIN" -vV > "$receipts/rustc.txt"
           grep -Fx "commit-hash: $RUST_COMMIT" "$receipts/rustc.txt"
+      - name: Resolve only missing development modules from authenticated Ubuntu ARM64 APT indices
+        run: |
+          set -euo pipefail
+          umask 077
+          receipts="$RUNNER_TEMP/l1-kernel-receipts"
+          scratch="$RUNNER_TEMP/l1-kernel-build"
+          trap 'rc=$?; printf "rootless-deps %s\n" "$rc" > "$receipts/dependency-status.txt"' EXIT
+          missing=()
+          for module in libelf openssl; do
+            if pkg-config --print-errors --exists "$module" > "$receipts/pkg-$module-before.txt" 2>&1; then
+              printf '%s already-available\n' "$module" | tee -a "$receipts/pkg-status.txt"
+              pkg-config --modversion "$module" >> "$receipts/pkg-$module-before.txt"
+            else
+              printf '%s missing\n' "$module" | tee -a "$receipts/pkg-status.txt"
+              missing+=("$module")
+            fi
+          done
+          if (( ${#missing[@]} == 0 )); then exit 0; fi
+          # The runner has no root privileges. Use its installed Ubuntu
+          # archive trust root and a NEW private signed index directory only.
+          keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+          [[ -f "$keyring" && ! -L "$keyring" ]]
+          test "$(stat -c '%u' "$keyring")" = 0
+          mode=$(stat -c '%a' "$keyring")
+          (( (8#$mode & 022) == 0 ))
+          sha256sum "$keyring" > "$receipts/apt-trust-root.txt"
+          aptroot="$scratch/apt-root"
+          prefix="$scratch/dev-prefix"
+          mkdir -m 700 "$aptroot" "$prefix"
+          mkdir -m 700 "$aptroot/empty" "$aptroot/lists" "$aptroot/archives"
+          cat > "$aptroot/sources.list" <<'APT'
+          deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://ports.ubuntu.com/ubuntu-ports noble main
+          deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://ports.ubuntu.com/ubuntu-ports noble-updates main
+          deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://ports.ubuntu.com/ubuntu-ports noble-security main
+          APT
+          cat > "$aptroot/apt.conf" <<APT
+          Dir::Etc::sourcelist "$aptroot/sources.list";
+          Dir::Etc::sourceparts "$aptroot/empty";
+          Dir::Etc::parts "$aptroot/empty";
+          Dir::Etc::main "/dev/null";
+          Dir::State::lists "$aptroot/lists";
+          Dir::State::status "/var/lib/dpkg/status";
+          Dir::Cache "$aptroot";
+          Dir::Cache::archives "$aptroot/archives";
+          APT::Architecture "arm64";
+          APT::Architectures { "arm64"; };
+          APT::Sandbox::User "$(id -un)";
+          APT::Update::Error-Mode "any";
+          APT::Get::List-Cleanup "false";
+          APT::Get::AllowUnauthenticated "false";
+          Acquire::AllowInsecureRepositories "false";
+          Acquire::AllowDowngradeToInsecureRepositories "false";
+          Acquire::Check-Valid-Until "true";
+          Acquire::Languages "none";
+          Acquire::PDiffs "false";
+          Acquire::IndexTargets::deb::DEP-11::DefaultEnabled "false";
+          Debug::NoLocking "true";
+          APT
+          export APT_CONFIG="$aptroot/apt.conf"
+          cp "$aptroot/sources.list" "$receipts/apt-sources.txt"
+          cp "$aptroot/apt.conf" "$receipts/apt-config.txt"
+          timeout 8m apt-get update 2>&1 | tee "$receipts/apt-update.txt"
+          # Source authentication was required by apt. Preserve exact signed
+          # InRelease hashes and the selected package stanzas; no latest
+          # download, cache fallback or unverified URL is permitted.
+          find "$aptroot/lists" -maxdepth 1 -type f -name '*InRelease' -print0 | sort -z | xargs -0 -r sha256sum > "$receipts/apt-index-digests.txt"
+          test "$(wc -l < "$receipts/apt-index-digests.txt")" -eq 3
+          command -v gpgv
+          while read -r digest signed_index; do
+            printf "%s  %s\n" "$digest" "$signed_index" | sha256sum --check --strict
+            gpgv --keyring "$keyring" "$signed_index" 2>&1
+          done < "$receipts/apt-index-digests.txt" | tee "$receipts/apt-index-signatures.txt"
+          apt-get indextargets > "$receipts/apt-index-targets.txt"
+          cat > "$aptroot/verify-package.py" <<'PY'
+          import hashlib,json,pathlib,re,sys
+          mode,package,version,metadata,output=sys.argv[1:]
+          stanzas=[]
+          for raw in pathlib.Path(metadata).read_text().strip().split("\n\n"):
+              fields={}
+              for line in raw.splitlines():
+                  if not line or line[0].isspace():continue
+                  key,value=line.split(":",1);fields[key]=value.strip()
+              # Ignore dpkg status-only stanzas; require the authenticated
+              # Packages record with all archive fields.
+              if all(fields.get(k)==v for k,v in {"Package":package,"Version":version,"Architecture":"arm64"}.items()) and all(k in fields for k in ("Filename","SHA256","Size")):
+                  stanzas.append({k:fields[k] for k in ("Package","Version","Architecture","Filename","SHA256","Size")})
+          unique={json.dumps(r,sort_keys=True) for r in stanzas}
+          assert len(unique)==1, "missing/ambiguous exact authenticated candidate"
+          record=json.loads(unique.pop())
+          assert re.fullmatch(r"pool/main/[A-Za-z0-9_.+~/-]+\.deb",record["Filename"]) and ".." not in pathlib.PurePosixPath(record["Filename"]).parts
+          assert re.fullmatch(r"[a-f0-9]{64}",record["SHA256"]) and 0<int(record["Size"])<=64*1024*1024
+          if mode=="pin":
+              pathlib.Path(output).write_text(json.dumps(record,sort_keys=True)+"\n")
+          elif mode=="verify":
+              p=pathlib.Path(output);assert p.is_file() and not p.is_symlink() and p.stat().st_size==int(record["Size"])
+              sha=hashlib.sha256()
+              with p.open("rb") as fd:
+                  while chunk:=fd.read(1<<20):sha.update(chunk)
+              assert sha.hexdigest()==record["SHA256"],"deb hash differs from signed Packages record"
+              print(package,version,record["Size"],record["SHA256"],"verified")
+          else:raise ValueError("unknown verification mode")
+          PY
+          fetch_exact() {
+            local package="$1" version="$2" work="$aptroot/$1" meta="$receipts/apt-$1-stanza.txt"
+            local pin="$receipts/apt-$1-pin.json"
+            mkdir -m 700 "$work"
+            apt-cache show "$package=$version" > "$meta"
+            python3 -I "$aptroot/verify-package.py" pin "$package" "$version" "$meta" "$pin"
+            (
+              cd "$work"
+              timeout 4m apt-get download "$package=$version" 2>&1 | tee "$receipts/apt-$package-download.txt"
+              mapfile -d '' names < <(find "$work" -maxdepth 1 -type f -name '*.deb' -print0)
+              test "${#names[@]}" -eq 1
+              deb="${names[0]}"
+              python3 -I "$aptroot/verify-package.py" verify "$package" "$version" "$meta" "$deb" | tee "$receipts/apt-$package-verified.txt"
+              test "$(dpkg-deb -f "$deb" Package)" = "$package"
+              test "$(dpkg-deb -f "$deb" Version)" = "$version"
+              test "$(dpkg-deb -f "$deb" Architecture)" = arm64
+              # Data extraction ONLY: no package install, no scripts, no sudo.
+              dpkg-deb -x "$deb" "$prefix"
+            )
+          }
+          for module in "${missing[@]}"; do
+            case "$module" in
+              libelf) runtime=libelf1t64; development=libelf-dev ;;
+              openssl) runtime=libssl3t64; development=libssl-dev ;;
+              *) exit 1 ;;
+            esac
+            # Match the already installed runtime exactly; never silently
+            # select a newer candidate or replace a system library.
+            version=$(dpkg-query -W -f='${Version}' "$runtime")
+            test "$(dpkg-query -W -f='${Architecture}:${Status}' "$runtime")" = 'arm64:install ok installed'
+            printf '%s runtime %s version %s\n' "$module" "$runtime" "$version" | tee -a "$receipts/apt-installed-runtime.txt"
+            fetch_exact "$runtime" "$version"
+            fetch_exact "$development" "$version"
+          done
+          export PKG_CONFIG_PATH="$prefix/usr/lib/aarch64-linux-gnu/pkgconfig:$prefix/usr/share/pkgconfig"
+          export CPATH="$prefix/usr/include:$prefix/usr/include/aarch64-linux-gnu"
+          export LIBRARY_PATH="$prefix/usr/lib/aarch64-linux-gnu"
+          for module in libelf openssl; do
+            pkg-config --print-errors --exists "$module" 2>&1 | tee "$receipts/pkg-$module-after.txt"
+            pkg-config --modversion "$module" >> "$receipts/pkg-$module-after.txt"
+          done
+          # Prove private headers and linker search paths really work;
+          # compile/link an inert one-function program, never execute it.
+          printf '#include <libelf.h>\n#include <openssl/crypto.h>\nint main(void) { return elf_version(EV_CURRENT)==EV_NONE || OpenSSL_version_num()==0; }\n' > "$scratch/dev-link-check.c"
+          gcc "$scratch/dev-link-check.c" -o "$scratch/dev-link-check" $(pkg-config --cflags --libs libelf openssl) 2>&1 | tee "$receipts/dev-link-check.txt"
+          test -s "$scratch/dev-link-check"
+          printf 'PKG_CONFIG_PATH=%s\nCPATH=%s\nLIBRARY_PATH=%s\n' "$PKG_CONFIG_PATH" "$CPATH" "$LIBRARY_PATH" >> "$GITHUB_ENV"
+          echo 'PASS: missing dependencies resolved as exact signed-index rootless package data; no executable was launched' > "$receipts/dependency-outcome.txt"
       - name: Retrieve exact reviewed ARM baseline artifact and source tarball
         env:
           GH_TOKEN: ${{ github.token }}
@@ -266,7 +416,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-l1-kernel-r1
+          name: linux-arm64-l1-kernel-r2
           path: ${{ runner.temp }}/l1-kernel-artifact/
           include-hidden-files: true
           if-no-files-found: error
@@ -275,7 +425,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-l1-kernel-r1-receipts
+          name: linux-arm64-l1-kernel-r2-receipts
           path: ${{ runner.temp }}/l1-kernel-receipts/
           if-no-files-found: warn
           retention-days: 7
