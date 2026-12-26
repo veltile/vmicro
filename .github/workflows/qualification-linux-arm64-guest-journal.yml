@@ -2,7 +2,7 @@ name: Engine Linux ARM64 guest journal and host session qualification
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-journal-host-session-r3]
+    branches: [ci/qualification-linux-arm64-journal-host-session-r4]
 
 permissions:
   contents: read
@@ -12,14 +12,14 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-journal-host-session-r3' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-journal-host-session-r4' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 70
     env:
-      BASE_SHA: 148f8b98b08034d478384a25ce0d3046339c8acc
-      PRODUCT_TREE: d1e298095117b3591fe8c9ddb635838b0b020c96
+      BASE_SHA: 8702afbf1f05c966b2d2a175d91f910e1019a4be
+      PRODUCT_TREE: c74813bd7d95374b4d03f9e221cd85b4bb99dc3d
       TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
       RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
       LC_ALL: C
@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: |
           test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = \
-            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-journal-host-session-r3:1"
+            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-journal-host-session-r4:1"
           python3 -I -c 'import json, os; event=json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")); assert event["created"] is True and event["deleted"] is False and event["forced"] is False; assert event["before"] == "0"*40 and event["after"] == os.environ["GITHUB_SHA"] and event["ref"] == os.environ["GITHUB_REF"] and event["repository"]["id"] == 1494298072 and event["repository"]["full_name"] == "veltile/vmicro"'
           test "$(uname -s):$(uname -m)" = Linux:aarch64
           test "$(id -u)" -ne 0
@@ -124,8 +124,9 @@ jobs:
           # unregistered or below-floor logs are failures, never a test pass.
           capture inventory 2m python3 -I scripts/check-test-inventory.py tests/inventory.txt < "$logs/test.txt"
           capture target-counts 2m python3 -I -c 'import json, pathlib, runpy, sys; p=runpy.run_path("scripts/check-test-inventory.py"); blocks, errors=p["parse_log"](pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")); print(json.dumps({"counts": blocks, "parse_errors":errors}, sort_keys=True, indent=2)); sys.exit(bool(errors))' "$logs/test.txt"
-          # R2 had 560 passing outcomes and one warm-up fixture failure; retain
-          # all 561 R1 names, including 553 journal and 8 P2 outcomes.
+          # R3 native GNU run 51993710321 passed all 561 exact names and gates.
+          # Static MUSL run 51994439330 failed ancillary control length E0308.
+          # Requalify all 561 names after the portable ABI conversion; no provider.
           capture journal-regressions 2m python3 -I -c '
           import collections, hashlib, pathlib, re, runpy, sys
           p=runpy.run_path("scripts/check-test-inventory.py")
@@ -203,7 +204,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-journal-host-session-r3
+          name: linux-arm64-journal-host-session-r4
           path: ${{ runner.temp }}/native-proof
           if-no-files-found: warn
           retention-days: 7

@@ -642,12 +642,13 @@ fn send_rights_header(
     msg.msg_iovlen = 1;
     let length = u32::try_from(size_of_val(&rights)).map_err(io::Error::other)?;
     // SAFETY: CMSG computes lengths only.
-    let space = usize::try_from(unsafe { libc::CMSG_SPACE(length) }).map_err(io::Error::other)?;
+    let control_len = unsafe { libc::CMSG_SPACE(length) };
+    let space = usize::try_from(control_len).map_err(io::Error::other)?;
     if space > size_of_val(&control) {
         return Err(hold());
     }
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = space;
+    msg.msg_controllen = control_len.try_into().map_err(io::Error::other)?;
     // SAFETY: aligned control memory sized for 3 rights.
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
