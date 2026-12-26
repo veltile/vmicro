@@ -1125,4 +1125,120 @@ mod tests {
         assert!(receive(&stream, listener_frame(Stage::Receipt, nonce), cap)?.is_none());
         Ok(())
     }
+    #[test]
+    fn host_frame_v1_golden_corpus_matches_app_spec() -> io::Result<()> {
+        let corpus: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/host-frame-v1.json"))?;
+        for (name, stage) in [
+            ("hello", Stage::Hello),
+            ("records", Stage::Records),
+            ("receipt", Stage::Receipt),
+        ] {
+            let rendered = Frame {
+                stage,
+                nonce: [34; 32],
+                digest: [51; 32],
+            }
+            .bytes()?
+            .iter()
+            .fold(String::new(), |mut text, byte| {
+                use std::fmt::Write as _;
+                let _ = write!(text, "{byte:02x}");
+                text
+            });
+            assert_eq!(corpus[name], rendered);
+        }
+        Ok(())
+    }
+
+    fn direct_fixture_fd(name: &str) -> io::Result<RawFd> {
+        let fd: RawFd = std::env::var(name)
+            .map_err(io::Error::other)?
+            .parse()
+            .map_err(io::Error::other)?;
+        if fd < 3 {
+            return Err(hold("cross-app inherited fd outside private range"));
+        }
+        Ok(fd)
+    }
+
+    fn adopt_direct_fixture_fd(fd: RawFd) -> io::Result<OwnedFd> {
+        // SAFETY: The explicitly invoked test child has already rejected
+        // aliased operands. Restore CLOEXEC before adopting each exact fd.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags != 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(hold("cross-app inherited fd has wrong flags"));
+        }
+        // SAFETY: exact live, distinct inherited fixture fd, close-on-drop only.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn verify_fixture_no_unintended_fd() -> io::Result<()> {
+        let raw = std::env::var("VELTILE_TEST_ROUTE_REFUSED_FD").map_err(io::Error::other)?;
+        let (dev, ino) = raw
+            .split_once(':')
+            .ok_or_else(|| hold("fixture sentinel identity malformed"))?;
+        let expected = (
+            dev.parse::<u64>().map_err(io::Error::other)?,
+            ino.parse::<u64>().map_err(io::Error::other)?,
+        );
+        for leaf in fs::read_dir("/proc/self/fd")? {
+            let path = leaf?.path();
+            match fs::metadata(path) {
+                Ok(meta) if (meta.dev(), meta.ino()) == expected => {
+                    return Err(hold("unintended fixture descriptor survived exec"));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Only direct cross-executable vmcrate fixture invokes this test; no provider"]
+    fn cross_app_fixture_connect_listener() -> io::Result<()> {
+        let directory = direct_fixture_fd("VELTILE_TEST_ROUTE_DIRFD")?;
+        let parent = direct_fixture_fd("VELTILE_TEST_ROUTE_PARENT_PIDFD")?;
+        if directory == parent {
+            return Err(hold("cross-app inherited fds are aliased"));
+        }
+        let directory = File::from(adopt_direct_fixture_fd(directory)?);
+        let parent = adopt_direct_fixture_fd(parent)?;
+        checked_file(&directory, Kind::Directory)?;
+        verify_fixture_no_unintended_fd()?;
+        let local = format!("/proc/self/fd/{}/control.sock", directory.as_raw_fd());
+        let nonce = super::super::hex32(
+            &std::env::var("VELTILE_TEST_ROUTE_NONCE").map_err(io::Error::other)?,
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
+        let pin = std::env::var("VELTILE_TEST_ROUTE_PARENT_SHA").map_err(io::Error::other)?;
+        let expectation = std::env::var("VELTILE_TEST_ROUTE_RECORDS").map_err(io::Error::other)?;
+        if expectation.len() > 4096 {
+            return Err(hold("cross-app fixture record expectation exceeds bound"));
+        }
+        let expectation: ExpectedRecords = serde_json::from_str(&expectation)?;
+        // Fixture-only parent pin from the actual paired test program, never
+        // a production permit. Kernel PPID and PIDFS still must match.
+        // SAFETY: getppid has no arguments and reads current kernel parent.
+        let image = File::open(format!("/proc/{}/exe", unsafe { libc::getppid() }))?;
+        let stream = UnixStream::connect(local)?;
+        let cap = Instant::now() + Duration::from_secs(120);
+        crate::firecracker::verify_fixture_parent(&stream, &parent, &image, &pin, hash_executable)?;
+        send(&stream, listener_frame(Stage::Hello, nonce), None, cap)?;
+        let records = receive(&stream, listener_frame(Stage::Records, nonce), cap)?
+            .ok_or_else(|| hold("cross-app fixture records missing"))?;
+        crate::firecracker::verify_fixture_parent(&stream, &parent, &image, &pin, hash_executable)?;
+        records.verify_named(&expectation)?;
+        if identity(&directory)? != identity(&records.directory)? {
+            return Err(hold("cross-app fixture receives a different directory"));
+        }
+        send(&stream, listener_frame(Stage::Receipt, nonce), None, cap)?;
+        if receive(&stream, listener_frame(Stage::Receipt, nonce), cap)?.is_some() {
+            return Err(hold("cross-app fixture receipt carried rights"));
+        }
+        records.verify_named(&expectation)?;
+        Ok(())
+    }
 }

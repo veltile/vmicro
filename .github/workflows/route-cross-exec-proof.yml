@@ -1,0 +1,173 @@
+name: Cross-executable route transport proof
+on:
+  push:
+    branches: [ci/route-cross-exec-proof]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_BUILD_JOBS: '1'
+  CARGO_TERM_COLOR: never
+
+jobs:
+  native-quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Verify exact source and toolchain
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 proof
+          test "$(id -u)" -ne 0
+          test "$(uname -m)" = x86_64
+          git rev-parse HEAD HEAD^{tree} | tee proof/source.log
+          index=$(mktemp -d "$RUNNER_TEMP/route-cross-index.XXXXXX")/index
+          export GIT_INDEX_FILE="$index"
+          git read-tree HEAD
+          git update-index --force-remove .github/workflows/route-cross-exec-proof.yml
+          reviewed=$(git write-tree)
+          printf 'Reviewed product tree: %s\n' "$reviewed" | tee -a proof/source.log
+          test "$reviewed" = be08681603dd8c1123160cd67a3d7b5d626b54a9
+          unset GIT_INDEX_FILE
+          cargo --version | tee proof/toolchain.log
+          rustup show active-toolchain | tee -a proof/toolchain.log
+          test "$(cargo --version | cut -d' ' -f2)" = 1.100.1
+      - name: Prepare nonroot ext-family fixtures
+        run: |
+          set -euo pipefail
+          umask 077
+          for path in /etc/veltile-compute/host-v1.json "/etc/veltile-compute/$(id -u).json" /var/lib/veltile /run/veltile; do
+            if [[ -e "$path" || -L "$path" ]]; then
+              echo "HOLD: host authority namespace already exists" | tee proof/filesystem.log
+              exit 2
+            fi
+          done
+          unset TMPDIR
+          for base in /tmp /var/tmp; do
+            if [[ "$(stat -f -c %t "$base")" = ef53 ]]; then
+              TMPDIR=$(mktemp -d "$base/vtrx.XXXXXX")
+              break
+            fi
+          done
+          if [[ -z "${TMPDIR:-}" ]]; then
+            echo "NOT_RUN: short ext-family fixture unavailable" | tee proof/filesystem.log
+            exit 2
+          fi
+          test "$(stat -c %a "$TMPDIR")" = 700
+          test "$(stat -c %u "$TMPDIR")" = "$(id -u)"
+          printf 'TMPDIR=%s\n' "$TMPDIR" >> "$GITHUB_ENV"
+          stat -f -c %t "$TMPDIR" | tee proof/filesystem.log
+      - name: Fetch locked dependencies
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 8m cargo fetch --locked 2>&1 | tee proof/fetch.log
+      - name: Native tests and strict quality
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -euo pipefail
+          umask 077
+          status=0
+          run_check() {
+            local label="$1"; shift
+            if timeout --signal=TERM --kill-after=10s 12m "$@" 2>&1 | tee "proof/$label.log"; then
+              return 0
+            fi
+            status=1
+          }
+          single_test() {
+            local label="$1"; shift
+            run_check "$label" "$@"
+            if ! grep -Eq '^test result: ok\. 1 passed;' "proof/$label.log"; then
+              echo "HOLD: exact named test did not pass" | tee -a "proof/$label.log"
+              status=1
+            fi
+          }
+          run_check fmt ./scripts/check.sh --fmt
+          run_check lint ./scripts/check.sh --lint
+          run_check lint-audit ./scripts/check.sh --lint-audit
+          run_check workspace-tests ./scripts/check.sh --test
+          single_test frame-golden cargo test --offline --locked -p vmicro --bin vmicro firecracker_routes::host_channel::tests::host_frame_v1_golden_corpus_matches_app_spec -- --exact --test-threads=1
+          exit "$status"
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: route-cross-proof-${{ github.job }}
+          path: proof/
+          if-no-files-found: error
+          retention-days: 7
+  arm64-compile-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Verify exact source and toolchain
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -m 700 proof
+          test "$(id -u)" -ne 0
+          test "$(uname -m)" = x86_64
+          git rev-parse HEAD HEAD^{tree} | tee proof/source.log
+          index=$(mktemp -d "$RUNNER_TEMP/route-cross-index.XXXXXX")/index
+          export GIT_INDEX_FILE="$index"
+          git read-tree HEAD
+          git update-index --force-remove .github/workflows/route-cross-exec-proof.yml
+          reviewed=$(git write-tree)
+          printf 'Reviewed product tree: %s\n' "$reviewed" | tee -a proof/source.log
+          test "$reviewed" = be08681603dd8c1123160cd67a3d7b5d626b54a9
+          unset GIT_INDEX_FILE
+          cargo --version | tee proof/toolchain.log
+          rustup show active-toolchain | tee -a proof/toolchain.log
+          test "$(cargo --version | cut -d' ' -f2)" = 1.100.1
+      - name: Install pinned toolchain target only
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 5m rustup target add aarch64-unknown-linux-musl 2>&1 | tee proof/target.log
+      - name: Fetch locked dependencies
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=10s 8m cargo fetch --locked 2>&1 | tee proof/fetch.log
+      - name: ARM64 strict compile only
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          set -euo pipefail
+          status=0
+          run_check() {
+            local label="$1"; shift
+            if timeout --signal=TERM --kill-after=10s 12m "$@" 2>&1 | tee "proof/$label.log"; then
+              return 0
+            fi
+            status=1
+          }
+          single_test() {
+            local label="$1"; shift
+            run_check "$label" "$@"
+            if ! grep -Eq '^test result: ok\. 1 passed;' "proof/$label.log"; then
+              echo "HOLD: exact named test did not pass" | tee -a "proof/$label.log"
+              status=1
+            fi
+          }
+          run_check arm64-lint ./scripts/check.sh --lint-audit --target aarch64-unknown-linux-musl
+          exit "$status"
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: route-cross-proof-${{ github.job }}
+          path: proof/
+          if-no-files-found: error
+          retention-days: 7
