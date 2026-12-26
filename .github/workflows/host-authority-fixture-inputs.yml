@@ -1,0 +1,195 @@
+name: Host authority fixture inputs
+
+on:
+  push:
+    branches: ['ci/host-authority-p1-artifacts']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify ordinary unenrolled Linux scope
+        id: preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/host-authority-fixture-logs"
+          install -d -m 0700 "$logs"
+          {
+            test "$GITHUB_REF" = refs/heads/ci/host-authority-p1-artifacts
+            test "$GITHUB_EVENT_NAME" = push
+            git rev-parse HEAD HEAD^{tree}
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            test -z "$(git status --porcelain --untracked-files=all)"
+            # Verify the reviewed product tree independently of the two
+            # test-only workflows using a private temporary index, not the checkout.
+            review_index="$logs/review.index"
+            test ! -e "$review_index"
+            GIT_INDEX_FILE="$review_index" git read-tree HEAD
+            GIT_INDEX_FILE="$review_index" git update-index --force-remove -- .github/workflows/host-authority-containment.yml .github/workflows/host-authority-fixture-inputs.yml
+            reviewed_tree="$(GIT_INDEX_FILE="$review_index" git write-tree)"
+            rm "$review_index"
+            printf 'Reviewed product tree: %s\n' "$reviewed_tree"
+            test "$reviewed_tree" = d90830da140148602edecabee64796b6aeab705a
+            uname -s -m
+            test "$(id -u)" -ne 0
+            check_parent() {
+              local path="$1" mode
+              test -d "$path"
+              test ! -L "$path"
+              test "$(stat -c %u "$path")" = 0
+              mode="$(stat -c %a "$path")"
+              (( (8#$mode & 07022) == 0 ))
+              test -r "$path"
+              test -x "$path"
+              test ! -w "$path"
+              stat -c '%n uid=%u mode=%a' "$path"
+            }
+            for path in / /etc /var /var/lib /run; do
+              check_parent "$path"
+            done
+            if [[ -e /etc/veltile-compute || -L /etc/veltile-compute ]]; then
+              check_parent /etc/veltile-compute
+            fi
+            for path in /etc/veltile-compute/host-v1.json "/etc/veltile-compute/$(id -u).json" /var/lib/veltile /run/veltile; do
+              if [[ -e "$path" || -L "$path" ]]; then
+                echo "Host authority namespace already present; refusing CI fixture"
+                exit 2
+              fi
+            done
+            test_tmp=""
+            for candidate in /tmp /var/tmp; do
+              if [[ "$(findmnt -n -T "$candidate" -o FSTYPE)" == ext4 ]]; then
+                test_tmp="$(mktemp -d "$candidate/ha-ci.XXXXXX")"
+                break
+              fi
+            done
+            test -n "$test_tmp"
+            test "$(stat -c %a "$test_tmp")" = 700
+            test "$(stat -c %u "$test_tmp")" = "$(id -u)"
+            printf 'TMPDIR=%s\n' "$test_tmp" >> "$GITHUB_ENV"
+            echo "Ordinary nonroot ext4 fixture scope verified"
+          } 2>&1 | tee "$logs/preflight.log"
+
+      - name: Fetch locked dependencies and pinned toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/host-authority-fixture-logs"
+          {
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            test -z "$(git status --porcelain --untracked-files=all)"
+            rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt
+            rustc +1.100.1 -vV
+            cargo +1.100.1 --version
+            rustup target add --toolchain 1.100.1 aarch64-unknown-linux-musl
+            cargo +1.100.1 fetch --locked
+
+          } 2>&1 | tee "$logs/toolchain.log"
+
+      - name: Build isolated ARM64 fixture input binaries (no execution)
+        shell: bash
+        run: |
+          set -euo pipefail
+          logs="$RUNNER_TEMP/host-authority-fixture-logs"
+          out="$RUNNER_TEMP/host-authority-fixture-inputs"
+          test ! -e "$out"
+          test ! -L "$out"
+          mkdir -m 0700 "$out"
+          source_commit="$(git rev-parse HEAD)"
+          source_tree="$(git rev-parse HEAD^{tree})"
+          test "$source_commit" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          sysroot="$(rustc +1.100.1 --print sysroot)"
+          linker="$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          test -x "$linker"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$linker"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS='-C linker-flavor=ld.lld'
+          {
+            set -x
+            # Test-only binary inputs, never installed or executed on CI.
+            cargo +1.100.1 build --locked --offline -p vmicro --bin vmicro --target aarch64-unknown-linux-musl
+            install -m 0755 target/aarch64-unknown-linux-musl/debug/vmicro "$out/vmicro"
+            binaries=(vmicro)
+            set +x
+            test "$(git rev-parse HEAD)" = "$source_commit"
+            test "$(git rev-parse HEAD^{tree})" = "$source_tree"
+            test -z "$(git status --porcelain --untracked-files=all)"
+            for name in "${binaries[@]}"; do
+              elf="$out/$name"
+              test -f "$elf"
+              readelf -hW "$elf" | tee "$out/$name.elf-header.txt"
+              grep -E 'Machine:.*AArch64' "$out/$name.elf-header.txt"
+              readelf -lW "$elf" | tee "$out/$name.elf-program.txt"
+              readelf -dW "$elf" | tee "$out/$name.elf-dynamic.txt"
+              if grep INTERP "$out/$name.elf-program.txt"; then exit 3; fi
+              if grep NEEDED "$out/$name.elf-dynamic.txt"; then exit 3; fi
+              grep -F 'There is no dynamic section in this file.' "$out/$name.elf-dynamic.txt"
+            done
+            {
+              echo 'scope=isolated-fixture-inputs-only'
+              echo 'profile=debug'
+              echo 'target=aarch64-unknown-linux-musl'
+              echo 'reviewed_product_tree=d90830da140148602edecabee64796b6aeab705a'
+              printf 'source_commit=%s\n' "$source_commit"
+              printf 'source_tree=%s\n' "$source_tree"
+              printf 'run_id=%s\n' "$GITHUB_RUN_ID"
+              printf 'run_attempt=%s\n' "$GITHUB_RUN_ATTEMPT"
+              rustc +1.100.1 -vV
+              cargo +1.100.1 --version
+              sha256sum Cargo.lock
+            } > "$out/BUILD-RECEIPT.txt"
+            (
+              cd "$out"
+              expected=(BUILD-RECEIPT.txt)
+              for name in "${binaries[@]}"; do
+                expected+=("$name" "$name.elf-header.txt" "$name.elf-program.txt" "$name.elf-dynamic.txt")
+              done
+              for name in "${expected[@]}"; do
+                test -f "$name"
+                test ! -L "$name"
+                test "$(stat -c %h "$name")" = 1
+              done
+              sha256sum "${expected[@]}" > SHA256SUMS
+              test -f SHA256SUMS
+              test ! -L SHA256SUMS
+              test "$(stat -c %h SHA256SUMS)" = 1
+              expected+=(SHA256SUMS)
+              test "$(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)" = "$(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)"
+              sha256sum -c SHA256SUMS
+            )
+          } 2>&1 | tee "$logs/build.log"
+
+      - name: Upload test-only fixture inputs
+        if: success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: host-authority-fixture-arm64-inputs
+          path: ${{ runner.temp }}/host-authority-fixture-inputs/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: host-authority-fixture-build-logs
+          path: ${{ runner.temp }}/host-authority-fixture-logs/*.log
+          if-no-files-found: error
+          retention-days: 7
