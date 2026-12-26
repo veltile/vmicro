@@ -107,11 +107,15 @@
 #[cfg(not(unix))]
 compile_error!("guest-agent (vmagent) targets unix guests; build on a unix host");
 
+#[cfg(target_os = "linux")]
+mod agent_logs;
 pub mod exec;
 pub mod forward;
 #[cfg(unix)]
 pub mod hypervsock;
 pub mod pid1;
+#[cfg(target_os = "linux")]
+pub mod shutdown;
 #[cfg(any(target_os = "linux", test))]
 mod stats;
 pub mod transfer;
@@ -234,6 +238,8 @@ fn flush_requires_the_workspace_after_the_root_and_propagates_failure() {
 pub struct Agent {
     workspace: PathBuf,
     workspace_flush: bool,
+    #[cfg(target_os = "linux")]
+    logs: std::sync::Arc<agent_logs::AgentLogs>,
 }
 
 impl Agent {
@@ -242,6 +248,8 @@ impl Agent {
         Self {
             workspace: workspace.into(),
             workspace_flush: false,
+            #[cfg(target_os = "linux")]
+            logs: std::sync::Arc::new(agent_logs::AgentLogs::new()),
         }
     }
 
@@ -270,6 +278,20 @@ impl Agent {
         let Some(&opcode) = payload.first() else {
             return Err(Rejection::Refused("empty request payload".into()));
         };
+        let result = self.handle_operation(payload, opcode);
+        #[cfg(target_os = "linux")]
+        self.logs.record_operation(opcode, result.is_ok());
+        result
+    }
+
+    // Only the managed, host-peer-admitted listener routes log requests.
+    // Generic stdio/listener handlers never advertise or read the journal.
+    #[cfg(target_os = "linux")]
+    fn log_page(&self, cursor: u64) -> Option<micro_rpc::guest_logs::LogPage> {
+        self.logs.page(cursor)
+    }
+
+    fn handle_operation(&self, payload: &[u8], opcode: u8) -> Result<Vec<u8>, Rejection> {
         match opcode {
             OP_PING => self.ping_reply(payload),
             #[cfg(target_os = "linux")]
@@ -470,6 +492,15 @@ fn panic_message(panic: &Box<dyn Any + Send>) -> String {
 /// the private `read_block` helper, so its conversion to the length array
 /// cannot fail — the `expect` marks that invariant.
 pub fn serve_stream<R: Read, W: Write>(agent: &Agent, reader: &mut R, writer: &mut W) -> i32 {
+    serve_stream_routed(agent, reader, writer, |_, _, _| None)
+}
+
+fn serve_stream_routed<R: Read, W: Write>(
+    agent: &Agent,
+    reader: &mut R,
+    writer: &mut W,
+    mut route_after_read: impl FnMut(&[u8], &mut R, &mut W) -> Option<i32>,
+) -> i32 {
     loop {
         let prefix = match read_block(reader, 4) {
             Ok(prefix) => prefix,
@@ -500,6 +531,9 @@ pub fn serve_stream<R: Read, W: Write>(agent: &Agent, reader: &mut R, writer: &m
             }
             Err(ReadStop::Io) => return 1,
         };
+        if let Some(code) = route_after_read(&payload, reader, writer) {
+            return code;
+        }
         let reply = match std::panic::catch_unwind(AssertUnwindSafe(|| agent.handle(&payload))) {
             Ok(Ok(reply)) => reply,
             Ok(Err(rejection)) => {

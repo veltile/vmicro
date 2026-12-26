@@ -139,7 +139,7 @@ fn parse_args() -> Result<Options, UsageEnd> {
     let mut hyper_vmid: Option<[u8; 16]> = None;
     let mut hyper_service: Option<[u8; 16]> = None;
     let mut hyper_mode = false;
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     while let Some(arg) = args.next() {
         let name = arg.to_string_lossy().into_owned();
         match name.as_str() {
@@ -245,7 +245,7 @@ fn take_hyper_id(
 /// `transport`: the optional port follows the shared flag rule, and off
 /// linux the mode itself is refused up front.
 fn take_vsock_transport(
-    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    args: &mut std::iter::Peekable<impl Iterator<Item = std::ffi::OsString>>,
     flag: &str,
     transport: &mut Option<Transport>,
 ) -> Result<(), UsageEnd> {
@@ -256,7 +256,8 @@ fn take_vsock_transport(
     }
     // Optional port: a following non-flag argument is the port; a flag
     // (or end of argv) selects the default bridge port.
-    let port = vsock::parse_optional_port(args.next().as_deref())
+    let port_arg = args.next_if(|value| !value.as_encoded_bytes().starts_with(b"-"));
+    let port = vsock::parse_optional_port(port_arg.as_deref())
         .map_err(|message| UsageEnd::Error(format!("vmagent: {flag} {message}\n{USAGE}")))?;
     *transport = Some(if flag == "--vsock-listen" {
         Transport::VsockListen(port)
@@ -512,17 +513,36 @@ impl Iterator for Accepted<'_> {
 /// guest CID:port, so the guest must listen (the `--vsock` dial mode is
 /// the macOS VZ helper transport, the other way round). Bind or listen
 /// failures (port in use, vsock unsupported in the guest) are not fatal:
-/// as PID 1 the agent logs to stderr and serves the console for the rest
-/// of its lifetime — the same policy the dial mode applies when its retry
-/// budget is exhausted. Each accepted connection is served by the same
-/// request loop as every other mode, one connection at a time; when the
-/// peer closes, the next connection is accepted, and a connection that
-/// ends with a protocol error is logged without ending the agent (the
-/// next connection is a fresh frame boundary).
+/// as PID 1 the managed transport refuses without serving commands.
+/// A standalone non-PID-1 listener retains the ordinary fallback. Managed
+/// connections use host-peer verification and never enter the generic
+/// or console service when boot admission or listener setup fails.
 fn vsock_listen_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    let managed = match guest_agent::shutdown::ManagedShutdown::firecracker_inbound(
+        agent,
+        forwards.is_empty(),
+    ) {
+        Ok(mode) => mode,
+        Err(error) => {
+            return transport_end(
+                "managed Firecracker",
+                format_args!("admission refused: {error}"),
+                2,
+            );
+        }
+    };
     let listener = match vsock::listen_host(port) {
         Ok(listener) => listener,
         Err(error) => {
+            #[cfg(target_os = "linux")]
+            if managed.is_some() {
+                return transport_end(
+                    "managed Firecracker",
+                    format_args!("listener refused: {error}"),
+                    2,
+                );
+            }
             pid1::log_start_failure(format_args!(
                 "vmagent: cannot listen on vsock port {port}: {error} \
                  (serving the console instead)"
@@ -530,6 +550,15 @@ fn vsock_listen_mode(agent: &Agent, port: u32, forwards: Vec<forward::Forward>) 
             return console_mode(agent);
         }
     };
+    #[cfg(target_os = "linux")]
+    if let Some(mut shutdown) = managed {
+        for (_, stream) in (Accepted {
+            listener: &listener,
+        }) {
+            shutdown.serve(agent, stream);
+        }
+        return transport_end("managed vsock", format_args!("listener ended"), 0);
+    }
     // The transport is up: start the forward listeners here, the same
     // point the dial mode reaches after its first successful connection.
     for item in forwards {
