@@ -7,17 +7,17 @@
 )]
 
 use crate::firecracker::{BoundChild, ProviderLifetime};
-use crate::firecracker_launch_journal::{Binding, LaunchScope, StopKey, lock_existing};
+use crate::firecracker_launch_journal::{LaunchScope, StopKey, UncertainLaunch, lock_existing};
 use crate::{ResolvedPaths, sha256_hex};
 use serde::{Deserialize, Serialize};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
-use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
 
 pub(super) const INTERNAL: &str = "__firecracker-supervisor";
 const INPUT_LIMIT: u64 = 64 * 1024;
+#[cfg(test)]
 const ACK_LIMIT: usize = 4096;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -141,93 +141,19 @@ fn write_input(mut pipe: impl Write + AsRawFd, input: &[u8], deadline: Instant) 
 
 #[allow(clippy::print_stderr)]
 pub(super) fn worker_entry() -> u8 {
-    // Direct invocation of the supervisor is never a bypass: it must
-    // satisfy the same actual host witness and the per-attempt Spawn proof.
-    if std::env::args_os().count() != 2 {
-        eprintln!("firecracker_runtime_refused: invalid supervisor arguments");
-        return 2;
-    }
-    if let Err(error) = crate::require_reviewed_linux_growth_architecture() {
-        eprintln!("firecracker_runtime_refused: supervisor: {error}");
-        return 2;
-    }
-    let work = read_spec()
-        .map_err(|error| error.to_string())
-        .and_then(|input| {
-            let paths = crate::resolve_paths(false)?;
-            crate::admit_linux_host(&paths)?;
-            Ok((input, paths))
-        });
-    match work {
-        Ok((input, paths)) => crate::spawn_firecracker_owned(&paths, &input),
-        Err(error) => {
-            eprintln!("firecracker_runtime_refused: supervisor: {error}");
-            2
-        }
-    }
+    // The historical argv/stdin supervisor cannot become a privileged
+    // dispatch. Only the new fixed inherited broker worker may receive one.
+    eprintln!("HOLD: legacy Firecracker supervisor entry is disabled");
+    2
 }
 
 #[allow(clippy::print_stderr)]
-pub(super) fn launch(paths: &ResolvedPaths) -> u8 {
-    if let Err(error) = crate::require_reviewed_linux_growth_architecture() {
-        eprintln!("firecracker_runtime_refused: {error}");
-        return 2;
-    }
-    let result = read_spec()
-        .map_err(|error| error.to_string())
-        .and_then(|input| begin(paths, &input));
-    match result {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("spawn: HOLD: {error}");
-            2
-        }
-    }
+pub(super) fn launch(_paths: &ResolvedPaths) -> u8 {
+    eprintln!("HOLD: public Firecracker growth remains unqualified");
+    2
 }
 
-fn begin(paths: &ResolvedPaths, input: &[u8]) -> Result<(), String> {
-    let spec = crate::decode_firecracker_spawn_spec(input)?;
-    let binding = Binding::from_spec(&spec, input)?;
-    let mut process = Process::new("/proc/self/exe");
-    process
-        .arg(INTERNAL)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // SAFETY: setsid is async-signal-safe and performs no allocation or
-    // path lookup; detaches the owned supervisor, not an existing process.
-    unsafe {
-        process.pre_exec(|| {
-            if libc::setsid() < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let mut worker = process.spawn().map_err(|error| error.to_string())?;
-    let input_pipe = worker.stdin.take().ok_or("missing supervisor input")?;
-    write_input(input_pipe, input, deadline).map_err(|error| error.to_string())?;
-    let output = worker
-        .stdout
-        .take()
-        .ok_or("missing supervisor acknowledgement")?;
-    let ready = read_ready(output, deadline).map_err(|error| error.to_string())?;
-    if ready.name != binding.name
-        || ready.generation != binding.generation
-        || ready.owner != binding.owner
-        || ready.attempt != binding.attempt
-        || ready.spec_sha256 != binding.spec_sha256
-    {
-        return Err("supervisor acknowledgement does not bind the requested launch".into());
-    }
-    // The actual commitment was published under the worker's lifecycle
-    // lock. It releases that lock before the acknowledgement. Verify with
-    // our independent held descriptor; pipe text alone is not enough.
-    verify_ready(paths, &ready).map_err(|error| error.to_string())
-}
-
+#[cfg(test)]
 fn read_ready(mut output: impl Read + AsRawFd, deadline: Instant) -> io::Result<Ready> {
     let mut bytes = Vec::new();
     while bytes.len() <= ACK_LIMIT {
@@ -272,38 +198,12 @@ pub(super) fn ready_from_scope(
     Ok(ready)
 }
 
-fn verify_ready(paths: &ResolvedPaths, ready: &Ready) -> io::Result<()> {
-    let held = lock_existing(&paths.state_dir, &ready.name)?;
-    let scope = LaunchScope::from_held_guard(&paths.state_dir, &ready.name, &held)?;
-    let launch = scope.active(ready.key())?;
-    if launch.commit_digest() != ready.commit_sha256
-        || launch.spec_digest() != ready.spec_sha256
-        || launch.wire_provider() != ready.provider
-    {
-        return Err(io::Error::other(
-            "supervisor acknowledgement differs from committed launch",
-        ));
-    }
-    Ok(())
-}
-
 fn publish_wait(
     paths: &ResolvedPaths,
     ready: &Ready,
     observed: &crate::firecracker::ChildExit,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let held = loop {
-        match lock_existing(&paths.state_dir, &ready.name) {
-            Ok(lock) => break lock,
-            Err(error)
-                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => return Err(error),
-        }
-    };
+    let held = wait_for_lifecycle(paths, &ready.name)?;
     let scope = LaunchScope::from_held_guard(&paths.state_dir, &ready.name, &held)?;
     let launch = scope.active(ready.key())?;
     if launch.commit_digest() != ready.commit_sha256
@@ -315,27 +215,86 @@ fn publish_wait(
     launch.record_child_exit(observed)
 }
 
+fn wait_for_lifecycle<'a>(
+    paths: &'a ResolvedPaths,
+    name: &str,
+) -> io::Result<crate::firecracker_launch_journal::LifecycleGuard<'a>> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match lock_existing(&paths.state_dir, name) {
+            Ok(lock) => return Ok(lock),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn publish_uncertain_wait(
+    paths: &ResolvedPaths,
+    uncertain: &UncertainLaunch,
+    observed: &crate::firecracker::ChildExit,
+) -> io::Result<()> {
+    let held = wait_for_lifecycle(paths, uncertain.name())?;
+    let scope = LaunchScope::from_held_guard(&paths.state_dir, uncertain.name(), &held)?;
+    uncertain.persist_wait(&scope, observed)
+}
+
+/// Direct child custody survives commitment or Ready failure. Retry only
+/// held wait/readback persistence, never a provider effect or signal.
+pub(super) fn retain_uncertain_and_reap(
+    paths: &ResolvedPaths,
+    uncertain: &UncertainLaunch,
+    mut reaper: BoundChild,
+) -> u8 {
+    loop {
+        match reaper.observe_and_reap(Instant::now() + Duration::from_secs(3600), |observed| {
+            publish_uncertain_wait(paths, uncertain, observed)
+        }) {
+            Ok(_) => return 2,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+            Err(_) => std::thread::sleep(Duration::from_secs(1)),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct WorkerReady<'a> {
+    schema: &'static str,
+    #[serde(flatten)]
+    identity: &'a crate::host_worker::ReadyIdentity,
+    ready: &'a Ready,
+}
+
 pub(super) fn announce_and_reap(
     paths: &ResolvedPaths,
     ready: &Ready,
     mut reaper: BoundChild,
+    output: Option<File>,
+    identity: &crate::host_worker::ReadyIdentity,
 ) -> u8 {
-    let announced = serde_json::to_vec(ready)
-        .map_err(io::Error::other)
-        .and_then(|mut raw| {
-            raw.push(b'\n');
-            let mut out = io::stdout().lock();
-            out.write_all(&raw)?;
-            out.flush()
-        });
-    // Even if the transient CLI abandoned the handshake, keep the owned
-    // child and retain its eventual actual wait record. No signal fallback.
-    let _ = announced;
-    let opened = std::fs::File::options().write(true).open("/dev/null");
-    if let Ok(null) = opened {
-        // SAFETY: duplicating a known held null file releases only this
-        // worker's stdout acknowledgement pipe.
-        let _ = unsafe { libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO) };
+    if let Some(output) = output {
+        let response = WorkerReady {
+            schema: "veltile.dev/private-worker-ready/v1",
+            identity,
+            ready,
+        };
+        // Exactly one private descriptor, bounded canonical message. A
+        // missing/closed pipe affects the broker verdict, never child reaping.
+        let announced = serde_json::to_value(response)
+            .and_then(|value| serde_json::to_vec(&value))
+            .map_err(io::Error::other)
+            .and_then(|mut raw| {
+                if raw.len() > 4095 {
+                    return Err(io::Error::other("HOLD: worker Ready frame exceeds limit"));
+                }
+                raw.push(b'\n');
+                write_input(output, &raw, Instant::now() + Duration::from_secs(2))
+            });
+        let _ = announced;
     }
     loop {
         match reaper.observe_and_reap(Instant::now() + Duration::from_secs(3600), |observed| {
@@ -343,7 +302,9 @@ pub(super) fn announce_and_reap(
         }) {
             Ok(_) => return 0,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
-            Err(_) => return 2,
+            // Retain the directly owned child/wait even when exact
+            // persistence is unavailable. No speculative completion or kill.
+            Err(_) => std::thread::sleep(Duration::from_secs(1)),
         }
     }
 }
@@ -381,6 +342,42 @@ mod tests {
         drop(writer);
         assert!(read_ready(reader, Instant::now() + Duration::from_secs(1)).is_err());
     }
+    #[test]
+    fn private_worker_ready_contains_exact_ticket_and_committed_identity() {
+        let identity = crate::host_worker::ready_identity_fixture();
+        let ready = Ready {
+            name: "fixture".into(),
+            generation: "a".repeat(32),
+            owner: format!("p{}", "b".repeat(64)),
+            attempt: "1".repeat(32),
+            spec_sha256: "2".repeat(64),
+            commit_sha256: "3".repeat(64),
+            provider: ProviderLifetime {
+                pid: 123,
+                birth: 456,
+                pidfs_device: 7,
+                pidfs_inode: 8,
+            },
+        };
+        let encoded = serde_json::to_value(WorkerReady {
+            schema: "veltile.dev/private-worker-ready/v1",
+            identity: &identity,
+            ready: &ready,
+        })
+        .unwrap();
+        let dispatch_id = [1; 32];
+        let event_sha256 = [2; 32];
+        let challenge = [3; 32];
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "schema":"veltile.dev/private-worker-ready/v1",
+                "dispatch_id":dispatch_id,"event_sha256":event_sha256,"challenge":challenge,
+                "ready":ready
+            })
+        );
+    }
+
     #[test]
     fn supervisor_pipe_input_deadline_refuses_unresponsive_peer() {
         let (writer, _reader) = UnixStream::pair().unwrap();

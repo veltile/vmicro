@@ -41,6 +41,7 @@ pub(super) use retirement::RetirementInput;
 pub(super) use retirement::{ProofSeal, RetirementAnchor, RetirementSource};
 mod runtime;
 mod spawn_lock;
+mod uncertain;
 #[allow(
     clippy::redundant_pub_crate,
     reason = "Private binary journal API consumed by the Linux Stop entry point"
@@ -57,6 +58,7 @@ use spawn_lock::CidGuard;
     reason = "Private Linux Spawn guard at the binary entry point"
 )]
 pub(super) use spawn_lock::LifecycleGuard;
+pub(super) use uncertain::{UncertainLaunch, UncertainReason};
 
 const INTENT_SCHEMA: &str = "veltile.dev/firecracker-launch-intent/v1";
 const COMMIT_SCHEMA: &str = "veltile.dev/firecracker-launch-commit/v1";
@@ -580,6 +582,12 @@ fn component(name: &str) -> io::Result<CString> {
 }
 
 impl crate::firecracker::DirectLaunchGuard for PublishedIntent<'_> {
+    fn verify_provider_admission(&self) -> io::Result<()> {
+        Err(io::Error::other(
+            "HOLD: durable launch intent alone cannot admit a provider",
+        ))
+    }
+
     fn verify_effect_scope(&self, state: &Path, jail_id: &str) -> io::Result<()> {
         self.verify()?;
         if state != self.scope.state_path

@@ -638,3 +638,30 @@ fn missing_guest_logs_generation_refuses_without_writes() -> std::io::Result<()>
     assert_eq!(output.stdout, [] as [u8; 0]);
     fixture.unchanged(&before)
 }
+
+#[test]
+fn hidden_worker_cli_never_accepts_caller_argv_env_or_old_stdin_entry() -> std::io::Result<()> {
+    let mut fixture = Fixture::clean()?;
+    let before = snapshot(&fixture.state)?;
+    for command in [
+        vec!["__firecracker-supervisor"],
+        vec!["__firecracker-supervisor", "--version"],
+        vec!["__host-worker-v3"],
+        vec!["__host-worker-v3", "--version"],
+    ] {
+        let output = fixture.run(&command)?;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(output.stdout, [] as [u8; 0]);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("HOLD"));
+        fixture.unchanged(&before)?;
+    }
+    // Even an explicitly empty environment with no real broker is refused.
+    let output = Command::new(env!("CARGO_BIN_EXE_vmicro"))
+        .arg("__host-worker-v3")
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    fixture.unchanged(&before)
+}

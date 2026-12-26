@@ -55,6 +55,8 @@ mod firecracker_stop;
 mod firecracker_supervisor;
 #[cfg(target_os = "linux")]
 mod host_session;
+#[cfg(target_os = "linux")]
+mod host_worker;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hyperv;
@@ -460,6 +462,26 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == firecracker_supervisor::INTERNAL)
+    {
+        return ExitCode::from(firecracker_supervisor::worker_entry());
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == host_worker::INTERNAL)
+    {
+        return ExitCode::from(match host_worker::entry() {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("{error}");
+                2
+            }
+        });
+    }
     let mut args = std::env::args_os().skip(1).peekable();
     let is_version = |arg: std::ffi::OsString| arg == "--version" || arg == "-V";
     let show_version = if args.peek().is_some_and(|arg| arg == "stop") {
@@ -479,13 +501,6 @@ fn main() -> ExitCode {
             }
         }
         return ExitCode::SUCCESS;
-    }
-    #[cfg(target_os = "linux")]
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == firecracker_supervisor::INTERNAL)
-    {
-        return ExitCode::from(firecracker_supervisor::worker_entry());
     }
     let cli = Cli::parse();
     ExitCode::from(run(cli.command))
@@ -2476,12 +2491,19 @@ fn firecracker_native_preflight(paths: &ResolvedPaths) -> u8 {
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines, clippy::print_stderr)]
-fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
-    if let Err(error) = require_reviewed_linux_growth_architecture() {
+fn spawn_firecracker_owned(mut dispatch: host_worker::VerifiedDispatch) -> u8 {
+    if let Err(error) = dispatch.verify() {
         eprintln!("spawn: {error}");
         return 2;
     }
-    let (binding, kernel, rootfs, spec) = match resolved_firecracker_input(input) {
+    let Some(ready_pipe) = dispatch.take_ready() else {
+        eprintln!("spawn: HOLD: private Ready pipe missing");
+        return 2;
+    };
+    let paths = dispatch.paths();
+    let input = dispatch.input();
+    let binding = dispatch.binding().clone();
+    let spec = match dispatch.launch_spec() {
         Ok(value) => value,
         Err(error) => {
             eprintln!("spawn: {error}");
@@ -2492,7 +2514,7 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
     let attempt_id = binding.attempt.clone();
     // Read-only host/tool admission precedes even the lifecycle lock.
     // A routinely unsupported host must not claim a generation or CID.
-    let prepared = match prepare_firecracker_launch(paths, &binding) {
+    let prepared = match dispatch.prepare() {
         Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("spawn: {error}");
@@ -2502,6 +2524,10 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
     let disk_id = binding.disk.clone();
     let digest = binding.image_digest.clone();
     let resume = spec.intent == "resume";
+    if let Err(error) = dispatch.verify() {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
     let lifecycle = match firecracker_launch_journal::LifecycleGuard::acquire(
         &paths.state_dir,
         &spec.name,
@@ -2543,15 +2569,16 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
         eprintln!("spawn: {error}");
         return 2;
     }
-    let Some(source) = kernel.parent() else {
-        eprintln!("spawn: pinned Linux image has no bundle root");
-        return 2;
-    };
-    if rootfs.parent() != Some(source) || spec.initrd.is_some() {
-        eprintln!("spawn: Linux pinned bundle requires exact kernel/rootfs assets");
+    if let Err(error) = dispatch.verify() {
+        eprintln!("spawn: {error}");
         return 2;
     }
-    let (kernel, rootfs) = match scope.pin_linux_bundle(source, &digest, &attempt_id) {
+    let (kernel, rootfs) = match scope.pin_linux_bundle_held(
+        dispatch.kernel(),
+        dispatch.rootfs(),
+        &digest,
+        &attempt_id,
+    ) {
         Ok(bundle) => bundle,
         Err(error) => {
             eprintln!("spawn: cannot pin boot bundle: {error}");
@@ -2563,6 +2590,7 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
     if let Err(error) = prepared
         .revalidate(&hash_file)
         .and_then(|()| prepared.check_bundle(&kernel, &rootfs))
+        .and_then(|()| dispatch.verify())
     {
         eprintln!("spawn: {error}");
         return 2;
@@ -2583,6 +2611,7 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
             return 2;
         }
     };
+    let launch_guard = dispatch.launch_guard(&intent);
     let result = firecracker::spawn(
         &firecracker::SpawnSpec {
             name: spec.name.clone(),
@@ -2603,10 +2632,10 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
         &hash_file,
         &attempt_id,
         &boot_args,
-        &intent,
+        &launch_guard,
     );
     match result {
-        Ok(mut spawned) => {
+        Ok((spawned, reaper)) => {
             let recorded = (|| -> Result<(), String> {
                 let identity = spawned.provider_witness()?;
                 let instance = Instance {
@@ -2636,7 +2665,7 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
                     .map_err(|error| format!("launch commitment: {error}"))?;
                 Ok(())
             })();
-            match recorded {
+            let ready = match recorded {
                 Ok(()) => {
                     let owner = spec.owner_run_id.as_deref().unwrap_or_default();
                     let key = firecracker_launch_journal::StopKey {
@@ -2644,25 +2673,47 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
                         attempt: &attempt_id,
                         owner,
                     };
-                    let prepared =
-                        firecracker_supervisor::ready_from_scope(&scope, key, &spec.name, input);
-                    let (ready, reaper) = match prepared
-                        .and_then(|ready| spawned.take_reaper().map(|r| (ready, r)))
-                    {
-                        Ok(value) => value,
-                        Err(error) => {
-                            eprintln!("spawn: {error}");
-                            return 2;
-                        }
-                    };
+                    firecracker_supervisor::ready_from_scope(&scope, key, &spec.name, input)
+                        .map_err(|error| {
+                            (
+                                firecracker_launch_journal::UncertainReason::ReadyObservation,
+                                error,
+                            )
+                        })
+                }
+                Err(error) => Err((
+                    firecracker_launch_journal::UncertainReason::CommitPublication,
+                    error,
+                )),
+            };
+            match ready {
+                Ok(ready) => {
                     drop(intent);
                     drop(scope);
                     drop(lifecycle);
-                    firecracker_supervisor::announce_and_reap(paths, &ready, reaper)
+                    // A stale broker cannot receive a Ready grant after effects.
+                    // Preserve the actual child and wait receipt even if the
+                    // private channel was lost.
+                    let ready_pipe = dispatch.verify().is_ok().then_some(ready_pipe);
+                    firecracker_supervisor::announce_and_reap(
+                        paths,
+                        &ready,
+                        reaper,
+                        ready_pipe,
+                        dispatch.ready_identity(),
+                    )
                 }
-                Err(what) => {
-                    eprintln!("spawn: {}", firecracker::retain_spawn_failure(&what));
-                    2
+                Err((reason, error)) => {
+                    eprintln!("spawn: {}", firecracker::retain_spawn_failure(&error));
+                    let uncertain = intent.uncertain_child(reaper.original_provider(), reason);
+                    if let Err(error) = uncertain.persist(&scope) {
+                        eprintln!("spawn: HOLD: could not persist uncertainty: {error}");
+                    }
+                    drop(intent);
+                    drop(scope);
+                    drop(lifecycle);
+                    drop(ready_pipe);
+                    firecracker_supervisor::retain_uncertain_and_reap(paths, &uncertain, reaper)
                 }
             }
         }
@@ -5708,6 +5759,7 @@ fn begin_bound_guest_operation(
 // without adding a runtime dependency.
 /// Incremental SHA-256: images are hashed while they stream through
 /// bounded chunks, so peak memory never scales with the bundle size.
+#[derive(Clone)]
 struct Sha256State {
     h: [u32; 8],
     len_bytes: u64,
@@ -5757,7 +5809,7 @@ impl Sha256State {
         }
     }
 
-    fn finish_hex(mut self) -> String {
+    fn finish_bytes(mut self) -> [u8; 32] {
         let bit_len = self.len_bytes.wrapping_mul(8);
         let rem = (self.tail_len + 1) % 64;
         let zeros = (56 + 64 - rem) % 64;
@@ -5773,11 +5825,19 @@ impl Sha256State {
         for chunk in block[..i].as_chunks::<64>().0 {
             sha256_compress(&mut self.h, chunk);
         }
-        let mut hex = String::with_capacity(self.h.len() * 8);
-        for word in self.h {
+        let mut bytes = [0_u8; 32];
+        for (word, output) in self.h.into_iter().zip(bytes.as_chunks_mut::<4>().0) {
+            *output = word.to_be_bytes();
+        }
+        bytes
+    }
+
+    fn finish_hex(self) -> String {
+        let mut hex = String::with_capacity(64);
+        for byte in self.finish_bytes() {
             use std::fmt::Write as _;
             // fmt::Write for `String` is infallible.
-            let _ = write!(hex, "{word:08x}");
+            let _ = write!(hex, "{byte:02x}");
         }
         hex
     }

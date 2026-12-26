@@ -73,6 +73,9 @@ impl DirectChild {
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
+        // After all expensive staging, at the actual child creation boundary.
+        // A stale deadline or missing fresh resource witness is a hard HOLD.
+        launch.verify_provider_admission()?;
         Self::launch(&mut child)
     }
 
@@ -191,6 +194,12 @@ pub(crate) struct BoundChild {
 }
 
 impl BoundChild {
+    /// The original bound identity for uncertainty diagnostics only.
+    /// This projection does not assert that the process is still live.
+    pub(crate) const fn original_provider(&self) -> ProviderLifetime {
+        self.witness
+    }
+
     /// First observe status without reaping, persist exactly that observation,
     /// and reap only when the persistence callback succeeds. A persistence
     /// error never turns an observed exit into manufactured success.

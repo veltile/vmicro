@@ -1,8 +1,8 @@
-name: Engine Linux ARM64 guest journal and host session qualification
+name: Engine Linux ARM64 host worker qualification
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-journal-host-session-r4]
+    branches: [ci/qualification-linux-arm64-host-worker-r1]
 
 permissions:
   contents: read
@@ -12,14 +12,14 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-journal-host-session-r4' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-host-worker-r1' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 70
     env:
-      BASE_SHA: 8702afbf1f05c966b2d2a175d91f910e1019a4be
-      PRODUCT_TREE: c74813bd7d95374b4d03f9e221cd85b4bb99dc3d
+      BASE_SHA: a90104d897e0f16ff545f0d97e901924a4b9b1e1
+      PRODUCT_TREE: 412906293c93d3618a9803234ad9ac0a2cafdb7e
       TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
       RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
       LC_ALL: C
@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: |
           test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = \
-            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-journal-host-session-r4:1"
+            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-host-worker-r1:1"
           python3 -I -c 'import json, os; event=json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")); assert event["created"] is True and event["deleted"] is False and event["forced"] is False; assert event["before"] == "0"*40 and event["after"] == os.environ["GITHUB_SHA"] and event["ref"] == os.environ["GITHUB_REF"] and event["repository"]["id"] == 1494298072 and event["repository"]["full_name"] == "veltile/vmicro"'
           test "$(uname -s):$(uname -m)" = Linux:aarch64
           test "$(id -u)" -ne 0
@@ -124,63 +124,67 @@ jobs:
           # unregistered or below-floor logs are failures, never a test pass.
           capture inventory 2m python3 -I scripts/check-test-inventory.py tests/inventory.txt < "$logs/test.txt"
           capture target-counts 2m python3 -I -c 'import json, pathlib, runpy, sys; p=runpy.run_path("scripts/check-test-inventory.py"); blocks, errors=p["parse_log"](pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")); print(json.dumps({"counts": blocks, "parse_errors":errors}, sort_keys=True, indent=2)); sys.exit(bool(errors))' "$logs/test.txt"
-          # R3 native GNU run 51993710321 passed all 561 exact names and gates.
-          # Static MUSL run 51994439330 failed ancillary control length E0308.
-          # Requalify all 561 names after the portable ABI conversion; no provider.
-          capture journal-regressions 2m python3 -I -c '
+          # Exact prior native GNU R4 run 51995084554: 561 outcomes, 22 targets.
+          # Requalify all prior outcomes plus exact worker fixtures; no real provider or permit.
+          capture host-worker-regressions 2m python3 -I -c '
           import collections, hashlib, pathlib, re, runpy, sys
           p=runpy.run_path("scripts/check-test-inventory.py")
-          text=pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="strict")
-          expected={"bin:vmagent": 0, "bin:vmicro": 232, "lib:guest_agent": 38, "lib:micro_rpc": 23, "test:firecracker_fixtures": 119, "test:flush_root": 5, "test:handler": 17, "test:image_manifest": 9, "test:instance_cli": 0, "test:interop": 1, "test:linux_instance_cli": 61, "test:linux_lifecycle_containment": 7, "test:project_features": 4, "test:relay_v2": 1, "test:sec3_deadline_budget": 7, "test:sec3_decode_properties": 2, "test:serial_rpc": 9, "test:spawn": 9, "test:stats_protocol": 4, "test:stdio_native": 12, "test:stop_cli_arguments": 1, "test:windows_cli_frontend": 0}
-          additions=["lib:guest_agent\tagent_logs::tests::ring_has_hard_bound_monotonic_cursor_and_gap", "lib:guest_agent\tagent_logs::tests::actual_exec_events_share_ring_without_workload_bytes_or_generic_log_route", "lib:micro_rpc\tguest_logs::tests::exact_page_bound_cursor_and_no_trailing_or_unknown_event", "lib:micro_rpc\tguest_logs::tests::unadvertised_peer_gets_no_log_operation", "lib:micro_rpc\tguest_logs::tests::bounded_page_from_same_stream", "lib:micro_rpc\tguest_logs::tests::malformed_capability_and_oversized_reply_never_send_log_operation", "lib:micro_rpc\tguest_logs::tests::incomplete_page_and_expired_deadline_are_transport_not_unsupported", "lib:micro_rpc\tguest_logs::tests::negotiated_server_returns_only_valid_page_and_refuses_bad_cursor_frame", "bin:vmicro\tfirecracker::held_peer::tests::retained_guest_stream_rechecks_exact_provider_after_bytes", "test:firecracker_fixtures\tfirecracker::held_peer::tests::retained_guest_stream_rechecks_exact_provider_after_bytes", "test:linux_instance_cli\tlog_operands_wrong_owner_generation_or_attempt_refuse_before_state", "test:linux_instance_cli\tguest_logs_never_dials_unowned_live_socket_or_returns_fake_empty_page", "test:linux_instance_cli\tmissing_guest_logs_generation_refuses_without_writes"]
-          prior_hash="8befd55ab3f462430f189b5cba4d2eff103d426bafaa8e437de65d48df260db6"
-          transport=["bin:vmicro\thost_session::native::exact_reply_eof_accepts_half_close_without_closing_the_held_stream", "bin:vmicro\thost_session::native::exact_reply_eof_rejects_trailing_byte_and_unsolicited_rights", "bin:vmicro\thost_session::native::exact_reply_eof_requires_bounded_terminal_frame", "bin:vmicro\thost_session::native::unsolicited_rights_are_not_adopted_by_reply_reader", "bin:vmicro\thost_session::tests::p2_preparation_binds_canonical_exact_spawn_map_without_provider", "bin:vmicro\thost_session::tests::p2_preparation_held_initial_scope_refuses_existing_slot_without_effect", "bin:vmicro\thost_session::wire::identical_p2_wire_golden_and_strict_hold_only", "bin:vmicro\thost_session::wire::tests::strict_hex_and_canonical_requests"]
-          journal_hash="99f139a1054557ba0e4d7a6a7bd6a06aecee10322a309f56462a552e9cd61745"
-          combined_hash="82774be9946a8a523d3e7153e14d02d6e7a89ce86457e2eabbeccd1b0009c91f"
-          blocks, errors=p["parse_log"](text)
-          passed={name:state["passed"] for name,state in blocks.items()}
-          if errors or passed != expected or any(state["failed"] or state["results"]!=1 for state in blocks.values()):
-              raise SystemExit("native target set/count failure: "+repr((errors, passed)))
-          rows=[]
-          current=None
-          for line in text.splitlines():
-              h=p["RUNNING_RE"].match(line)
-              if h:
-                  current=p["target_name"]("unittests" if h.group(1) else "tests", h.group(2), h.group(3))
-              m=re.fullmatch(r"test (.+) [.][.][.] ok", line)
-              if m:
-                  if current is None:
-                      raise SystemExit("no current target")
-                  rows.append(current+"\t"+m.group(1))
-              if line.startswith("test result:") and not re.fullmatch(r"test result: ok[.] [0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s", line):
-                  raise SystemExit("non-clean Rust harness result: "+line)
-          actual=collections.Counter(rows)
-          if len(rows)!=561 or len({r.split("\t",1)[1] for r in rows})!=460 or collections.Counter(r.split("\t",1)[0] for r in rows)!=collections.Counter(expected):
-              raise SystemExit("native named-result count failure")
-          full_digest=hashlib.sha256(("\n".join(sorted(rows))+"\n").encode()).hexdigest()
-          if full_digest!=combined_hash:
-              raise SystemExit("combined native named-result multiset changed")
-          for item in transport:
-              print(item, "count="+str(actual[item]))
-              if actual[item]!=1:
-                  raise SystemExit("missing/duplicate P2 regression result")
-              del actual[item]
-          journal=sorted(actual.elements())
-          journal_digest=hashlib.sha256(("\n".join(journal)+"\n").encode()).hexdigest()
-          print("retained journal",len(journal),"sha256",journal_digest)
-          if len(journal)!=553 or journal_digest!=journal_hash:
-              raise SystemExit("previous journal native named-result multiset changed")
-          for addition in additions:
-              print(addition, "count="+str(actual[addition]))
-              if actual[addition]!=1:
-                  raise SystemExit("missing/duplicate new regression result")
-              del actual[addition]
-          retained=sorted(actual.elements())
-          digest=hashlib.sha256(("\n".join(retained)+"\n").encode()).hexdigest()
-          print("retained",len(retained),"sha256",digest)
-          if len(retained)!=540 or digest!=prior_hash:
-              raise SystemExit("previous native named-result multiset changed")
-          print("PASS: 540 prior + 13 journal + 8 P2 native test outcomes, 22 exact targets, 460 distinct unqualified names")
+          expected={"bin:vmagent": 0, "bin:vmicro": 248, "lib:guest_agent": 38, "lib:micro_rpc": 23, "test:firecracker_fixtures": 121, "test:flush_root": 5, "test:handler": 17, "test:image_manifest": 9, "test:instance_cli": 0, "test:interop": 1, "test:linux_instance_cli": 62, "test:linux_lifecycle_containment": 7, "test:project_features": 4, "test:relay_v2": 1, "test:sec3_deadline_budget": 7, "test:sec3_decode_properties": 2, "test:serial_rpc": 9, "test:spawn": 9, "test:stats_protocol": 4, "test:stdio_native": 12, "test:stop_cli_arguments": 1, "test:windows_cli_frontend": 0}
+          additions=["bin:vmicro\tfirecracker::held_peer::tests::worker_parent_rejects_same_process_socketpair", "bin:vmicro\tfirecracker::preflight::tests::enrolled_preflight_refuses_relative_tools_before_native_effect", "bin:vmicro\tfirecracker_launch_journal::cache::tests::held_worker_bundle_copy_reads_exact_descriptor_not_replaced_path_or_cursor", "bin:vmicro\tfirecracker_launch_journal::tests::intent_alone_cannot_admit_provider_and_uncertain_child_wait_is_not_terminal", "bin:vmicro\tfirecracker_supervisor::tests::private_worker_ready_contains_exact_ticket_and_committed_identity", "bin:vmicro\thost_worker::anchor::tests::independent_anchor_matches_all_prefix_rows_and_rejects_replacement", "bin:vmicro\thost_worker::anchor::tests::independent_anchor_accepts_bounded_history_larger_than_sixty_four_kib", "bin:vmicro\thost_worker::anchor::tests::independent_anchor_refuses_torn_tip_or_wrong_installation", "bin:vmicro\thost_worker::authority::tests::worker_ready_requires_actual_write_pipe_and_valid_descriptor", "bin:vmicro\thost_worker::authority::manifest_witness_tests::worker_manifest_witness_accepts_a1_one_mib_not_oversize_or_record_limit", "bin:vmicro\thost_worker::spec::tests::worker_spec_uses_independently_short_runtime_and_full_root_scope", "bin:vmicro\thost_worker::spec::tests::worker_spec_refuses_substituted_scope_spec_and_resume_disk", "bin:vmicro\thost_worker::wire::tests::a2_record_exact_create_spec_and_independently_anchored_event_match", "bin:vmicro\thost_worker::wire::tests::a2_record_refuses_substitutions_aliases_trailing_or_unanchored_event", "bin:vmicro\thost_worker::wire::envelope_tests::dispatch_envelope_binds_independent_record_not_legacy_observation", "bin:vmicro\thost_worker::wire::shared_golden::broker_worker_shared_golden_record_projection_spawn_event_and_envelope", "test:firecracker_fixtures\tfirecracker::held_peer::tests::worker_parent_rejects_same_process_socketpair", "test:firecracker_fixtures\tfirecracker::preflight::tests::enrolled_preflight_refuses_relative_tools_before_native_effect", "test:linux_instance_cli\thidden_worker_cli_never_accepts_caller_argv_env_or_old_stdin_entry"]
+          prior_hash="82774be9946a8a523d3e7153e14d02d6e7a89ce86457e2eabbeccd1b0009c91f"
+          full_hash="dc6b4399c2347a93b864dc9781976efa32b9cc532c58f6f1fcb3d93260647a82"
+          def digest(rows):
+              return hashlib.sha256(("\n".join(sorted(rows))+"\n").encode()).hexdigest()
+          def validate(rows, emit=False):
+              if len(rows)!=580 or len({r.split("\t",1)[1] for r in rows})!=477 or collections.Counter(r.split("\t",1)[0] for r in rows)!=collections.Counter(expected):
+                  raise ValueError("native named-result count failure")
+              actual=collections.Counter(rows)
+              for item in additions:
+                  if emit:
+                      print(item, "count="+str(actual[item]))
+                  if actual[item]!=1:
+                      raise ValueError("missing/duplicate new regression result: "+item)
+                  del actual[item]
+              retained=sorted(actual.elements())
+              if len(retained)!=561 or digest(retained)!=prior_hash or digest(rows)!=full_hash:
+                  raise ValueError("native named-result multiset changed")
+              return retained
+          def require_rejected(rows, label):
+              try:
+                  validate(rows)
+              except ValueError:
+                  print("synthetic rejection", label)
+                  return
+              raise SystemExit("validator accepted synthetic "+label)
+          def parse(text):
+              blocks, errors=p["parse_log"](text)
+              passed={name:state["passed"] for name,state in blocks.items()}
+              if errors or passed != expected or any(state["failed"] or state["results"]!=1 for state in blocks.values()):
+                  raise SystemExit("native target set/count failure: "+repr((errors, passed)))
+              rows=[]
+              current=None
+              for line in text.splitlines():
+                  h=p["RUNNING_RE"].match(line)
+                  if h:
+                      current=p["target_name"]("unittests" if h.group(1) else "tests", h.group(2), h.group(3))
+                  m=re.fullmatch(r"test (.+) [.][.][.] ok", line)
+                  if m:
+                      if current is None:
+                          raise SystemExit("no current target")
+                      rows.append(current+"\t"+m.group(1))
+                  if line.startswith("test result:") and not re.fullmatch(r"test result: ok[.] [0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s", line):
+                      raise SystemExit("non-clean Rust harness result: "+line)
+              return rows
+          rows=parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8",errors="strict"))
+          retained=validate(rows, True)
+          require_rejected([r for r in rows if r!=additions[0]],"missing")
+          require_rejected([r if r!=additions[0] else additions[0]+"_substituted" for r in rows],"same-count substitution")
+          require_rejected([r if r!=additions[2] else additions[0] for r in rows],"same-count duplicate")
+          require_rejected([r if r!=retained[0] else retained[0]+"_substituted" for r in rows],"prior same-count substitution")
+          require_rejected([r if r!=additions[0] else "test:firecracker_fixtures\t"+r.split("\t",1)[1] for r in rows],"wrong target")
+          print("retained",len(retained),"sha256",digest(retained))
+          print("full",len(rows),"sha256",digest(rows))
+          print("PASS: 561 prior + 19 host worker native test outcomes, 22 exact targets, 477 distinct unqualified names; no provider or positive permit exercised")
           ' "$logs/test.txt"
           capture doc-test 8m cargo test --workspace --locked --doc --all-features
           capture docs 8m bash scripts/check.sh --docs
@@ -204,7 +208,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-journal-host-session-r4
+          name: linux-arm64-host-worker-r1
           path: ${{ runner.temp }}/native-proof
           if-no-files-found: warn
           retention-days: 7

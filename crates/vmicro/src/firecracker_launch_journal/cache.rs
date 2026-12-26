@@ -11,10 +11,12 @@ use super::spawn_lock::{
 use crate::purge_history::open_at;
 use std::ffi::CStr;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{FileExt as _, MetadataExt};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 
 const ASSETS: [&CStr; 2] = [c"vmlinux", c"rootfs.ext4"];
 
@@ -22,6 +24,7 @@ fn refuse(detail: &str) -> io::Error {
     io::Error::other(format!("HOLD: Firecracker cache {detail}"))
 }
 
+#[cfg(test)]
 fn input_asset(parent: &File, leaf: &CStr) -> io::Result<File> {
     let observed = open_at(parent, leaf, libc::O_PATH, 0)?;
     let meta = observed.metadata()?;
@@ -52,7 +55,7 @@ fn output_asset(parent: &File, leaf: &CStr) -> io::Result<File> {
 
 fn hash_asset(
     hash: &mut crate::Sha256State,
-    mut input: File,
+    input: File,
     mut output: Option<File>,
 ) -> io::Result<()> {
     let declared = input.metadata()?.len();
@@ -60,7 +63,7 @@ fn hash_asset(
     let mut buffer = vec![0; crate::IMAGE_CHUNK_BYTES];
     let mut streamed = 0_u64;
     loop {
-        let length = input.read(&mut buffer)?;
+        let length = input.read_at(&mut buffer, streamed)?;
         if length == 0 {
             break;
         }
@@ -105,15 +108,11 @@ fn digest_assets(directory: &File) -> io::Result<String> {
     Ok(format!("sha256:{}", hash.finish_hex()))
 }
 
-fn copy_object(source: &File, staging: &File, expected: &str) -> io::Result<()> {
+fn copy_held_object(inputs: [File; 2], staging: &File, expected: &str) -> io::Result<()> {
     let mut hash = crate::Sha256State::new();
     hash.update(b"vmicro-image-v1");
-    for name in ASSETS {
-        hash_asset(
-            &mut hash,
-            input_asset(source, name)?,
-            Some(output_asset(staging, name)?),
-        )?;
+    for (input, name) in inputs.into_iter().zip(ASSETS) {
+        hash_asset(&mut hash, input, Some(output_asset(staging, name)?))?;
     }
     if format!("sha256:{}", hash.finish_hex()) != expected || digest_object(staging)? != expected {
         return Err(refuse("copied bundle digest differs"));
@@ -218,11 +217,40 @@ impl LaunchScope<'_> {
         clippy::redundant_pub_crate,
         reason = "Private managed Spawn cache effect"
     )]
+    #[cfg(test)]
     pub(crate) fn pin_linux_bundle(
         &self,
         source: &Path,
         expected: &str,
         attempt: &str,
+    ) -> io::Result<(PathBuf, PathBuf)> {
+        self.pin_linux_bundle_with(expected, attempt, || {
+            let source = super::open_root(&source.canonicalize()?)?;
+            Ok([
+                input_asset(&source, ASSETS[0])?,
+                input_asset(&source, ASSETS[1])?,
+            ])
+        })
+    }
+
+    /// Use exact worker-held source descriptors, never the sender's pathname.
+    pub(crate) fn pin_linux_bundle_held(
+        &self,
+        kernel: &File,
+        rootfs: &File,
+        expected: &str,
+        attempt: &str,
+    ) -> io::Result<(PathBuf, PathBuf)> {
+        self.pin_linux_bundle_with(expected, attempt, || {
+            Ok([kernel.try_clone()?, rootfs.try_clone()?])
+        })
+    }
+
+    fn pin_linux_bundle_with(
+        &self,
+        expected: &str,
+        attempt: &str,
+        open_inputs: impl FnOnce() -> io::Result<[File; 2]>,
     ) -> io::Result<(PathBuf, PathBuf)> {
         self.verify_scope()?;
         if !crate::valid_digest(expected) || !super::canonical_run_id(attempt) {
@@ -237,10 +265,10 @@ impl LaunchScope<'_> {
         let object = match open_runtime_directory(&objects, &leaf) {
             Ok(held) => held,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let source = super::open_root(&source.canonicalize()?)?;
+                let inputs = open_inputs()?;
                 let stage_name = component(&format!("staging-{attempt}"))?;
                 let staged = make_runtime_child(&objects, &stage_name, 0o700)?;
-                copy_object(&source, &staged, expected)?;
+                copy_held_object(inputs, &staged, expected)?;
                 self.verify_scope()?;
                 verify_runtime_child(&self.root, c"images", &images)?;
                 verify_runtime_child(&images, c"objects", &objects)?;

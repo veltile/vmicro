@@ -55,12 +55,99 @@ fn open_tool(path: &Path) -> Result<File, String> {
         .map_err(|error| format!("cannot hold executable {}: {error}", path.display()))
 }
 
+/// Exact root enrollment file incarnation, not merely matching bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EnrolledToolSeal {
+    pub device: u64,
+    pub inode: u64,
+    pub mount: u64,
+    pub birth_seconds: i64,
+    pub birth_nanos: u32,
+}
+fn enrolled_seal(file: &File) -> Result<EnrolledToolSeal, String> {
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    let mut raw = std::mem::MaybeUninit::<libc::statx>::uninit();
+    let mask = libc::STATX_BTIME | libc::STATX_MNT_ID | libc::STATX_INO;
+    // SAFETY: retained fd and valid writable statx buffer.
+    if unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            mask,
+            raw.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    // SAFETY: successful statx initialized the requested fields.
+    let raw = unsafe { raw.assume_init() };
+    if raw.stx_mask & mask != mask
+        || raw.stx_ino != meta.ino()
+        || libc::makedev(raw.stx_dev_major, raw.stx_dev_minor) != meta.dev()
+        || raw.stx_mnt_id == 0
+        || raw.stx_btime.tv_sec <= 0
+        || raw.stx_btime.tv_nsec >= 1_000_000_000
+        || meta.ino() == 0
+    {
+        return Err("HOLD: enrolled tool incarnation unavailable".into());
+    }
+    Ok(EnrolledToolSeal {
+        device: meta.dev(),
+        inode: meta.ino(),
+        mount: raw.stx_mnt_id,
+        birth_seconds: raw.stx_btime.tv_sec,
+        birth_nanos: raw.stx_btime.tv_nsec,
+    })
+}
+
+#[derive(Debug)]
+struct HeldToolDir {
+    path: PathBuf,
+    file: File,
+    seal: EnrolledToolSeal,
+}
+fn root_tool_dir(file: &File) -> Result<EnrolledToolSeal, String> {
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o7022 != 0 {
+        return Err("HOLD: enrolled tool ancestor not root-controlled".into());
+    }
+    no_directory_acl(file)?;
+    enrolled_seal(file)
+}
+impl HeldToolDir {
+    fn open(path: &Path) -> Result<Self, String> {
+        let file = open_directory(path).map_err(|error| error.to_string())?;
+        let seal = root_tool_dir(&file)?;
+        Ok(Self {
+            path: path.into(),
+            file,
+            seal,
+        })
+    }
+    fn verify(&self) -> Result<(), String> {
+        let named = open_directory(&self.path).map_err(|error| error.to_string())?;
+        if root_tool_dir(&self.file)? != self.seal || root_tool_dir(&named)? != self.seal {
+            return Err("HOLD: enrolled tool ancestor changed".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct EnrolledCustody {
+    seal: EnrolledToolSeal,
+    ancestors: Vec<HeldToolDir>,
+}
+
 #[derive(Debug)]
 struct PinnedTool {
     path: PathBuf,
     file: File,
     identity: ExecutableIdentity,
     digest: String,
+    enrolled: Option<EnrolledCustody>,
 }
 impl PinnedTool {
     fn open(path: &Path, digest: &DigestFn<'_>) -> Result<Self, String> {
@@ -73,7 +160,23 @@ impl PinnedTool {
             file,
             identity,
             digest: value,
+            enrolled: None,
         };
+        tool.verify(digest)?;
+        Ok(tool)
+    }
+    fn open_enrolled(
+        path: &Path,
+        seal: EnrolledToolSeal,
+        digest: &DigestFn<'_>,
+    ) -> Result<Self, String> {
+        let ancestors = path
+            .ancestors()
+            .skip(1)
+            .map(HeldToolDir::open)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tool = Self::open(path, digest)?;
+        tool.enrolled = Some(EnrolledCustody { seal, ancestors });
         tool.verify(digest)?;
         Ok(tool)
     }
@@ -84,9 +187,17 @@ impl PinnedTool {
     }
     fn verify_named(&self) -> Result<(), String> {
         let held = self.file.metadata().map_err(|error| error.to_string())?;
-        let named = open_tool(&self.path)?
-            .metadata()
-            .map_err(|error| error.to_string())?;
+        let named = open_tool(&self.path)?;
+        if let Some(custody) = &self.enrolled {
+            for ancestor in &custody.ancestors {
+                ancestor.verify()?;
+            }
+            if enrolled_seal(&self.file)? != custody.seal || enrolled_seal(&named)? != custody.seal
+            {
+                return Err("HOLD: enrolled executable incarnation changed".into());
+            }
+        }
+        let named = named.metadata().map_err(|error| error.to_string())?;
         if tool_identity(&held)? != self.identity || tool_identity(&named)? != self.identity {
             return Err(format!(
                 "Firecracker executable identity changed: {}",
@@ -355,15 +466,82 @@ pub(crate) fn preflight_launch(
         gid,
         digest,
     )?;
-    let layout = super::firecracker_layout(paths.state, "firecracker", jail_id)?;
+    finish_launch(paths.state, jail_id, host)
+}
+
+fn finish_launch(
+    state: &Path,
+    jail_id: &str,
+    host: HostPreflight,
+) -> Result<LaunchPreflight, String> {
+    let layout = super::firecracker_layout(state, "firecracker", jail_id)?;
     super::refuse_existing_jail(&layout.attempt_dir)?;
-    verify_state_filesystem(paths.state)?;
-    verify_jail_namespace(paths.state, &layout)?;
+    verify_state_filesystem(state)?;
+    verify_jail_namespace(state, &layout)?;
     Ok(LaunchPreflight {
-        state: paths.state.into(),
+        state: state.into(),
         layout,
         host,
     })
+}
+
+/// Exact administrator-enrolled tool pins. They are not an authorization
+/// to launch; the private root worker still requires a verified dispatch.
+#[derive(Debug)]
+pub(crate) struct EnrolledPins<'a> {
+    pub firecracker: &'a str,
+    pub jailer: &'a str,
+    pub mkfs: &'a str,
+    pub version: &'a str,
+    pub seals: &'a [EnrolledToolSeal; 3],
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Worker-only real host preflight, with no PATH, caller env or CLI pin.
+pub(crate) fn preflight_enrolled_launch(
+    paths: PreflightPaths<'_>,
+    jail_id: &str,
+    pins: &EnrolledPins<'_>,
+    digest: &DigestFn<'_>,
+) -> Result<LaunchPreflight, String> {
+    let (uid, gid) = (pins.uid, pins.gid);
+    for (path, fixed) in [
+        (paths.firecracker, "/usr/libexec/veltile/firecracker"),
+        (paths.jailer, "/usr/libexec/veltile/jailer"),
+        (paths.mkfs, "/usr/libexec/veltile/mkfs.ext4"),
+    ] {
+        if path != Path::new(fixed) || path.canonicalize().map_err(|e| e.to_string())? != path {
+            return Err("worker tool path must be an absolute canonical enrolled object".into());
+        }
+    }
+    let firecracker = PinnedTool::open_enrolled(paths.firecracker, pins.seals[0], digest)?;
+    let jailer = PinnedTool::open_enrolled(paths.jailer, pins.seals[1], digest)?;
+    let mkfs = PinnedTool::open_enrolled(paths.mkfs, pins.seals[2], digest)?;
+    require_digest_pin(&firecracker.digest, pins.firecracker)?;
+    require_digest_pin(&jailer.digest, pins.jailer)?;
+    require_digest_pin(&mkfs.digest, pins.mkfs)?;
+    if super::exec_file_name(&firecracker.path).map_err(str::to_string)? != "firecracker" {
+        return Err("worker provider basename is not the reviewed firecracker".into());
+    }
+    let ownership = host_requirements(uid, gid)?;
+    let provider_version = firecracker.version(digest)?;
+    let jailer_version = jailer.version(digest)?;
+    verify_reviewed_versions(&provider_version, &jailer_version, Some(pins.version))?;
+    finish_launch(
+        paths.state,
+        jail_id,
+        HostPreflight {
+            firecracker,
+            jailer,
+            mkfs,
+            uid,
+            gid,
+            ownership,
+            provider_version,
+            jailer_version,
+        },
+    )
 }
 
 /// Check exact tools, reviewed vendor versions, privileges, KVM API and

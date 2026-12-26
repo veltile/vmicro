@@ -195,3 +195,38 @@ fn preflight_kvm_version_passes_explicit_zero_and_preserves_errno() -> io::Resul
     assert!(super::super::query_kvm_api(fd, |_, _, _| Ok(13)).is_err());
     Ok(())
 }
+
+#[test]
+fn enrolled_preflight_refuses_relative_tools_before_native_effect() {
+    let digest = "1".repeat(64);
+    let result = preflight_enrolled_launch(
+        PreflightPaths {
+            state: Path::new("/fixture/state"),
+            firecracker: Path::new("firecracker"),
+            jailer: Path::new("jailer"),
+            mkfs: Path::new("mkfs.ext4"),
+        },
+        "0123456789abcdef",
+        &EnrolledPins {
+            firecracker: &digest,
+            jailer: &digest,
+            mkfs: &digest,
+            version: "1.19.0",
+            seals: &[EnrolledToolSeal {
+                device: 1,
+                inode: 1,
+                mount: 1,
+                birth_seconds: 1,
+                birth_nanos: 0,
+            }; 3],
+            uid: 1000,
+            gid: 1000,
+        },
+        &fixture_digest,
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .contains("absolute canonical enrolled object")
+    );
+}

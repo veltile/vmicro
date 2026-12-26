@@ -50,7 +50,8 @@ mod preflight;
     reason = "Standalone provider fixtures do not consume the CLI preflight"
 )]
 pub(super) use preflight::{
-    HostPaths, HostPreflight, LaunchPreflight, PreflightPaths, preflight_host, preflight_launch,
+    EnrolledPins, EnrolledToolSeal, HostPaths, HostPreflight, LaunchPreflight, PreflightPaths,
+    preflight_enrolled_launch, preflight_host, preflight_launch,
 };
 
 #[cfg(target_os = "linux")]
@@ -65,6 +66,8 @@ mod held_peer;
 mod supervisor;
 #[cfg(target_os = "linux")]
 pub(super) use held_peer::ObservedProviderExit;
+#[cfg(target_os = "linux")]
+pub(super) use held_peer::WorkerParentProof;
 #[cfg(all(target_os = "linux", test))]
 #[allow(
     unused_imports,
@@ -1269,6 +1272,8 @@ fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> Vec<
 /// implementation can only be constructed from a durable launch intent.
 #[cfg(target_os = "linux")]
 pub(super) trait DirectLaunchGuard {
+    /// A durable intent alone is not a native provider admission.
+    fn verify_provider_admission(&self) -> std::io::Result<()>;
     fn verify_effect_scope(&self, state: &Path, jail_id: &str) -> std::io::Result<()>;
     fn prepare_effect_jail(&self, state: &Path, jail_id: &str) -> std::io::Result<()>;
     fn stage_effect_assets(&self) -> std::io::Result<()>;
@@ -2047,7 +2052,6 @@ pub(super) struct ProviderLifetime {
 pub(super) struct SpawnedVmm {
     pub vsock_socket: PathBuf,
     held: held_peer::HeldProvider,
-    reaper: Option<BoundChild>,
 }
 
 #[cfg(target_os = "linux")]
@@ -2069,14 +2073,7 @@ impl SpawnedVmm {
         Ok(Self {
             vsock_socket: layout.vsock_socket.clone(),
             held,
-            reaper: None,
         })
-    }
-
-    pub(super) fn take_reaper(&mut self) -> Result<BoundChild, String> {
-        self.reaper
-            .take()
-            .ok_or_else(|| "HOLD: provider has no directly owned parent".into())
     }
 
     pub(super) fn observe_guest_poweroff(
@@ -2671,7 +2668,7 @@ pub(super) fn spawn(
     attempt: &str,
     boot_args: &str,
     launch: &dyn DirectLaunchGuard,
-) -> Result<SpawnedVmm, String> {
+) -> Result<(SpawnedVmm, BoundChild), String> {
     if (attempt.len() != 32 || !attempt.bytes().all(|byte| byte.is_ascii_hexdigit()))
         || !matches!(spec.intent.as_str(), "create" | "resume")
         || spec.port != 1024
@@ -2687,6 +2684,9 @@ pub(super) fn spawn(
     // a change after durable reservation is instead retained on HOLD.
     prepared.revalidate(file_digest)?;
     prepared.check_bundle(&spec.kernel, &spec.rootfs)?;
+    launch
+        .verify_provider_admission()
+        .map_err(|error| error.to_string())?;
     let state = prepared.state();
     let fc = prepared.firecracker();
     let jailer = prepared.jailer();
@@ -2725,7 +2725,7 @@ pub(super) fn spawn(
         open_workspace_disk(&workspace, &metadata, &identity)?;
     }
     // From here, every failure leaves the created attempts in HOLD.
-    let outcome = (|| -> Result<SpawnedVmm, String> {
+    let outcome = (|| -> Result<(SpawnedVmm, BoundChild), String> {
         // The attempt directory is created EXCLUSIVELY (`create_dir`) —
         // the never-reused rule stays atomic against races — and is a
         // named artifact from that moment. A partial skeleton is evidence,
@@ -2847,11 +2847,13 @@ pub(super) fn spawn(
             prepared.provider_digest(),
             file_digest,
         )?;
-        Ok(SpawnedVmm {
-            vsock_socket: layout.vsock_socket.clone(),
-            held,
-            reaper: Some(bound),
-        })
+        Ok((
+            SpawnedVmm {
+                vsock_socket: layout.vsock_socket.clone(),
+                held,
+            },
+            bound,
+        ))
     })();
     outcome.map_err(|error| retain_spawn_failure(&error))
 }
