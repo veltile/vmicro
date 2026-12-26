@@ -1,10 +1,27 @@
 //! Completion evidence for Firecracker's external workspace. A stop alone
 //! never authorizes reuse. Only a completed purge can publish this record.
+#[cfg(test)]
 use super::{
     ReceiptArtifact, ReceiptStore, ResolvedPaths, StopReceipt, evidence_bytes, evidence_path,
     read_resume_receipt_ref, receipt_scope, sha256_hex,
 };
+#[cfg(test)]
 use std::{fs, path::PathBuf};
+
+#[cfg(target_os = "linux")]
+mod transaction;
+#[cfg(all(target_os = "linux", test))]
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "private integration fixture accessed by launch journal tests"
+)]
+pub(crate) use transaction::exercise_fixture;
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Private Linux retirement preflight consumed by the CLI"
+)]
+pub(super) use transaction::{purge_generation, read_completed, sibling_purge_binding_shape};
 
 /// The caller holds the lifecycle lock across admission and spawn. An
 /// owner-less create can never bind to a completed retirement, so a scoped
@@ -16,6 +33,7 @@ use std::{fs, path::PathBuf};
 // Structural debt (r11-s3 inventory): the helper signature mirrors the scenario table; reshaping deferred to a dedicated brief.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::redundant_pub_crate)]
+#[cfg(test)]
 pub(super) fn admit_create(
     name: &str,
     owner: Option<&str>,
@@ -46,12 +64,14 @@ pub(super) fn admit_create(
 // Consumed across the crate-root boundary from a non-exportable bin-crate
 // module tree; `clippy::redundant_pub_crate` cannot model that use.
 #[allow(clippy::redundant_pub_crate)]
+#[cfg(test)]
 pub(super) struct Proof {
     pub receipt: StopReceipt,
     directory: PathBuf,
     bytes: Vec<u8>,
 }
 
+#[cfg(test)]
 impl Proof {
     pub(super) fn current(name: &str, paths: &ResolvedPaths) -> Result<Self, String> {
         let directory = receipt_scope(name, paths)?.ok_or("missing receipt scope")?;
@@ -188,6 +208,7 @@ mod tests {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let paths = ResolvedPaths {
             state_dir: state.clone(),
+            #[cfg(not(target_os = "linux"))]
             config_path: state.join("config.toml"),
             config: crate::Config::default(),
         };
@@ -244,6 +265,7 @@ mod tests {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let paths = ResolvedPaths {
             state_dir: state.clone(),
+            #[cfg(not(target_os = "linux"))]
             config_path: state.join("config.toml"),
             config: crate::Config::default(),
         };
@@ -262,6 +284,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         let resolved = || ResolvedPaths {
             state_dir: state.clone(),
+            #[cfg(not(target_os = "linux"))]
             config_path: state.join("config.toml"),
             config: crate::Config::default(),
         };
@@ -300,24 +323,33 @@ mod tests {
                 fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
                 restrict_fixture_files(&d);
             }
-            let cmd = crate::Command::Purge {
-                name: "demo".into(),
-                generation: "acbd".into(),
-                attempt: Some(attempt.into()),
-                owner: Some("owner".into()),
-                disk_id: Some(disk.into()),
-                flush_guest: false,
-            };
-            assert_eq!(crate::run_resolved(cmd, &resolved()), 0);
-            assert_eq!(crate::status("demo", &paths), 129);
+            // Old pathname-shaped records cannot authorize the new Linux
+            // retirement route, even when the request asks for a flush.
+            for flush_guest in [false, true] {
+                let cmd = crate::Command::Purge {
+                    name: "demo".into(),
+                    generation: "acbd".into(),
+                    attempt: Some(attempt.into()),
+                    owner: Some("owner".into()),
+                    disk_id: Some(disk.into()),
+                    flush_guest,
+                };
+                assert_ne!(crate::run_resolved(cmd, &resolved()), 0);
+                assert_eq!(fs::read(&workspace).unwrap(), b"disk");
+                assert_eq!(
+                    fs::read_to_string(slot.join("provider.json")).unwrap(),
+                    manifest("acbd")
+                );
+                assert_eq!(fs::read_to_string(&receipt).unwrap(), body.to_string());
+                assert!(Proof::verified("demo", &paths).is_err());
+            }
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            fs::remove_dir_all(&slot).unwrap();
-            assert!(proof.publish(&paths).is_err());
-            fs::remove_file(&workspace).unwrap();
-            proof.publish(&paths).unwrap();
-        }
+        // Pure legacy-proof fixture: simulate pre-existing cleanup to exercise
+        // the historical receipt parser without calling a provider/Purge.
+        fs::remove_dir_all(&slot).unwrap();
+        assert!(proof.publish(&paths).is_err());
+        fs::remove_file(&workspace).unwrap();
+        proof.publish(&paths).unwrap();
         assert!(Proof::verified("demo", &paths).unwrap().matches(&target));
         let next = "cccccccccccccccccccccccccccccccc";
         assert!(admit_create("demo", Some("owner"), "abcd", next, next, &paths).is_ok());
