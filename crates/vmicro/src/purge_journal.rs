@@ -5,6 +5,8 @@ use crate::purge_history::{
     invalid_journal, open_at, open_directory_at,
 };
 #[cfg(test)]
+use std::cell::Cell;
+#[cfg(test)]
 use std::ffi::CString;
 #[cfg(test)]
 use std::fs::File;
@@ -33,6 +35,27 @@ static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 const SCOPE_FLOCK_ATTEMPTS: u32 = 3;
 const SCOPE_FLOCK_RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: how many scope-flock attempts the current thread has
+    /// entered, so `tests.rs` can pin the exhaustion path without widening
+    /// the production signature or sharing state between parallel tests.
+    static SCOPE_FLOCK_ATTEMPTS_ENTERED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The current thread's entered-attempt count for the flock-budget tests.
+#[cfg(test)]
+fn scope_flock_attempts_entered() -> u64 {
+    SCOPE_FLOCK_ATTEMPTS_ENTERED.with(Cell::get)
+}
+
+/// Forget the current thread's entered-attempt count: the budget tests
+/// measure exactly one acquisition.
+#[cfg(test)]
+fn reset_scope_flock_attempts() {
+    SCOPE_FLOCK_ATTEMPTS_ENTERED.with(|seen| seen.set(0));
+}
+
 /// Open the journal scope, retrying ONLY the transient contention indication
 /// of its non-blocking flock within the bounded budget. Every attempt
 /// performs the identical open and identity-check sequence and never blocks
@@ -53,6 +76,8 @@ fn open_scope_within_flock_budget(
     mode: libc::c_int,
 ) -> io::Result<HistoryScope> {
     for _ in 1..SCOPE_FLOCK_ATTEMPTS {
+        #[cfg(test)]
+        SCOPE_FLOCK_ATTEMPTS_ENTERED.with(|seen| seen.set(seen.get() + 1));
         match HistoryScope::open(state_root, name, mode) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(SCOPE_FLOCK_RETRY_BACKOFF);
@@ -60,6 +85,8 @@ fn open_scope_within_flock_budget(
             result => return result,
         }
     }
+    #[cfg(test)]
+    SCOPE_FLOCK_ATTEMPTS_ENTERED.with(|seen| seen.set(seen.get() + 1));
     HistoryScope::open(state_root, name, mode)
 }
 
