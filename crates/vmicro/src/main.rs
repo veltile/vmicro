@@ -1024,10 +1024,7 @@ fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
         }
         Command::NativePreflight => firecracker_native_preflight(paths),
         Command::Spawn => spawn_firecracker(paths),
-        Command::Image { command } => match command {
-            ImageCommand::Add { path, digest } => image_add(&path, digest.as_deref(), paths),
-            ImageCommand::Resolve { digest } => image_resolve(&digest, paths),
-        },
+        Command::Image { command } => run_linux_image(command, paths),
         Command::Exec {
             name,
             owner,
@@ -1068,6 +1065,14 @@ fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
             run_linux_lifecycle(command, paths)
         }
         Command::CopyIn { .. } | Command::ExportDiff { .. } => 2,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_image(command: ImageCommand, paths: &ResolvedPaths) -> u8 {
+    match command {
+        ImageCommand::Add { path, digest } => image_add(&path, digest.as_deref(), paths),
+        ImageCommand::Resolve { digest } => image_resolve(&digest, paths),
     }
 }
 

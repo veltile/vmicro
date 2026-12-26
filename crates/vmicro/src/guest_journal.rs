@@ -20,6 +20,18 @@ pub(super) struct Query {
     max_bytes: u32,
 }
 
+#[cfg(all(target_os = "linux", test))]
+impl Query {
+    /// Exact default CLI snapshot used by the retained Linux refusal fixture.
+    pub(super) const fn fixture_default() -> Self {
+        Self {
+            cursor: 0,
+            limit: 128,
+            max_bytes: 16_384,
+        }
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use micro_rpc::guest_logs::{LogError, LogPage, RETAINED_EVENTS};
 #[cfg(any(target_os = "linux", target_os = "macos"))]

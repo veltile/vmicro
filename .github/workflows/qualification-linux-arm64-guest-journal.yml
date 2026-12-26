@@ -2,7 +2,7 @@ name: Engine ARM64 runtime requalification
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-runtime-r2]
+    branches: [ci/qualification-linux-arm64-runtime-r3]
 
 permissions:
   actions: read
@@ -13,7 +13,7 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-runtime-r2' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-runtime-r3' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
@@ -22,8 +22,8 @@ jobs:
       run:
         shell: bash
     env:
-      BASE_SHA: 252f51465d803eb7ae3618e471268e1e70f61ab6
-      PRODUCT_TREE: ea2b569f903f38acabcf26a2df74ba72bf8c1058
+      BASE_SHA: b63547db0b7e00eef00ddf1e7326ab3ecbf35a08
+      PRODUCT_TREE: 7095ebfcc4f5bc5531fcd0fe3541a5b5a2be44d9
       PROOF_DIFF_KIND: M
       TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
       RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
@@ -43,6 +43,7 @@ jobs:
       CODEQL_WORKFLOW_BLOB: c398a166f1b621aa4c9f1f5149c6a67919240252
       EXPECTED_CARGO_LOCK: 90272bc9643aa8aa07c5b9fe21464d2c6c9fafa68a9049e222c5c88275978c2a
       EXPECTED_VERIFIER: 3616c26051bcef35bbe2edcc2b3da9f039cf8f4bdf39bbfe4cbd7be08cef1dfd
+      PRIOR_IMAGE_COMMIT: 252f51465d803eb7ae3618e471268e1e70f61ab6
       PRIOR_IMAGE_RUN: '52018846133'
       PRIOR_IMAGE_ARTIFACT: '17939856155'
       PRIOR_IMAGE_SIZE: '21465824'
@@ -78,7 +79,7 @@ jobs:
       - name: Require exact first-create event
         run: |
           test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = \
-            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-runtime-r2:1"
+            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-runtime-r3:1"
           python3 -I -B - <<'PY'
           import json, os, re
           with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
@@ -136,6 +137,7 @@ jobs:
               "$GITHUB_SHA" "$BASE_SHA" "$PRODUCT_TREE" "$(git rev-parse HEAD:"$file")" > "$RUNNER_TEMP/$directory/source.txt"
           done
           cp tests/inventory.txt "$RUNNER_TEMP/native-proof/inventory.txt"
+          printf 'prior unsuccessful run 52024323998\nprior raw test sha256 e48a73218bdf495bff82014bc5a07650c7ac61c3b920714bfda46b3dabac65bd\nprior raw lint sha256 3bf3633295d057dcc3c6247bede6817e64d11678ebf04ad1efa327ef967d336f\ncorrected Linux test API and extracted Linux CLI image dispatch\n' > "$RUNNER_TEMP/native-proof/prior-failed-run.txt"
       - name: Nonprovider ARM runner preflight
         run: |
           test "$(uname -s):$(uname -m)" = Linux:aarch64
@@ -302,10 +304,10 @@ jobs:
           def exact(actual,expected):
               assert all(type(actual.get(k)) is type(v) and actual[k]==v for k,v in expected.items())
           rid=int(os.environ["PRIOR_IMAGE_RUN"]); aid=int(os.environ["PRIOR_IMAGE_ARTIFACT"])
-          exact(run,{"id":rid,"workflow_id":469462374,"path":".github/workflows/qualification-linux-arm64-guest-journal.yml","head_sha":os.environ["BASE_SHA"],"head_branch":"ci/qualification-linux-arm64-final-r1","event":"push","status":"completed","conclusion":"success","run_attempt":1})
+          exact(run,{"id":rid,"workflow_id":469462374,"path":".github/workflows/qualification-linux-arm64-guest-journal.yml","head_sha":os.environ["PRIOR_IMAGE_COMMIT"],"head_branch":"ci/qualification-linux-arm64-final-r1","event":"push","status":"completed","conclusion":"success","run_attempt":1})
           for name in ("repository","head_repository"): exact(run[name],{"id":1494298072,"full_name":"veltile/vmicro"})
           exact(artifact,{"id":aid,"name":"engine-arm64-image-r1","size_in_bytes":int(os.environ["PRIOR_IMAGE_SIZE"]),"digest":"sha256:"+os.environ["PRIOR_IMAGE_ZIP_SHA256"],"expired":False})
-          exact(artifact["workflow_run"],{"id":rid,"repository_id":1494298072,"head_repository_id":1494298072,"head_sha":os.environ["BASE_SHA"],"head_branch":"ci/qualification-linux-arm64-final-r1"})
+          exact(artifact["workflow_run"],{"id":rid,"repository_id":1494298072,"head_repository_id":1494298072,"head_sha":os.environ["PRIOR_IMAGE_COMMIT"],"head_branch":"ci/qualification-linux-arm64-final-r1"})
           PY
           timeout 4m gh api "repos/veltile/vmicro/actions/artifacts/$PRIOR_IMAGE_ARTIFACT/zip" > "$archive"
           test "$(stat -c '%s' "$archive")" = "$PRIOR_IMAGE_SIZE"
@@ -339,11 +341,11 @@ jobs:
               assert small("agent-sha256.txt")==f"{pins['vmagent']}\n".encode()
               assert small("cargo-lock.txt")==f"{env['EXPECTED_CARGO_LOCK']}  Cargo.lock\n".encode()
               source=small("source.txt").decode("utf-8","strict")
-              assert f"head {env['BASE_SHA']}\n" in source and f"product-tree {env['PRIOR_IMAGE_PRODUCT']}\n" in source and "workflow 2591485184ad8767c89fadda62bec7f603d22aa6\n" in source
+              assert f"head {env['PRIOR_IMAGE_COMMIT']}\n" in source and f"product-tree {env['PRIOR_IMAGE_PRODUCT']}\n" in source and "workflow 2591485184ad8767c89fadda62bec7f603d22aa6\n" in source
               # This proves exact current guest/agent/build inputs are those
               # which produced the prior independently verified guest image.
               current=subprocess.check_output(["git","ls-tree","HEAD","crates/guest-agent","crates/micro-rpc","guest","Cargo.lock","Cargo.toml",".cargo","rust-toolchain.toml"])
-              agent_source=f"same native proof: {env['BASE_SHA']} run {env['PRIOR_IMAGE_RUN']} test sha256 {env['PRIOR_NATIVE_RECEIPT_SHA256']}\n".encode()+current+f"same built agent sha256 {pins['vmagent']}\n".encode()
+              agent_source=f"same native proof: {env['PRIOR_IMAGE_COMMIT']} run {env['PRIOR_IMAGE_RUN']} test sha256 {env['PRIOR_NATIVE_RECEIPT_SHA256']}\n".encode()+current+f"same built agent sha256 {pins['vmagent']}\n".encode()
               assert small("agent-source.txt")==agent_source
               combined=small("combined-proof.txt")
               assert hashlib.sha256(combined).hexdigest()=="5bd71db7f933fea87235fb76a5e5a5d7e46266540aaa963ed6303e8ffbf6649b"
@@ -527,7 +529,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: engine-arm64-runtime-static-r2
+          name: engine-arm64-runtime-static-r3
           path: ${{ runner.temp }}/static-engine-success
           if-no-files-found: error
           retention-days: 7
@@ -535,7 +537,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: engine-arm64-runtime-receipts-r2
+          name: engine-arm64-runtime-receipts-r3
           path: |
             ${{ runner.temp }}/native-proof
             ${{ runner.temp }}/static-engine-receipts

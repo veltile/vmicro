@@ -587,7 +587,16 @@ fn assert_unowned_guest_logs_refuse(paths: &crate::ResolvedPaths, exact: &Bindin
         // This fixture is stopped, stale and never has a provider socket.
         // A current complete binding is not live permission.
         assert_eq!(
-            crate::firecracker_guest::logs("alpha", owner, generation, attempt, paths),
+            crate::firecracker_guest::logs(
+                crate::guest_journal::Target {
+                    name: "alpha",
+                    owner,
+                    generation,
+                    attempt
+                },
+                crate::guest_journal::Query::fixture_default(),
+                paths,
+            ),
             2
         );
     }
