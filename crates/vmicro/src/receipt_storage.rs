@@ -266,6 +266,7 @@ mod tests {
         ));
         fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
         let paths = crate::ResolvedPaths {
+            #[cfg(not(target_os = "linux"))]
             config_path: state.join("config.toml"),
             config: crate::Config::default(),
             state_dir: state.clone(),
@@ -341,6 +342,7 @@ mod tests {
         ));
         fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
         let paths = crate::ResolvedPaths {
+            #[cfg(not(target_os = "linux"))]
             config_path: state.join("config.toml"),
             config: crate::Config::default(),
             state_dir: state.clone(),
@@ -456,6 +458,7 @@ mod tests {
         ));
         fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
         let paths = crate::ResolvedPaths {
+            #[cfg(not(target_os = "linux"))]
             config_path: state.join("config.toml"),
             config: crate::Config::default(),
             state_dir: state.clone(),
@@ -555,6 +558,7 @@ mod tests {
         ));
         fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
         let paths = crate::ResolvedPaths {
+            #[cfg(not(target_os = "linux"))]
             config_path: state.join("config.toml"),
             config: crate::Config::default(),
             state_dir: state.clone(),
@@ -657,6 +661,7 @@ mod tests {
         ));
         fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
         let paths = crate::ResolvedPaths {
+            #[cfg(not(target_os = "linux"))]
             config_path: state.join("config.toml"),
             config: crate::Config::default(),
             state_dir: state.clone(),
