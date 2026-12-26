@@ -3,6 +3,7 @@
 use super::{
     DirectoryIdentity, HistoryScope, JournalRecord, LockedPurgeJournal, NEXT_STAGE, PurgeBinding,
     PurgePhase, PurgeStamp, SCHEMA, invalid_journal, open_at, open_directory_at,
+    open_scope_within_flock_budget,
 };
 use crate::{purge_guard, purge_history};
 use std::ffi::CString;
@@ -441,7 +442,7 @@ pub(crate) fn recreation_evidence(
     name: &str,
     new_binding: Option<(&str, &str, &str)>,
 ) -> io::Result<PurgeBinding> {
-    let scope = HistoryScope::open(state_dir, name, libc::LOCK_SH)?;
+    let scope = open_scope_within_flock_budget(state_dir, name, libc::LOCK_SH)?;
     let (binding, completed) = retained_pointer_chain(state_dir, &scope, name)?;
     if let Some((owner, generation, attempt)) = new_binding
         && (owner != binding.owner_run_id

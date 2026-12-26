@@ -17,8 +17,45 @@ use std::path::Path;
 use std::sync::atomic::AtomicU64;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+/// The warm-up/retry budget for the journal scope's non-blocking flock: one
+/// initial acquisition plus two retries with a short backoff, the same shape
+/// as the helper-probe warm-up allowance. Under parallel load the release of
+/// the previous holder can be observed once as a raw EAGAIN
+/// (`io::ErrorKind::WouldBlock`) on the `LOCK_NB` flock — the recorded r28-b
+/// and r28-i2b gate flakes — so a contended acquisition gets a bounded
+/// second chance. Worst case is 2 x 200 ms backoffs = 400 ms of added wall
+/// time before the fail-closed refusal, and every other error still
+/// propagates immediately.
+const SCOPE_FLOCK_ATTEMPTS: u32 = 3;
+const SCOPE_FLOCK_RETRY_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Open the journal scope, retrying ONLY the transient contention indication
+/// of its non-blocking flock within the bounded budget. Every attempt
+/// performs the identical open and identity-check sequence and never blocks
+/// on the lock, so no attempt widens what may be locked and the
+/// intention/ownership discipline is unchanged; the final attempt's error —
+/// contention included — propagates exactly as a single attempt did. The
+/// open calls are plain (no `O_NONBLOCK`), so `WouldBlock` can only come from
+/// the `LOCK_NB` flock; any other error is a real refusal and is never retried.
+fn open_scope_within_flock_budget(
+    state_root: &Path,
+    name: &str,
+    mode: libc::c_int,
+) -> io::Result<HistoryScope> {
+    for _ in 1..SCOPE_FLOCK_ATTEMPTS {
+        match HistoryScope::open(state_root, name, mode) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(SCOPE_FLOCK_RETRY_BACKOFF);
+            }
+            result => return result,
+        }
+    }
+    HistoryScope::open(state_root, name, mode)
+}
 
 #[cfg(test)]
 enum JournalState<'a> {
@@ -171,8 +208,12 @@ enum SyncPoint {
 struct LockedPurgeJournal(HistoryScope);
 
 impl LockedPurgeJournal {
+    /// Take the exclusive journal scope. A transient flock contention
+    /// indication (EAGAIN on the `LOCK_NB` acquisition, observed under
+    /// parallel gate load) is retried within the bounded scope-flock budget;
+    /// every other refusal propagates immediately.
     pub(crate) fn lock(state_root: &Path, name: &str) -> io::Result<Self> {
-        HistoryScope::open(state_root, name, libc::LOCK_EX).map(Self)
+        open_scope_within_flock_budget(state_root, name, libc::LOCK_EX).map(Self)
     }
 
     #[cfg(test)]
