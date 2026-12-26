@@ -11,6 +11,7 @@ use crate::firecracker_launch_journal::ActiveLaunch;
 use crate::firecracker_launch_journal::LaunchScope;
 use crate::firecracker_launch_journal::StopKey;
 use crate::firecracker_launch_journal::lock_existing;
+use crate::firecracker_launch_journal::route_fence::require_route_free;
 use crate::jail_short_id;
 use micro_rpc::{ByteStreamDialer, shutdown_guest_checked};
 use std::time::Duration;
@@ -45,6 +46,7 @@ pub(super) fn stop(
     };
     {
         let lock = lock_existing(&paths.state_dir, name).map_err(|error| describe(&error))?;
+        require_route_free(&lock).map_err(|error| describe(&error))?;
         let scope = LaunchScope::from_held_guard(&paths.state_dir, name, &lock)
             .map_err(|error| describe(&error))?;
         let launch = scope
@@ -91,6 +93,9 @@ pub(super) fn stop(
 
 fn join_wait(paths: &ResolvedPaths, name: &str, key: StopKey<'_>) -> std::io::Result<Vec<u8>> {
     let lock = lock_existing(&paths.state_dir, name)?;
+    // This is the Stop caller's own final receipt publication, not the
+    // supervisor's independent reaper. Keep a new fence HOLD after unlock.
+    require_route_free(&lock)?;
     let scope = LaunchScope::from_held_guard(&paths.state_dir, name, &lock)?;
     scope.active(key)?.join_reaper()
 }

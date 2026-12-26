@@ -27,6 +27,7 @@ use crate::ResolvedPaths;
 use crate::firecracker_launch_journal::LaunchScope;
 use crate::firecracker_launch_journal::RetirementInput;
 use crate::firecracker_launch_journal::lock_existing;
+use crate::firecracker_launch_journal::route_fence::require_route_free;
 
 #[allow(
     clippy::redundant_pub_crate,
@@ -41,6 +42,7 @@ pub(crate) fn purge_generation(
         return Err("HOLD: Purge requires prior qualified terminal".into());
     }
     let lock = lock_existing(&paths.state_dir, expected.name).map_err(|error| error.to_string())?;
+    require_route_free(&lock).map_err(|error| error.to_string())?;
     let scope = LaunchScope::from_held_guard(&paths.state_dir, expected.name, &lock)
         .map_err(|error| error.to_string())?;
     // Missing/rebound CID lock is HOLD before destructive retirement.

@@ -57,6 +57,18 @@ use spawn_lock::CidGuard;
     reason = "Private Linux Spawn guard at the binary entry point"
 )]
 pub(super) use spawn_lock::LifecycleGuard;
+#[allow(
+    unused_imports,
+    clippy::redundant_pub_crate,
+    reason = "Pending route fence integration"
+)]
+pub(crate) use spawn_lock::route_fence;
+#[allow(
+    unused_imports,
+    clippy::redundant_pub_crate,
+    reason = "Dormant private route boot reservation"
+)]
+pub(crate) use spawn_lock::route_pair;
 
 const INTENT_SCHEMA: &str = "veltile.dev/firecracker-launch-intent/v1";
 const COMMIT_SCHEMA: &str = "veltile.dev/firecracker-launch-commit/v1";

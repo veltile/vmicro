@@ -151,6 +151,10 @@ pub(super) fn worker_entry() -> u8 {
         eprintln!("firecracker_runtime_refused: supervisor: {error}");
         return 2;
     }
+    if let Err(error) = crate::host_profile::require_unconfigured() {
+        eprintln!("firecracker_runtime_refused: supervisor: {error}");
+        return 2;
+    }
     let work = read_spec()
         .map_err(|error| error.to_string())
         .and_then(|input| {

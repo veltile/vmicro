@@ -562,3 +562,6 @@ impl CidGuard<'_> {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod route_fence;
+pub(crate) mod route_pair;

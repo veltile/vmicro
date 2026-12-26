@@ -520,6 +520,78 @@ fn pending_purge_reopens_real_held_authority_after_stage_and_unlink() -> io::Res
     Ok(())
 }
 
+fn assert_route_purge_fenced(exact: &Binding, paths: &crate::ResolvedPaths) -> io::Result<()> {
+    let input = RetirementInput {
+        name: &exact.name,
+        generation: &exact.generation,
+        attempt: &exact.attempt,
+        owner: &exact.owner,
+        disk: &exact.disk,
+    };
+    let blocked_purge = crate::firecracker_retirement::purge_generation(&input, true, paths)
+        .err()
+        .ok_or_else(|| io::Error::other("route Purge accepted unresolved marker"))?;
+    assert!(blocked_purge.contains("route custody not free"));
+    Ok(())
+}
+
+#[test]
+fn route_fence_blocks_actual_stop_and_purge_but_absent_preserves_exact_terminal() -> io::Result<()>
+{
+    let parent = Sandbox::new()?;
+    let root = Sandbox(parent.0.join("micro"));
+    let paths = crate::ResolvedPaths {
+        config_path: root.0.join("vmicro.toml"),
+        config: crate::Config::default(),
+        state_dir: root.0.clone(),
+    };
+    let lock = LifecycleGuard::acquire(&root.0, "alpha", false)?;
+    let scope = LaunchScope::from_held_guard(&root.0, "alpha", &lock)?;
+    let exact = binding("alpha");
+    let (_slot, pending) = staged_after_publish(&root, &scope, exact.clone(), 42)?;
+    positive_model(&pending, &scope, &root, &exact, 42)?;
+    let prior = scope
+        .active(StopKey {
+            generation: &exact.generation,
+            attempt: &exact.attempt,
+            owner: &exact.owner,
+        })?
+        .join_reaper()?;
+    drop(pending);
+    drop(scope);
+    drop(lock);
+    let stop = || {
+        crate::firecracker_stop::stop(
+            &exact.name,
+            Some(&exact.generation),
+            Some(&exact.attempt),
+            Some(&exact.owner),
+            true,
+            &paths,
+        )
+        .map_err(io::Error::other)
+    };
+    assert_eq!(stop()?, prior);
+    let marker = root.0.join("locks/.route-fence-v2.alpha.pending");
+    std::fs::write(&marker, b"partial route reservation")?;
+    let blocked_stop = stop()
+        .err()
+        .ok_or_else(|| io::Error::other("route Stop accepted unresolved marker"))?;
+    assert!(blocked_stop.to_string().contains("route custody not free"));
+    assert_route_purge_fenced(&exact, &paths)?;
+    // Independent observation must remain possible; the fixture terminal
+    // comes from existing storage/child-wait evidence, not a live VM.
+    assert_eq!(
+        crate::firecracker_guest::observe("alpha", &paths).map_err(io::Error::other)?["state"],
+        "stopped"
+    );
+    assert_eq!(std::fs::read(&marker)?, b"partial route reservation");
+    // Remove only our explicitly created marker in this owned test fixture.
+    std::fs::remove_file(&marker)?;
+    assert_eq!(stop()?, prior);
+    Ok(())
+}
+
 #[test]
 fn new_linux_guest_operations_require_latest_exact_owned_live_attempt() -> io::Result<()> {
     let parent = Sandbox::new()?;

@@ -360,3 +360,92 @@ fn unsupported_growth_refuses_before_configuration_tools_or_input() -> std::io::
     assert_eq!(std::fs::read(fixture.0.join("vmicro.toml"))?, b"not TOML [");
     Ok(())
 }
+
+fn route_fixture_lock(root: &std::path::Path, name: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(root.join(format!("{name}.lifecycle")))?;
+    Ok(())
+}
+
+fn route_cli_effect(fixture: &Fixture, verb: &str, name: &str) -> std::io::Result<String> {
+    let owner = format!("p{}", "1".repeat(64));
+    let generation = "2".repeat(32);
+    let attempt = "3".repeat(32);
+    let disk = "4".repeat(32);
+    let mut cmd = fixture.vmicro();
+    cmd.args([
+        verb,
+        "--name",
+        name,
+        "--owner",
+        &owner,
+        "--generation",
+        &generation,
+        "--attempt",
+        &attempt,
+        "--flush-guest",
+    ]);
+    if verb == "purge" {
+        cmd.args(["--disk-id", &disk]);
+    }
+    let output = cmd.output()?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    Ok(String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+#[test]
+fn route_fence_cli_stop_and_purge_refuse_only_exact_address_before_runtime() -> std::io::Result<()>
+{
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
+    let fixture = Fixture::create()?;
+    std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(fixture.0.join("vmicro.toml"), b"")?;
+    let state = fixture.0.join("state");
+    let locks = state.join("locks");
+    std::fs::DirBuilder::new().mode(0o700).create(&state)?;
+    std::fs::DirBuilder::new().mode(0o700).create(&locks)?;
+    route_fixture_lock(&locks, "alpha")?;
+    route_fixture_lock(&locks, "beta")?;
+    // A targeted pending file, orphaned intent/commit, and dangling alias
+    // must refuse before reading a launch or acquiring a CID lock.
+    for (leaf, link) in [
+        (".route-fence-v2.alpha.pending", false),
+        ("alpha.route-intent-v2.json", false),
+        ("alpha.route-commit-v2.json", false),
+        (".route-fence-v2.alpha.pending", true),
+    ] {
+        let marker = locks.join(leaf);
+        if link {
+            symlink("missing-fixture-target", &marker)?;
+        } else {
+            std::fs::write(&marker, b"partial")?;
+        }
+        for verb in ["stop", "purge"] {
+            let blocked = route_cli_effect(&fixture, verb, "alpha")?;
+            assert!(blocked.contains("route custody not free"), "{blocked}");
+            let unrelated = route_cli_effect(&fixture, verb, "beta")?;
+            assert!(!unrelated.contains("route custody not free"), "{unrelated}");
+        }
+        if link {
+            assert_eq!(
+                std::fs::read_link(&marker)?,
+                PathBuf::from("missing-fixture-target")
+            );
+        } else {
+            assert_eq!(std::fs::read(&marker)?, b"partial");
+        }
+        std::fs::remove_file(marker)?;
+        assert_eq!(std::fs::read_dir(&locks)?.count(), 2);
+        assert_eq!(std::fs::read_dir(&state)?.count(), 1);
+    }
+    for verb in ["stop", "purge"] {
+        let absent = route_cli_effect(&fixture, verb, "alpha")?;
+        assert!(!absent.contains("route custody not free"), "{absent}");
+    }
+    Ok(())
+}

@@ -368,6 +368,149 @@ fn require_running(peer: &OwnedFd) -> io::Result<()> {
     }
 }
 
+/// Independently retained direct child and executable pin, for the dormant
+/// private host transaction. A caller-supplied numeric PID or an inherited
+/// socketpair does not construct this proof. A separate coordinator still
+/// must authenticate itself to the engine and hold real admission authority.
+#[allow(dead_code, reason = "Private same-account coordinator not admitted")]
+pub(crate) struct PinnedHostChild<'a> {
+    child: &'a std::process::Child,
+    descriptor: OwnedFd,
+    executable: &'a File,
+    digest: &'a str,
+    hash_executable: fn(&File) -> io::Result<String>,
+    birth: u64,
+}
+
+#[cfg(test)]
+#[allow(dead_code, reason = "Private same-account coordinator not admitted")]
+impl<'a> PinnedHostChild<'a> {
+    // Fixture-only until the real launcher owns the direct Child from spawn
+    // through all observations. A previously waited Child must never be
+    // accepted by a production authority constructor.
+    #[cfg(test)]
+    pub(crate) fn capture(
+        child: &'a std::process::Child,
+        executable: &'a File,
+        digest: &'a str,
+        hash_executable: fn(&File) -> io::Result<String>,
+    ) -> io::Result<Self> {
+        // A held, unreaped direct Child keeps its PID from recycling, even
+        // when it exits before observation. Dead child is refused below.
+        // SAFETY: syscall transfers an owned pidfd on success.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0_u32) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful pidfd_open produced a new fd.
+        let descriptor =
+            unsafe { OwnedFd::from_raw_fd(i32::try_from(raw).map_err(io::Error::other)?) };
+        require_pidfs(&descriptor)?;
+        require_running(&descriptor)?;
+        let birth = current_birth(child.id())
+            .ok_or_else(|| io::Error::other("private host child birth unavailable"))?;
+        let pinned = Self {
+            child,
+            descriptor,
+            executable,
+            digest,
+            hash_executable,
+            birth,
+        };
+        pinned.verify_live()?;
+        Ok(pinned)
+    }
+}
+#[allow(dead_code, reason = "Private same-account coordinator not admitted")]
+impl PinnedHostChild<'_> {
+    fn verify_live(&self) -> io::Result<()> {
+        require_running(&self.descriptor)?;
+        let exe = File::open(format!("/proc/{}/exe", self.child.id()))?;
+        if current_birth(self.child.id()) != Some(self.birth)
+            || !same_executable_copy(&exe.metadata()?, &self.executable.metadata()?)
+            || (self.hash_executable)(self.executable)? != self.digest
+            || !same_executable_copy(
+                &File::open(format!("/proc/{}/exe", self.child.id()))?.metadata()?,
+                &self.executable.metadata()?,
+            )
+        {
+            return Err(io::Error::other(
+                "private host child executable or birth differs",
+            ));
+        }
+        require_running(&self.descriptor)
+    }
+
+    pub(crate) fn verify_stream(&self, stream: &UnixStream) -> io::Result<()> {
+        let cred = super::proc_identity::peer_credentials(stream)?;
+        let observed = peer_pidfd(stream)?;
+        require_running(&observed)?;
+        let given = File::from(observed.try_clone()?).metadata()?;
+        let own = File::from(self.descriptor.try_clone()?).metadata()?;
+        // SAFETY: geteuid reads current identity and takes no arguments.
+        if cred.uid != unsafe { libc::geteuid() }
+            || cred.pid != self.child.id()
+            || (given.dev(), given.ino()) != (own.dev(), own.ino())
+            || given.ino() == 0
+        {
+            return Err(io::Error::other(
+                "private host socket peer is not the held exact child",
+            ));
+        }
+        self.verify_live()?;
+        require_running(&observed)
+    }
+}
+
+/// Test-only parent-side counterpart for the actual pathname listener
+/// fixture. The directly spawning parent intentionally passes its own
+/// freshly opened PIDFS descriptor; never trusts a PID from argv.
+#[cfg(test)]
+#[allow(dead_code, reason = "Actual listener fixture is binary-test only")]
+pub(crate) fn verify_fixture_parent(
+    stream: &UnixStream,
+    inherited: &OwnedFd,
+    executable: &File,
+    digest: &str,
+    hash_executable: fn(&File) -> io::Result<String>,
+) -> io::Result<()> {
+    require_pidfs(inherited)?;
+    require_running(inherited)?;
+    let observed = peer_pidfd(stream)?;
+    require_running(&observed)?;
+    let given = File::from(observed.try_clone()?).metadata()?;
+    let own = File::from(inherited.try_clone()?).metadata()?;
+    let cred = super::proc_identity::peer_credentials(stream)?;
+    // SAFETY: geteuid/getppid read kernel process metadata, no arguments.
+    let (uid, parent) = unsafe { (libc::geteuid(), libc::getppid()) };
+    if cred.uid != uid
+        || cred.pid != u32::try_from(parent).map_err(io::Error::other)?
+        || (given.dev(), given.ino()) != (own.dev(), own.ino())
+        || given.ino() == 0
+    {
+        return Err(io::Error::other(
+            "private fixture peer is not the inherited actual parent",
+        ));
+    }
+    let birth =
+        current_birth(cred.pid).ok_or_else(|| io::Error::other("parent birth unavailable"))?;
+    let actual = File::open(format!("/proc/{}/exe", cred.pid))?;
+    if !same_executable_copy(&actual.metadata()?, &executable.metadata()?)
+        || hash_executable(executable)? != digest
+        || current_birth(cred.pid) != Some(birth)
+        || !same_executable_copy(
+            &File::open(format!("/proc/{}/exe", cred.pid))?.metadata()?,
+            &executable.metadata()?,
+        )
+    {
+        return Err(io::Error::other(
+            "private fixture parent executable/birth mismatch",
+        ));
+    }
+    require_running(inherited)?;
+    require_running(&observed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
