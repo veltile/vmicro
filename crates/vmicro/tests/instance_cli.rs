@@ -1,5 +1,5 @@
-#![cfg(unix)]
-//! CLI contract checks against a local reference relay process.
+//! Public CLI reference relay contract for non-Linux hosts. Linux exact owned runtime coverage is in `linux_instance_cli.rs`.
+#![cfg(all(unix, not(target_os = "linux")))]
 
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;

@@ -1,0 +1,35 @@
+{
+  "schema": "veltile.dev/micro-kernel-inputs/v1",
+  "repository": "veltile/vmicro",
+  "repository_id": 1494298072,
+  "workflow_id": 451547454,
+  "workflow_path": ".github/workflows/kernel.yml",
+  "run_id": 49032605921,
+  "run_attempt": 1,
+  "head_branch": "main",
+  "head_sha": "ee189462195dde5894f83731371775737379378b",
+  "artifacts": {
+    "arm64": {
+      "id": 16642989952,
+      "name": "kernel-arm64",
+      "size": 16372076,
+      "archive_sha256": "f2de59d7bdc39fd9d3fb6b2e29410fe57193303a3c2d3ad4e46282a179af9fa3",
+      "image": "Image",
+      "image_size": 52439552,
+      "image_sha256": "53a3e6a71ed2d5f8d8b76b0d293524ee3c22828d9afdbe0651fabb9e221b0b8f",
+      "config_size": 325591,
+      "config_sha256": "9410e7391db773d2b0ce240aea6a21e7e2c79242eb8c83fa59a9cbc7a8d6b7f1"
+    },
+    "x86_64": {
+      "id": 16642164151,
+      "name": "kernel-x86_64",
+      "size": 14685555,
+      "archive_sha256": "e3824748198db7bd6e7ac054bdfa9c4f2f0d2f1d5ba759ab3173b16dd0fd7bbf",
+      "image": "bzImage",
+      "image_size": 14873600,
+      "image_sha256": "791e3aeb479c6c166c662fd3bedfb7e0f3f29ad478eae83ca5f961c4190175a8",
+      "config_size": 147927,
+      "config_sha256": "4c27407e253d07bc3e604e7273e5b67f81364899a52897e023c0f8c4072a12af"
+    }
+  }
+}
