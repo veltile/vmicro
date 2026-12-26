@@ -2,7 +2,7 @@ name: Linux ARM64 L1 host kernel qualification
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-l1-kernel-r2]
+    branches: [ci/qualification-linux-arm64-l1-kernel-r3]
 
 permissions:
   actions: read
@@ -13,7 +13,7 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-l1-kernel-r2' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-l1-kernel-r3' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
@@ -22,8 +22,8 @@ jobs:
       run:
         shell: bash
     env:
-      BASE_SHA: 746c3b1142e1e44acc9060a16603d75d0e03581a
-      BASE_TREE: 62deba06cf0e428c3df97d8be94c64c703ce2af2
+      BASE_SHA: 3e0849a62a67175928951227278075efb29536da
+      BASE_TREE: 35137483773dc98e419c8bb96660b130b815848b
       BASE_KERNEL_ARTIFACT: '16642989952'
       BASE_KERNEL_RUN: '49032605921'
       BASE_KERNEL_HEAD: ee189462195dde5894f83731371775737379378b
@@ -47,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-l1-kernel-r2:1"
+          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-l1-kernel-r3:1"
           python3 -I -c 'import json,os; e=json.load(open(os.environ["GITHUB_EVENT_PATH"])); assert e["created"] is True and e["deleted"] is False and e["forced"] is False; assert e["before"]=="0"*40 and e["after"]==os.environ["GITHUB_SHA"] and e["ref"]==os.environ["GITHUB_REF"] and e["repository"]["id"]==1494298072 and e["repository"]["full_name"]=="veltile/vmicro"'
           test "$(uname -s):$(uname -m)" = Linux:aarch64
           test "$(id -u)" -ne 0
@@ -69,7 +69,7 @@ jobs:
           [[ ! -e "$receipts" && ! -e "$scratch" ]]
           mkdir -m 700 "$receipts" "$scratch"
           printf 'commit %s\nparent %s\nproduct-tree %s\nrun %s\narchitecture %s\n' "$GITHUB_SHA" "$BASE_SHA" "$BASE_TREE" "$GITHUB_RUN_ID" "$(uname -s -m)" > "$receipts/source.txt"
-          printf 'prior failed run 52021639812\nprior receipt 17940548302 SHA256 f9e2677f19c84b8ff229ef25997c2fe23266b0d8d2e99a484b09a473cc27d244\n' > "$receipts/prior-failed-run.txt"
+          printf 'prior failed run 52021639812\nprior receipt 17940548302 SHA256 f9e2677f19c84b8ff229ef25997c2fe23266b0d8d2e99a484b09a473cc27d244\nprior failed run 52022761721\nprior receipt 17940824274 SHA256 ca6ebf686bbab0c036aa73b02312ef86ac800ec7f530d3a98a66a55866b736f1\n' > "$receipts/prior-failed-run.txt"
           {
             uname -srm
             id -u
@@ -92,7 +92,8 @@ jobs:
           umask 077
           receipts="$RUNNER_TEMP/l1-kernel-receipts"
           scratch="$RUNNER_TEMP/l1-kernel-build"
-          trap 'rc=$?; printf "rootless-deps %s\n" "$rc" > "$receipts/dependency-status.txt"' EXIT
+          stage=module-probe
+          trap 'rc=$?; printf "rootless-deps %s %s\n" "$stage" "$rc" > "$receipts/dependency-status.txt"' EXIT
           missing=()
           for module in libelf openssl; do
             if pkg-config --print-errors --exists "$module" > "$receipts/pkg-$module-before.txt" 2>&1; then
@@ -103,23 +104,88 @@ jobs:
               missing+=("$module")
             fi
           done
-          if (( ${#missing[@]} == 0 )); then exit 0; fi
-          # The runner has no root privileges. Use its installed Ubuntu
-          # archive trust root and a NEW private signed index directory only.
-          keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
-          [[ -f "$keyring" && ! -L "$keyring" ]]
-          test "$(stat -c '%u' "$keyring")" = 0
-          mode=$(stat -c '%a' "$keyring")
-          (( (8#$mode & 022) == 0 ))
-          sha256sum "$keyring" > "$receipts/apt-trust-root.txt"
+          if (( ${#missing[@]} == 0 )); then stage=already-available; exit 0; fi
+          # Discover the installed Ubuntu keyring, rather than relying on one
+          # filename. Require root-owned non-writable parent directories and
+          # a real package-owned file; at most one root-owned symlink can
+          # directly point to another such package-owned file.
+          stage=archive-keyring-package
           aptroot="$scratch/apt-root"
           prefix="$scratch/dev-prefix"
           mkdir -m 700 "$aptroot" "$prefix"
-          mkdir -m 700 "$aptroot/empty" "$aptroot/lists" "$aptroot/archives"
-          cat > "$aptroot/sources.list" <<'APT'
-          deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://ports.ubuntu.com/ubuntu-ports noble main
-          deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://ports.ubuntu.com/ubuntu-ports noble-updates main
-          deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://ports.ubuntu.com/ubuntu-ports noble-security main
+          mkdir -m 700 "$aptroot/empty" "$aptroot/lists" "$aptroot/archives" "$aptroot/gnupg"
+          dpkg-query -W -f='${Package} ${Version} ${Architecture} ${Status}\n' ubuntu-keyring 2>&1 | tee "$receipts/apt-keyring-package.txt"
+          test "$(dpkg-query -W -f='${Status}' ubuntu-keyring)" = 'install ok installed'
+          dpkg-query -L ubuntu-keyring > "$receipts/apt-keyring-package-files.txt"
+          stage=archive-keyring-custody
+          cat > "$aptroot/resolve-keyring.py" <<'PYKEY'
+          import os,pathlib,re,stat,sys
+
+          def checked_chain(path, uid):
+              for directory in reversed(path.parents):
+                  st=directory.lstat()
+                  if not stat.S_ISDIR(st.st_mode) or st.st_uid!=uid or st.st_mode&0o022:
+                      raise ValueError(f"unsafe ancestor {directory} uid={st.st_uid} mode={oct(st.st_mode)}")
+
+          def checked_file(path, installed, uid):
+              checked_chain(path,uid)
+              st=path.lstat()
+              print(f"candidate {path} uid={st.st_uid} mode={oct(st.st_mode)}",file=sys.stderr)
+              if st.st_uid!=uid:
+                  raise ValueError("non-root file owner")
+              if stat.S_ISLNK(st.st_mode):
+                  target=pathlib.Path(os.path.normpath(path.parent/os.readlink(path)))
+                  print(f"direct target {target}",file=sys.stderr)
+                  if target not in installed or path.resolve(strict=True)!=target:
+                      raise ValueError("symlink target not exact package-owned path")
+                  checked_chain(target,uid)
+                  st=target.lstat()
+                  path=target
+              if not stat.S_ISREG(st.st_mode) or st.st_uid!=uid or st.st_mode&0o022 or not 0<st.st_size<=1<<20:
+                  raise ValueError(f"not safe regular keyring uid={st.st_uid} mode={oct(st.st_mode)} size={st.st_size}")
+              print(f"verified canonical file {path} uid={st.st_uid} mode={oct(st.st_mode)} size={st.st_size}",file=sys.stderr)
+              return path
+
+          if __name__=="__main__":
+              installed={pathlib.Path(s) for s in pathlib.Path(sys.argv[1]).read_text().splitlines() if s.startswith("/")}
+              parents={pathlib.Path("/usr/share/keyrings"),pathlib.Path("/etc/apt/trusted.gpg.d")}
+              pattern=re.compile(r"ubuntu-(?:archive-keyring|keyring-2018-archive)\.(?:gpg|asc)")
+              candidates={p for p in installed if p.parent in parents and pattern.fullmatch(p.name)}
+              print("package keyring candidates:",*[str(p) for p in sorted(candidates)],file=sys.stderr)
+              # Prefer the single archive-2018 key file when available.
+              for candidate in sorted(candidates,key=lambda p:("2018" not in p.name,str(p))):
+                  try:
+                      print(checked_file(candidate,candidates,0))
+                      break
+                  except (OSError,ValueError) as error:
+                      print(f"refused {candidate}: {error}",file=sys.stderr)
+              else:
+                  raise SystemExit("no verified Ubuntu archive keyring from installed package")
+          PYKEY
+          key_source=$(python3 -I "$aptroot/resolve-keyring.py" "$receipts/apt-keyring-package-files.txt" 2> "$receipts/apt-keyring-custody.txt") || { cat "$receipts/apt-keyring-custody.txt"; exit 1; }
+          cat "$receipts/apt-keyring-custody.txt"
+          sha256sum "$key_source" > "$receipts/apt-trust-root.txt"
+          stage=archive-key-fingerprint
+          # Ubuntu Security FAQ specifies this exact 2018 archive key.
+          # https://wiki.ubuntu.com/SecurityTeam/FAQ
+          fingerprint=F6ECB3762474EDA9D21B7022871920D1991BC93C
+          command -v gpg
+          command -v gpgv
+          gpg --no-options --homedir "$aptroot/gnupg" --batch --no-tty --import "$key_source" 2>&1 | tee "$receipts/apt-key-import.txt"
+          keyring="$aptroot/archive-2018.gpg"
+          gpg --no-options --homedir "$aptroot/gnupg" --batch --no-tty --export "$fingerprint" > "$keyring"
+          test -s "$keyring"
+          gpg --no-options --homedir "$aptroot/gnupg" --batch --no-tty --with-colons --show-keys "$keyring" > "$receipts/apt-key-fingerprint.txt"
+          test "$(awk -F: '$1=="pub"{n++} END{print n+0}' "$receipts/apt-key-fingerprint.txt")" = 1
+          test "$(awk -F: '$1=="fpr"{print $10;exit}' "$receipts/apt-key-fingerprint.txt")" = "$fingerprint"
+          sha256sum "$keyring" >> "$receipts/apt-trust-root.txt"
+          # The private keyring contains public material only; APT receives
+          # this exact keyring, never default trusted keys.
+          chmod 644 "$keyring"
+          cat > "$aptroot/sources.list" <<APT
+          deb [arch=arm64 signed-by=$keyring] https://ports.ubuntu.com/ubuntu-ports noble main
+          deb [arch=arm64 signed-by=$keyring] https://ports.ubuntu.com/ubuntu-ports noble-updates main
+          deb [arch=arm64 signed-by=$keyring] https://ports.ubuntu.com/ubuntu-ports noble-security main
           APT
           cat > "$aptroot/apt.conf" <<APT
           Dir::Etc::sourcelist "$aptroot/sources.list";
@@ -147,17 +213,21 @@ jobs:
           export APT_CONFIG="$aptroot/apt.conf"
           cp "$aptroot/sources.list" "$receipts/apt-sources.txt"
           cp "$aptroot/apt.conf" "$receipts/apt-config.txt"
+          stage=authenticated-index-download
           timeout 8m apt-get update 2>&1 | tee "$receipts/apt-update.txt"
           # Source authentication was required by apt. Preserve exact signed
           # InRelease hashes and the selected package stanzas; no latest
           # download, cache fallback or unverified URL is permitted.
+          stage=exact-index-signatures
           find "$aptroot/lists" -maxdepth 1 -type f -name '*InRelease' -print0 | sort -z | xargs -0 -r sha256sum > "$receipts/apt-index-digests.txt"
           test "$(wc -l < "$receipts/apt-index-digests.txt")" -eq 3
           command -v gpgv
           while read -r digest signed_index; do
             printf "%s  %s\n" "$digest" "$signed_index" | sha256sum --check --strict
-            gpgv --keyring "$keyring" "$signed_index" 2>&1
+            gpgv --status-fd 1 --keyring "$keyring" "$signed_index" 2>&1 | tee "$aptroot/gpgv-status.txt"
+            grep -E "^\[GNUPG:\] VALIDSIG ($fingerprint |.* $fingerprint$)" "$aptroot/gpgv-status.txt"
           done < "$receipts/apt-index-digests.txt" | tee "$receipts/apt-index-signatures.txt"
+          stage=index-provenance
           apt-get indextargets > "$receipts/apt-index-targets.txt"
           cat > "$aptroot/verify-package.py" <<'PY'
           import hashlib,json,pathlib,re,sys
@@ -216,12 +286,16 @@ jobs:
             esac
             # Match the already installed runtime exactly; never silently
             # select a newer candidate or replace a system library.
+            stage="installed-runtime-$module"
             version=$(dpkg-query -W -f='${Version}' "$runtime")
             test "$(dpkg-query -W -f='${Architecture}:${Status}' "$runtime")" = 'arm64:install ok installed'
             printf '%s runtime %s version %s\n' "$module" "$runtime" "$version" | tee -a "$receipts/apt-installed-runtime.txt"
+            stage="download-$runtime"
             fetch_exact "$runtime" "$version"
+            stage="download-$development"
             fetch_exact "$development" "$version"
           done
+          stage=private-headers-and-link
           export PKG_CONFIG_PATH="$prefix/usr/lib/aarch64-linux-gnu/pkgconfig:$prefix/usr/share/pkgconfig"
           export CPATH="$prefix/usr/include:$prefix/usr/include/aarch64-linux-gnu"
           export LIBRARY_PATH="$prefix/usr/lib/aarch64-linux-gnu"
@@ -235,6 +309,7 @@ jobs:
           gcc "$scratch/dev-link-check.c" -o "$scratch/dev-link-check" $(pkg-config --cflags --libs libelf openssl) 2>&1 | tee "$receipts/dev-link-check.txt"
           test -s "$scratch/dev-link-check"
           printf 'PKG_CONFIG_PATH=%s\nCPATH=%s\nLIBRARY_PATH=%s\n' "$PKG_CONFIG_PATH" "$CPATH" "$LIBRARY_PATH" >> "$GITHUB_ENV"
+          stage=complete
           echo 'PASS: missing dependencies resolved as exact signed-index rootless package data; no executable was launched' > "$receipts/dependency-outcome.txt"
       - name: Retrieve exact reviewed ARM baseline artifact and source tarball
         env:
@@ -416,7 +491,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-l1-kernel-r2
+          name: linux-arm64-l1-kernel-r3
           path: ${{ runner.temp }}/l1-kernel-artifact/
           include-hidden-files: true
           if-no-files-found: error
@@ -425,7 +500,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-l1-kernel-r2-receipts
+          name: linux-arm64-l1-kernel-r3-receipts
           path: ${{ runner.temp }}/l1-kernel-receipts/
           if-no-files-found: warn
           retention-days: 7
