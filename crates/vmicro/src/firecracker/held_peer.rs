@@ -318,6 +318,116 @@ pub(super) fn verify_guest_peer(
     require_running(&descriptor)
 }
 
+/// Same-stream root broker parent observation; not executable enrollment or
+/// dispatch authority. The worker independently retains this PIDFD.
+#[derive(Debug)]
+pub(crate) struct WorkerParentProof {
+    peer: OwnedFd,
+    lifetime: super::ProviderLifetime,
+    gid: u32,
+}
+
+impl WorkerParentProof {
+    pub(crate) fn observe(stream: &UnixStream) -> io::Result<Self> {
+        if !stream.local_addr()?.is_unnamed() || !stream.peer_addr()?.is_unnamed() {
+            return Err(io::Error::other(
+                "worker requires a broker-owned unnamed socketpair",
+            ));
+        }
+        let cred = super::proc_identity::peer_credentials(stream)?;
+        // SAFETY: process identity reads only; no signal or privilege change.
+        if unsafe { libc::getuid() } != 0
+            || unsafe { libc::geteuid() } != 0
+            || cred.uid != 0
+            || i64::from(cred.pid) != i64::from(unsafe { libc::getppid() })
+        {
+            return Err(io::Error::other(
+                "worker requires its exact direct root broker parent",
+            ));
+        }
+        let peer = peer_pidfd(stream)?;
+        require_running(&peer)?;
+        let inode = File::from(peer.try_clone()?).metadata()?;
+        let lifetime = super::ProviderLifetime {
+            pid: cred.pid,
+            birth: current_birth(cred.pid)
+                .ok_or_else(|| io::Error::other("broker birth missing"))?,
+            pidfs_device: inode.dev(),
+            pidfs_inode: inode.ino(),
+        };
+        let proof = Self {
+            peer,
+            lifetime,
+            gid: cred.gid,
+        };
+        proof.verify(stream)?;
+        Ok(proof)
+    }
+
+    pub(crate) const fn original_lifetime(&self) -> super::ProviderLifetime {
+        self.lifetime
+    }
+
+    /// The worker may observe its own live PIDFD only; never reconstruct
+    /// authority from a stored or caller-controlled PID.
+    pub(crate) fn self_lifetime() -> io::Result<(super::ProviderLifetime, OwnedFd)> {
+        let pid = std::process::id();
+        // SAFETY: process PID is the current worker itself.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(i32::try_from(raw).map_err(io::Error::other)?) };
+        require_pidfs(&fd)?;
+        require_running(&fd)?;
+        let meta = File::from(fd.try_clone()?).metadata()?;
+        let birth = current_birth(pid).ok_or_else(|| io::Error::other("worker birth missing"))?;
+        require_running(&fd)?;
+        Ok((
+            super::ProviderLifetime {
+                pid,
+                birth,
+                pidfs_device: meta.dev(),
+                pidfs_inode: meta.ino(),
+            },
+            fd,
+        ))
+    }
+
+    pub(crate) fn verify_self_lifetime(
+        fd: &OwnedFd,
+        expected: super::ProviderLifetime,
+    ) -> io::Result<()> {
+        require_pidfs(fd)?;
+        require_running(fd)?;
+        let meta = File::from(fd.try_clone()?).metadata()?;
+        if expected.pid != std::process::id()
+            || current_birth(expected.pid) != Some(expected.birth)
+            || meta.dev() != expected.pidfs_device
+            || meta.ino() != expected.pidfs_inode
+        {
+            return Err(io::Error::other("worker self PIDFD changed"));
+        }
+        require_running(fd)
+    }
+
+    pub(crate) fn verify(&self, stream: &UnixStream) -> io::Result<()> {
+        let cred = super::proc_identity::peer_credentials(stream)?;
+        // SAFETY: observe the actual current parent and local credentials.
+        if unsafe { libc::getuid() } != 0
+            || unsafe { libc::geteuid() } != 0
+            || cred.uid != 0
+            || cred.gid != self.gid
+            || i64::from(self.lifetime.pid) != i64::from(unsafe { libc::getppid() })
+        {
+            return Err(io::Error::other("worker broker parent changed"));
+        }
+        require_running(&self.peer)?;
+        verify_guest_peer(stream, self.lifetime)?;
+        require_running(&self.peer)
+    }
+}
+
 pub(super) fn wait_for_exit(peer: &OwnedFd, deadline: std::time::Instant) -> io::Result<()> {
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -430,6 +540,13 @@ mod tests {
         ] {
             assert!(stream.verify_owned_peer(wrong).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_parent_rejects_same_process_socketpair() -> io::Result<()> {
+        let (receiver, _sender) = UnixStream::pair()?;
+        assert!(WorkerParentProof::observe(&receiver).is_err());
         Ok(())
     }
 

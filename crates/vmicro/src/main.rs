@@ -55,6 +55,8 @@ mod firecracker_stop;
 mod firecracker_supervisor;
 #[cfg(target_os = "linux")]
 mod host_session;
+#[cfg(target_os = "linux")]
+mod host_worker;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hyperv;
@@ -128,6 +130,17 @@ fn config_path_from_env() -> PathBuf {
     )
 }
 
+/// Private Linux entry dispatch precedes generic CLI parsing and version
+/// output. No path or operand can authorize either entry.
+#[cfg(target_os = "linux")]
+fn internal_linux_entry() -> Option<Result<u8, String>> {
+    match std::env::args_os().nth(1)?.to_str()? {
+        firecracker_supervisor::INTERNAL => Some(Ok(firecracker_supervisor::worker_entry())),
+        host_worker::INTERNAL => Some(host_worker::entry()),
+        _ => None,
+    }
+}
+
 // CLI console contract: this function writes the pinned stderr protocol lines.
 #[allow(clippy::print_stderr)]
 fn resolve_paths(write_log: bool) -> Result<ResolvedPaths, String> {
@@ -162,6 +175,8 @@ fn resolve_paths(write_log: bool) -> Result<ResolvedPaths, String> {
         (PathBuf::from("/tmp/vmicro"), "default")
     };
     if write_log {
+        #[cfg(target_os = "linux")]
+        require_unmanaged_state_write(&state_dir)?;
         validate_state_root(&state_dir, true)?;
     }
     if write_log {
@@ -460,6 +475,16 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Some(result) = internal_linux_entry() {
+        return ExitCode::from(match result {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("{error}");
+                2
+            }
+        });
+    }
     let mut args = std::env::args_os().skip(1).peekable();
     let is_version = |arg: std::ffi::OsString| arg == "--version" || arg == "-V";
     let show_version = if args.peek().is_some_and(|arg| arg == "stop") {
@@ -479,13 +504,6 @@ fn main() -> ExitCode {
             }
         }
         return ExitCode::SUCCESS;
-    }
-    #[cfg(target_os = "linux")]
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == firecracker_supervisor::INTERNAL)
-    {
-        return ExitCode::from(firecracker_supervisor::worker_entry());
     }
     let cli = Cli::parse();
     ExitCode::from(run(cli.command))
@@ -948,11 +966,45 @@ fn run(command: Command) -> u8 {
     run_resolved(command, &paths)
 }
 
+/// Broker-owned root slots do not accept generic CLI guest/lifecycle
+/// commands, even from root with known exact operand strings. A separate
+/// fresh private typed operation worker must verify enrolled authority.
+#[cfg(target_os = "linux")]
+fn broker_managed_state(path: &std::path::Path) -> bool {
+    let root = std::path::Path::new("/var/lib/veltile/r");
+    path.starts_with(root)
+        || path
+            .canonicalize()
+            .is_ok_and(|named| named.starts_with(root))
+}
+
+#[cfg(target_os = "linux")]
+fn require_unmanaged_state_write(path: &std::path::Path) -> Result<(), String> {
+    // A nonexistent child beneath an existing alias also belongs to the
+    // broker. Resolve ancestors read-only, and never create through a
+    // parent-traversal path whose meaning can change during mkdir_all.
+    if broker_managed_state(path)
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        || path.ancestors().any(broker_managed_state)
+    {
+        return Err("HOLD: broker-managed root state requires private typed operation".into());
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
     if let Err(error) = validate_linux_operands(&command) {
         eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
+    if broker_managed_state(&paths.state_dir)
+        && !matches!(&command, Command::Capabilities | Command::NativePreflight)
+    {
+        eprintln!("HOLD: broker-managed root state requires private typed operation");
         return 2;
     }
     match command {
@@ -2476,12 +2528,23 @@ fn firecracker_native_preflight(paths: &ResolvedPaths) -> u8 {
 
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines, clippy::print_stderr)]
-fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
-    if let Err(error) = require_reviewed_linux_growth_architecture() {
+fn spawn_firecracker_owned(mut dispatch: host_worker::VerifiedDispatch) -> u8 {
+    if let Err(error) = dispatch.verify() {
         eprintln!("spawn: {error}");
         return 2;
     }
-    let (binding, kernel, rootfs, spec) = match resolved_firecracker_input(input) {
+    if let Err(error) = firecracker::require_atomic_provider_launch() {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
+    let Some(ready_pipe) = dispatch.take_ready() else {
+        eprintln!("spawn: HOLD: private Ready pipe missing");
+        return 2;
+    };
+    let paths = dispatch.paths();
+    let input = dispatch.input();
+    let binding = dispatch.binding().clone();
+    let spec = match dispatch.launch_spec() {
         Ok(value) => value,
         Err(error) => {
             eprintln!("spawn: {error}");
@@ -2492,7 +2555,7 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
     let attempt_id = binding.attempt.clone();
     // Read-only host/tool admission precedes even the lifecycle lock.
     // A routinely unsupported host must not claim a generation or CID.
-    let prepared = match prepare_firecracker_launch(paths, &binding) {
+    let prepared = match dispatch.prepare() {
         Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("spawn: {error}");
@@ -2502,6 +2565,10 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
     let disk_id = binding.disk.clone();
     let digest = binding.image_digest.clone();
     let resume = spec.intent == "resume";
+    if let Err(error) = dispatch.verify() {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
     let lifecycle = match firecracker_launch_journal::LifecycleGuard::acquire(
         &paths.state_dir,
         &spec.name,
@@ -2543,15 +2610,16 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
         eprintln!("spawn: {error}");
         return 2;
     }
-    let Some(source) = kernel.parent() else {
-        eprintln!("spawn: pinned Linux image has no bundle root");
-        return 2;
-    };
-    if rootfs.parent() != Some(source) || spec.initrd.is_some() {
-        eprintln!("spawn: Linux pinned bundle requires exact kernel/rootfs assets");
+    if let Err(error) = dispatch.verify() {
+        eprintln!("spawn: {error}");
         return 2;
     }
-    let (kernel, rootfs) = match scope.pin_linux_bundle(source, &digest, &attempt_id) {
+    let (kernel, rootfs) = match scope.pin_linux_bundle_held(
+        dispatch.kernel(),
+        dispatch.rootfs(),
+        &digest,
+        &attempt_id,
+    ) {
         Ok(bundle) => bundle,
         Err(error) => {
             eprintln!("spawn: cannot pin boot bundle: {error}");
@@ -2563,6 +2631,7 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
     if let Err(error) = prepared
         .revalidate(&hash_file)
         .and_then(|()| prepared.check_bundle(&kernel, &rootfs))
+        .and_then(|()| dispatch.verify())
     {
         eprintln!("spawn: {error}");
         return 2;
@@ -2583,6 +2652,7 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
             return 2;
         }
     };
+    let launch_guard = dispatch.launch_guard(&intent);
     let result = firecracker::spawn(
         &firecracker::SpawnSpec {
             name: spec.name.clone(),
@@ -2603,10 +2673,10 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
         &hash_file,
         &attempt_id,
         &boot_args,
-        &intent,
+        &launch_guard,
     );
     match result {
-        Ok(mut spawned) => {
+        Ok((spawned, reaper)) => {
             let recorded = (|| -> Result<(), String> {
                 let identity = spawned.provider_witness()?;
                 let instance = Instance {
@@ -2636,7 +2706,7 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
                     .map_err(|error| format!("launch commitment: {error}"))?;
                 Ok(())
             })();
-            match recorded {
+            let ready = match recorded {
                 Ok(()) => {
                     let owner = spec.owner_run_id.as_deref().unwrap_or_default();
                     let key = firecracker_launch_journal::StopKey {
@@ -2644,31 +2714,66 @@ fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
                         attempt: &attempt_id,
                         owner,
                     };
-                    let prepared =
-                        firecracker_supervisor::ready_from_scope(&scope, key, &spec.name, input);
-                    let (ready, reaper) = match prepared
-                        .and_then(|ready| spawned.take_reaper().map(|r| (ready, r)))
-                    {
-                        Ok(value) => value,
-                        Err(error) => {
-                            eprintln!("spawn: {error}");
-                            return 2;
-                        }
-                    };
+                    firecracker_supervisor::ready_from_scope(&scope, key, &spec.name, input)
+                        .map_err(|error| {
+                            (
+                                firecracker_launch_journal::UncertainReason::ReadyObservation,
+                                error,
+                            )
+                        })
+                }
+                Err(error) => Err((
+                    firecracker_launch_journal::UncertainReason::CommitPublication,
+                    error,
+                )),
+            };
+            match ready {
+                Ok(ready) => {
                     drop(intent);
                     drop(scope);
                     drop(lifecycle);
-                    firecracker_supervisor::announce_and_reap(paths, &ready, reaper)
+                    // A stale broker cannot receive a Ready grant after effects.
+                    // Preserve the actual child and wait receipt even if the
+                    // private channel was lost.
+                    let ready_pipe = dispatch.verify().is_ok().then_some(ready_pipe);
+                    firecracker_supervisor::announce_and_reap(
+                        paths,
+                        &ready,
+                        reaper,
+                        ready_pipe,
+                        dispatch.ready_identity(),
+                    )
                 }
-                Err(what) => {
-                    eprintln!("spawn: {}", firecracker::retain_spawn_failure(&what));
-                    2
+                Err((reason, error)) => {
+                    eprintln!("spawn: {}", firecracker::retain_spawn_failure(&error));
+                    let uncertain = intent.uncertain_child(reaper.original_provider(), reason);
+                    if let Err(error) = uncertain.persist(&scope) {
+                        eprintln!("spawn: HOLD: could not persist uncertainty: {error}");
+                    }
+                    drop(intent);
+                    drop(scope);
+                    drop(lifecycle);
+                    drop(ready_pipe);
+                    firecracker_supervisor::retain_uncertain_and_reap(paths, &uncertain, reaper)
                 }
             }
         }
-        Err(e) => {
-            eprintln!("spawn: {e}");
+        Err(firecracker::SpawnFailure::BeforeChild(error)) => {
+            eprintln!("spawn: {error}");
             2
+        }
+        Err(firecracker::SpawnFailure::AfterChild {
+            error,
+            stage,
+            child,
+        }) => {
+            eprintln!("spawn: {error}");
+            let uncommitted = intent.uncommitted_launch(stage);
+            drop(intent);
+            drop(scope);
+            drop(lifecycle);
+            drop(ready_pipe);
+            firecracker_supervisor::retain_uncommitted_and_reap(paths, &uncommitted, child)
         }
     }
 }
@@ -5704,194 +5809,8 @@ fn begin_bound_guest_operation(
     })
 }
 
-// Small std-only SHA-256 implementation so --version hashes the executable
-// without adding a runtime dependency.
-/// Incremental SHA-256: images are hashed while they stream through
-/// bounded chunks, so peak memory never scales with the bundle size.
-struct Sha256State {
-    h: [u32; 8],
-    len_bytes: u64,
-    tail: [u8; 64],
-    tail_len: usize,
-}
-
-impl Sha256State {
-    const fn new() -> Self {
-        Self {
-            h: [
-                0x6a09_e667u32,
-                0xbb67_ae85,
-                0x3c6e_f372,
-                0xa54f_f53a,
-                0x510e_527f,
-                0x9b05_688c,
-                0x1f83_d9ab,
-                0x5be0_cd19,
-            ],
-            len_bytes: 0,
-            tail: [0; 64],
-            tail_len: 0,
-        }
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.len_bytes = self.len_bytes.wrapping_add(data.len() as u64);
-        if self.tail_len > 0 {
-            let take = (64 - self.tail_len).min(data.len());
-            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&data[..take]);
-            self.tail_len += take;
-            data = &data[take..];
-            if self.tail_len == 64 {
-                let block = self.tail;
-                sha256_compress(&mut self.h, &block);
-                self.tail_len = 0;
-            }
-        }
-        let (blocks, rest) = data.as_chunks::<64>();
-        for block in blocks {
-            sha256_compress(&mut self.h, block);
-        }
-        if !rest.is_empty() {
-            self.tail[..rest.len()].copy_from_slice(rest);
-            self.tail_len = rest.len();
-        }
-    }
-
-    fn finish_hex(mut self) -> String {
-        let bit_len = self.len_bytes.wrapping_mul(8);
-        let rem = (self.tail_len + 1) % 64;
-        let zeros = (56 + 64 - rem) % 64;
-        let mut block = [0u8; 128];
-        block[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
-        let mut i = self.tail_len;
-        block[i] = 0x80;
-        i += 1;
-        i += zeros; // the padding bytes are already zero
-        block[i..i + 8].copy_from_slice(&bit_len.to_be_bytes());
-        i += 8;
-        debug_assert_eq!(i % 64, 0);
-        for chunk in block[..i].as_chunks::<64>().0 {
-            sha256_compress(&mut self.h, chunk);
-        }
-        let mut hex = String::with_capacity(self.h.len() * 8);
-        for word in self.h {
-            use std::fmt::Write as _;
-            // fmt::Write for `String` is infallible.
-            let _ = write!(hex, "{word:08x}");
-        }
-        hex
-    }
-}
-
-// The working variables a..h follow the SHA-256 specification's own
-// single-letter naming (FIPS 180-4 section 6.2.2).
-// Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::many_single_char_names)]
-fn sha256_compress(h: &mut [u32; 8], block: &[u8; 64]) {
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-    let mut w = [0u32; 64];
-    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
-        w[i] = u32::from_be_bytes(*chunk);
-    }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
-    }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
-    for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ (!e & g);
-        let t1 = hh
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(K[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let t2 = s0.wrapping_add(maj);
-        hh = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(t1);
-        d = c;
-        c = b;
-        b = a;
-        a = t1.wrapping_add(t2);
-    }
-    for (state, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-        *state = state.wrapping_add(value);
-    }
-}
+mod sha256;
+use sha256::Sha256State;
 
 /// One-shot SHA-256 over an in-memory slice.
 fn sha256_hex(input: &[u8]) -> String {
@@ -5939,6 +5858,24 @@ mod tests {
     // Test-only module: fail-fast unwrap/panic keeps a broken fixture
     // loud. Scoped test allowance sanctioned by the r11-s3 brief.
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn image_import_fences_broker_state_before_path_creation_or_log() {
+        use std::path::Path;
+        for raw in [
+            "/var/lib/veltile/r",
+            "/var/lib/veltile/r/0123456789abcdefabcd/not-created",
+            "/var/lib/veltile/other/../r/not-created",
+        ] {
+            assert!(
+                crate::require_unmanaged_state_write(Path::new(raw)).is_err(),
+                "{raw}"
+            );
+        }
+        assert!(
+            crate::require_unmanaged_state_write(Path::new("/tmp/vmicro-ordinary-fixture")).is_ok()
+        );
+    }
     #[cfg(unix)]
     #[cfg(unix)]
     #[test]

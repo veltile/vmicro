@@ -41,6 +41,7 @@ pub(super) use retirement::RetirementInput;
 pub(super) use retirement::{ProofSeal, RetirementAnchor, RetirementSource};
 mod runtime;
 mod spawn_lock;
+mod uncertain;
 #[allow(
     clippy::redundant_pub_crate,
     reason = "Private binary journal API consumed by the Linux Stop entry point"
@@ -57,6 +58,11 @@ use spawn_lock::CidGuard;
     reason = "Private Linux Spawn guard at the binary entry point"
 )]
 pub(super) use spawn_lock::LifecycleGuard;
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Private binary reaper bridge requires restricted visibility under unreachable_pub"
+)]
+pub(super) use uncertain::{UncertainLaunch, UncertainReason, UncommittedLaunch};
 
 const INTENT_SCHEMA: &str = "veltile.dev/firecracker-launch-intent/v1";
 const COMMIT_SCHEMA: &str = "veltile.dev/firecracker-launch-commit/v1";
@@ -422,6 +428,18 @@ impl PublishedIntent<'_> {
         Ok(())
     }
 
+    /// Exact durable intent evidence for the independent root-owned
+    /// pending-provider dispatch receipt; no lifecycle grant is produced.
+    pub(super) fn pending_dispatch_intent(&self) -> io::Result<(&Binding, &str, u32, String)> {
+        self.verify()?;
+        Ok((
+            &self.record.binding,
+            &self.record.boot,
+            self.record.cid,
+            sha256_hex(&self.bytes),
+        ))
+    }
+
     /// Bind guest shutdown to the attempt before delivering the boot source.
     /// The guest can read the discriminator; host trust still requires the
     /// exact provider peer and independently observed exit.
@@ -580,6 +598,28 @@ fn component(name: &str) -> io::Result<CString> {
 }
 
 impl crate::firecracker::DirectLaunchGuard for PublishedIntent<'_> {
+    fn verify_provider_admission(&self) -> io::Result<()> {
+        Err(io::Error::other(
+            "HOLD: durable launch intent alone cannot admit a provider",
+        ))
+    }
+
+    fn provider_cgroup(&self) -> io::Result<&crate::firecracker::HeldProviderCgroup> {
+        Err(io::Error::other(
+            "HOLD: launch intent alone has no enrolled cgroup",
+        ))
+    }
+
+    fn persist_pending_provider(
+        &self,
+        _: crate::firecracker::PendingChildSeal,
+        _: crate::firecracker::CgroupSeal,
+    ) -> io::Result<()> {
+        Err(io::Error::other(
+            "HOLD: launch intent alone cannot grant provider release",
+        ))
+    }
+
     fn verify_effect_scope(&self, state: &Path, jail_id: &str) -> io::Result<()> {
         self.verify()?;
         if state != self.scope.state_path
@@ -619,15 +659,40 @@ impl crate::firecracker::DirectLaunchGuard for PublishedIntent<'_> {
         self.verify_cache_assets()
     }
 
-    /// Guard for the future persistent parent. The log and argv scope are
-    /// derived from the exact staged manifest and held journal directory,
-    /// never from an arbitrary caller-supplied log pathname.
     fn open_supervised_jailer_log(
         &self,
         state: &Path,
         jail_id: &str,
         firecracker: &Path,
     ) -> io::Result<File> {
+        self.open_supervised_output(state, jail_id, firecracker, c"jailer.log")
+    }
+    fn open_supervised_jailer_audit(
+        &self,
+        state: &Path,
+        jail_id: &str,
+        firecracker: &Path,
+    ) -> io::Result<File> {
+        self.open_supervised_output(state, jail_id, firecracker, c"jailer.log.audit.json")
+    }
+    fn verify_supervised_jailer_outputs(
+        &self,
+        state: &Path,
+        jail_id: &str,
+        firecracker: &Path,
+        outputs: [&File; 2],
+    ) -> io::Result<()> {
+        let jail = self.supervised_jail(state, jail_id, firecracker)?;
+        verify_supervised_output(&jail, c"jailer.log", outputs[0])?;
+        verify_supervised_output(&jail, c"jailer.log.audit.json", outputs[1])?;
+        self.verify_staged()
+    }
+}
+
+impl PublishedIntent<'_> {
+    /// Open exact staged private attempt directory, independently of any
+    /// caller-supplied output path.
+    fn supervised_jail(&self, state: &Path, jail_id: &str, firecracker: &Path) -> io::Result<File> {
         self.verify_staged()?;
         let exec = crate::firecracker::exec_file_name(firecracker).map_err(io::Error::other)?;
         if state != self.scope.state_path
@@ -647,22 +712,47 @@ impl crate::firecracker::DirectLaunchGuard for PublishedIntent<'_> {
             ));
         }
         let executable = open_directory_at(&self.scope.root, &component(&exec)?)?;
-        let jail = open_directory_at(&executable, &component(jail_id)?)?;
-        let held = open_at(
+        open_directory_at(&executable, &component(jail_id)?)
+    }
+
+    fn open_supervised_output(
+        &self,
+        state: &Path,
+        jail_id: &str,
+        firecracker: &Path,
+        leaf: &CStr,
+    ) -> io::Result<File> {
+        let jail = self.supervised_jail(state, jail_id, firecracker)?;
+        let output = open_at(
             &jail,
-            c"jailer.log",
+            leaf,
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             0o600,
         )?;
-        held.sync_all()?;
+        output.sync_all()?;
         jail.sync_all()?;
         self.verify_staged()?;
-        let named = open_at(&jail, c"jailer.log", libc::O_RDONLY, 0)?;
-        if file_identity(&held)? != file_identity(&named)? {
-            return Err(io::Error::other("HOLD: supervised log identity changed"));
-        }
-        Ok(held)
+        verify_supervised_output(&jail, leaf, &output)?;
+        Ok(output)
     }
+}
+
+fn verify_supervised_output(jail: &File, leaf: &CStr, held: &File) -> io::Result<()> {
+    let named = open_at(jail, leaf, libc::O_RDONLY, 0)?;
+    let meta = held.metadata()?;
+    // SAFETY: read only effective uid; fixtures remain nonroot.
+    let owner = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.uid() != owner
+        || meta.nlink() != 1
+        || meta.mode() & 0o7777 != 0o600
+        || file_identity(held)? != file_identity(&named)?
+    {
+        return Err(io::Error::other(
+            "HOLD: supervised log or audit identity changed",
+        ));
+    }
+    Ok(())
 }
 
 #[allow(

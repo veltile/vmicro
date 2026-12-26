@@ -50,7 +50,8 @@ mod preflight;
     reason = "Standalone provider fixtures do not consume the CLI preflight"
 )]
 pub(super) use preflight::{
-    HostPaths, HostPreflight, LaunchPreflight, PreflightPaths, preflight_host, preflight_launch,
+    EnrolledPins, EnrolledToolSeal, HostPaths, HostPreflight, LaunchPreflight, PreflightPaths,
+    preflight_enrolled_launch, preflight_host, preflight_launch,
 };
 
 #[cfg(target_os = "linux")]
@@ -65,18 +66,24 @@ mod held_peer;
 mod supervisor;
 #[cfg(target_os = "linux")]
 pub(super) use held_peer::ObservedProviderExit;
-#[cfg(all(target_os = "linux", test))]
-#[allow(
-    unused_imports,
-    reason = "Standalone provider fixture target does not include journal tests"
-)]
-pub(super) use supervisor::fixture_observation;
+#[cfg(target_os = "linux")]
+pub(super) use held_peer::WorkerParentProof;
 #[cfg(target_os = "linux")]
 #[allow(
     unused_imports,
     reason = "Child observation is consumed by the private qualified terminal journal"
 )]
-pub(super) use supervisor::{BoundChild, ChildExit, WaitOutcome};
+pub(super) use supervisor::{
+    BoundChild, CgroupEnrollment, CgroupSeal, ChildExit, DirectChildIdentity, EarlyFailureStage,
+    HeldProviderCgroup, PendingChildSeal, ProviderBudget, ProviderLimits, UncommittedChild,
+    UncommittedExit, WaitOutcome,
+};
+#[cfg(all(target_os = "linux", test))]
+#[allow(
+    unused_imports,
+    reason = "Standalone provider fixture target does not include journal tests"
+)]
+pub(super) use supervisor::{fixture_observation, fixture_uncommitted};
 
 #[cfg(unix)]
 const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -1269,6 +1276,14 @@ fn jailer_argv(name: &str, fc: &Path, chroot: &Path, uid: u32, gid: u32) -> Vec<
 /// implementation can only be constructed from a durable launch intent.
 #[cfg(target_os = "linux")]
 pub(super) trait DirectLaunchGuard {
+    /// A durable intent alone is not a native provider admission.
+    fn verify_provider_admission(&self) -> std::io::Result<()>;
+    fn provider_cgroup(&self) -> std::io::Result<&HeldProviderCgroup>;
+    fn persist_pending_provider(
+        &self,
+        child: PendingChildSeal,
+        cgroup: CgroupSeal,
+    ) -> std::io::Result<()>;
     fn verify_effect_scope(&self, state: &Path, jail_id: &str) -> std::io::Result<()>;
     fn prepare_effect_jail(&self, state: &Path, jail_id: &str) -> std::io::Result<()>;
     fn stage_effect_assets(&self) -> std::io::Result<()>;
@@ -1279,6 +1294,19 @@ pub(super) trait DirectLaunchGuard {
         jail_id: &str,
         firecracker: &Path,
     ) -> std::io::Result<std::fs::File>;
+    fn open_supervised_jailer_audit(
+        &self,
+        state: &Path,
+        jail_id: &str,
+        firecracker: &Path,
+    ) -> std::io::Result<std::fs::File>;
+    fn verify_supervised_jailer_outputs(
+        &self,
+        state: &Path,
+        jail_id: &str,
+        firecracker: &Path,
+        outputs: [&std::fs::File; 2],
+    ) -> std::io::Result<()>;
 }
 
 /// Arguments for the next direct-child supervisor route. Unlike the legacy
@@ -2047,7 +2075,6 @@ pub(super) struct ProviderLifetime {
 pub(super) struct SpawnedVmm {
     pub vsock_socket: PathBuf,
     held: held_peer::HeldProvider,
-    reaper: Option<BoundChild>,
 }
 
 #[cfg(target_os = "linux")]
@@ -2069,14 +2096,7 @@ impl SpawnedVmm {
         Ok(Self {
             vsock_socket: layout.vsock_socket.clone(),
             held,
-            reaper: None,
         })
-    }
-
-    pub(super) fn take_reaper(&mut self) -> Result<BoundChild, String> {
-        self.reaper
-            .take()
-            .ok_or_else(|| "HOLD: provider has no directly owned parent".into())
     }
 
     pub(super) fn observe_guest_poweroff(
@@ -2654,6 +2674,58 @@ fn wait_for_jailer_preflight(child: &mut Child, log_path: &Path) -> Result<(), S
     }
 }
 
+/// A failed provider launch either never created a child, or still owns
+/// the exact directly created child. The latter must be reaped through
+/// its distinct uncertainty journal, never a provider name or PID.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(super) enum SpawnFailure {
+    BeforeChild(String),
+    AfterChild {
+        error: String,
+        stage: EarlyFailureStage,
+        child: UncommittedChild,
+    },
+}
+
+#[cfg(target_os = "linux")]
+impl From<String> for SpawnFailure {
+    fn from(error: String) -> Self {
+        Self::BeforeChild(error)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<&str> for SpawnFailure {
+    fn from(error: &str) -> Self {
+        Self::BeforeChild(error.into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn retain_spawn_attempt_failure(
+    error: &str,
+    direct: Option<supervisor::DirectChild>,
+    stage: EarlyFailureStage,
+) -> SpawnFailure {
+    let error = retain_spawn_failure(error);
+    match direct {
+        Some(child) => SpawnFailure::AfterChild {
+            error,
+            stage,
+            child: child.retain_uncommitted(),
+        },
+        None => SpawnFailure::BeforeChild(error),
+    }
+}
+
+/// Native atomic child acquisition must be available before publishing
+/// any cache or CID reservation in the owning worker.
+#[cfg(target_os = "linux")]
+pub(super) fn require_atomic_provider_launch() -> Result<(), String> {
+    supervisor::DirectChild::require_atomic_launch().map_err(|error| error.to_string())
+}
+
 /// One jailed spawn attempt. Every refusal runs BEFORE any effect; the
 /// effects then happen in a fixed order (state directory, exclusive jail
 /// skeleton, workspace, staging, jailer and API probes). Failures retain
@@ -2671,7 +2743,7 @@ pub(super) fn spawn(
     attempt: &str,
     boot_args: &str,
     launch: &dyn DirectLaunchGuard,
-) -> Result<SpawnedVmm, String> {
+) -> Result<(SpawnedVmm, BoundChild), SpawnFailure> {
     if (attempt.len() != 32 || !attempt.bytes().all(|byte| byte.is_ascii_hexdigit()))
         || !matches!(spec.intent.as_str(), "create" | "resume")
         || spec.port != 1024
@@ -2687,6 +2759,10 @@ pub(super) fn spawn(
     // a change after durable reservation is instead retained on HOLD.
     prepared.revalidate(file_digest)?;
     prepared.check_bundle(&spec.kernel, &spec.rootfs)?;
+    launch
+        .verify_provider_admission()
+        .map_err(|error| error.to_string())?;
+    require_atomic_provider_launch()?;
     let state = prepared.state();
     let fc = prepared.firecracker();
     let jailer = prepared.jailer();
@@ -2717,15 +2793,23 @@ pub(super) fn spawn(
         for path in [&instance_dir, &workspace] {
             match std::fs::symlink_metadata(path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("cannot inspect {}: {error}", path.display())),
-                Ok(_) => return Err(format!("retained or foreign object: {}", path.display())),
+                Err(error) => {
+                    return Err(format!("cannot inspect {}: {error}", path.display()).into());
+                }
+                Ok(_) => {
+                    return Err(format!("retained or foreign object: {}", path.display()).into());
+                }
             }
         }
     } else {
         open_workspace_disk(&workspace, &metadata, &identity)?;
     }
+    // Keep custody outside the fallible provider closure. Every later
+    // refusal transfers the exact child instead of dropping it on ?.
+    let mut direct = None;
+    let mut stage = EarlyFailureStage::ApiReadiness;
     // From here, every failure leaves the created attempts in HOLD.
-    let outcome = (|| -> Result<SpawnedVmm, String> {
+    let outcome = (|| -> Result<(SpawnedVmm, BoundChild), String> {
         // The attempt directory is created EXCLUSIVELY (`create_dir`) —
         // the never-reused rule stays atomic against races — and is a
         // named artifact from that moment. A partial skeleton is evidence,
@@ -2790,7 +2874,8 @@ pub(super) fn spawn(
         launch
             .verify_effect_scope(state, &layout.short_id)
             .map_err(|error| error.to_string())?;
-        let jailer_child = supervisor::DirectChild::launch_jailer(
+        stage = EarlyFailureStage::ProviderClone;
+        match supervisor::DirectChild::launch_jailer(
             launch,
             &SupervisedJailer {
                 name: &layout.short_id,
@@ -2800,8 +2885,18 @@ pub(super) fn spawn(
                 gid,
                 executable: jailer,
             },
-        )
-        .map_err(|error| error.to_string())?;
+            prepared,
+            file_digest,
+        ) {
+            Ok(child) => direct = Some(child),
+            Err(supervisor::AtomicLaunchError::Before(error)) => return Err(error.to_string()),
+            Err(supervisor::AtomicLaunchError::After { child, error }) => {
+                direct = Some(child);
+                return Err(error.to_string());
+            }
+        }
+        stage = EarlyFailureStage::ApiReadiness;
+        let jailer_child = direct.as_ref().ok_or("HOLD: direct child missing")?;
         // The supervisor remains the real parent. No daemonizing or
         // process sweep: the API peer must be this exact child.
         let fc_socket = layout.api_socket.clone();
@@ -2819,8 +2914,9 @@ pub(super) fn spawn(
         // Bind version checks and all configuration writes to the same
         // authenticated, held peer stream. Never reconnect by path after
         // proving the identity.
+        stage = EarlyFailureStage::ApiIdentity;
         let mut held = held_peer::HeldProvider::open(&fc_socket, &layout.jail_root, uid, gid)?;
-        let bound = jailer_child.bind(&held)?;
+        jailer_child.authenticate(&held)?;
         held.verify_executable(
             &layout.jail_root.join(&exec),
             prepared.provider_digest(),
@@ -2839,6 +2935,7 @@ pub(super) fn spawn(
             prepared.jailer_version(),
             Some(prepared.provider_version()),
         )?;
+        stage = EarlyFailureStage::ApiConfiguration;
         configure_with(spec, boot_args, spec.cid, |path, request| {
             held.request(path, request)
         })?;
@@ -2847,13 +2944,24 @@ pub(super) fn spawn(
             prepared.provider_digest(),
             file_digest,
         )?;
-        Ok(SpawnedVmm {
-            vsock_socket: layout.vsock_socket.clone(),
-            held,
-            reaper: Some(bound),
-        })
+        let witness = jailer_child.authenticate(&held)?;
+        let candidate = direct.take().ok_or("HOLD: direct child missing")?;
+        let bound = match candidate.finish_binding(witness) {
+            Ok(bound) => bound,
+            Err((child, error)) => {
+                direct = Some(child);
+                return Err(error.to_string());
+            }
+        };
+        Ok((
+            SpawnedVmm {
+                vsock_socket: layout.vsock_socket.clone(),
+                held,
+            },
+            bound,
+        ))
     })();
-    outcome.map_err(|error| retain_spawn_failure(&error))
+    outcome.map_err(|error| retain_spawn_attempt_failure(&error, direct, stage))
 }
 
 // firecracker vsock protocol (Firecracker v1.19.0, verified against its

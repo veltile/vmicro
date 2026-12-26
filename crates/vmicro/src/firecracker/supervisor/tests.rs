@@ -15,7 +15,7 @@ fn paused_child(exit_code: &str) -> (BoundChild, std::process::ChildStdin) {
     let held = DirectChild::hold_new_child(child).unwrap();
     let (pidfs_device, pidfs_inode) = held.identity().unwrap();
     let witness = ProviderLifetime {
-        pid: held.child.id(),
+        pid: held.pid,
         birth: 1,
         pidfs_device,
         pidfs_inode,
@@ -138,7 +138,7 @@ fn persistent_fixture_worker_entry() {
         .arg(root.join("release")).stdout(Stdio::null()).stderr(Stdio::null());
     let direct = DirectChild::launch(&mut command).unwrap();
     let (pidfs_device, pidfs_inode) = direct.identity().unwrap();
-    let pid = direct.child.id();
+    let pid = direct.pid;
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let birth = super::super::start_ticks_from_stat(&text).unwrap();
     let mut bound = direct
@@ -211,4 +211,87 @@ fn actual_worker_retains_parent_across_ready_boundary() {
         serde_json::from_slice::<WaitOutcome>(&outcome.unwrap()).unwrap(),
         WaitOutcome::Exited { status: 7 }
     );
+}
+
+#[test]
+fn early_spawn_failure_retains_exact_child_at_each_api_boundary() -> io::Result<()> {
+    use super::super::{SpawnFailure, retain_spawn_attempt_failure};
+    for stage in [
+        EarlyFailureStage::ApiReadiness,
+        EarlyFailureStage::ApiIdentity,
+        EarlyFailureStage::ApiConfiguration,
+    ] {
+        let (uncommitted, mut release) = fixture_uncommitted(7)?;
+        let identity = uncommitted.identity()?;
+        let SpawnFailure::AfterChild {
+            error,
+            stage: actual,
+            mut child,
+        } = retain_spawn_attempt_failure("fixture failure", Some(uncommitted.child), stage)
+        else {
+            return Err(io::Error::other("failure discarded direct child"));
+        };
+        assert_eq!(actual, stage);
+        assert!(error.contains("HOLD"));
+        assert_eq!(child.identity()?, identity);
+        release.write_all(b"go\n")?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert!(
+            child
+                .observe_and_reap(identity, deadline, |_| Err(io::Error::other(
+                    "durable write failed"
+                )))
+                .is_err()
+        );
+        child.observe_and_reap(identity, deadline, |exit| {
+            assert_eq!(exit.identity(), identity);
+            assert_eq!(exit.outcome(), WaitOutcome::Exited { status: 7 });
+            Ok(())
+        })?;
+        assert!(child.identity().is_err());
+    }
+    assert!(matches!(
+        retain_spawn_attempt_failure("before child", None, EarlyFailureStage::ApiReadiness),
+        SpawnFailure::BeforeChild(_)
+    ));
+    assert!(DirectChild::require_atomic_launch().is_err());
+    Ok(())
+}
+
+#[test]
+fn final_api_binding_refusal_returns_direct_child_without_reaping() -> io::Result<()> {
+    let (one, mut release) = fixture_uncommitted(11)?;
+    let (mut other, mut release_other) = fixture_uncommitted(12)?;
+    let own = one.identity()?;
+    let foreign = other.identity()?;
+    let bad = ProviderLifetime {
+        pid: foreign.pid,
+        birth: 1,
+        pidfs_device: foreign.pidfs_device,
+        pidfs_inode: foreign.pidfs_inode,
+    };
+    let (direct, _error) = one
+        .child
+        .finish_binding(bad)
+        .expect_err("foreign binding accepted");
+    let mut child = direct.retain_uncommitted();
+    assert_eq!(child.identity()?, own);
+    assert_ne!(own, foreign);
+    release.write_all(b"go\n")?;
+    release_other.write_all(b"go\n")?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert!(
+        child
+            .observe_and_reap(foreign, deadline, |_| panic!("foreign child observation"))
+            .is_err()
+    );
+    child.observe_and_reap(own, deadline, |exit| {
+        assert_eq!(exit.outcome(), WaitOutcome::Exited { status: 11 });
+        Ok(())
+    })?;
+    other.observe_and_reap(foreign, deadline, |exit| {
+        assert_eq!(exit.outcome(), WaitOutcome::Exited { status: 12 });
+        Ok(())
+    })?;
+    Ok(())
 }

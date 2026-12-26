@@ -816,3 +816,139 @@ fn complete_canonical_dotted_sibling_history_does_not_hold_independent_name() ->
     }
     Ok(())
 }
+
+#[test]
+fn intent_alone_cannot_admit_provider_and_uncertain_child_wait_is_not_terminal() -> io::Result<()> {
+    let parent = Sandbox::new()?;
+    let state = parent.0.join("micro");
+    let lock = LifecycleGuard::acquire(&state, "alpha", false)?;
+    let scope = LaunchScope::from_held_guard(&state, "alpha", &lock)?;
+    let binding = binding("alpha");
+    let intent = scope.publish(binding.clone(), 42)?;
+    assert!(intent.verify_provider_admission().is_err());
+    let child = crate::firecracker::fixture_observation(0)?;
+    let other = crate::firecracker::fixture_observation(0)?;
+    let uncertain = intent.uncertain_child(child.provider(), UncertainReason::CommitPublication);
+    uncertain.persist(&scope)?;
+    assert!(uncertain.persist_wait(&scope, &other).is_err());
+    uncertain.persist_wait(&scope, &child)?;
+    uncertain.persist_wait(&scope, &child)?;
+    let conflicting = intent.uncertain_child(child.provider(), UncertainReason::ReadyObservation);
+    assert!(conflicting.persist(&scope).is_err());
+    let prefix = format!("alpha.{}.firecracker-", binding.attempt);
+    let marker = state.join("locks").join(format!("{prefix}uncertain.json"));
+    let wait = state
+        .join("locks")
+        .join(format!("{prefix}uncertain-wait.json"));
+    let marker_bytes = std::fs::read(marker)?;
+    let wait_bytes = std::fs::read(wait)?;
+    let marker_value: serde_json::Value =
+        serde_json::from_slice(&marker_bytes).map_err(io::Error::other)?;
+    let wait_value: serde_json::Value =
+        serde_json::from_slice(&wait_bytes).map_err(io::Error::other)?;
+    assert_eq!(
+        marker_value["schema"],
+        "veltile.dev/firecracker-uncertain-launch/v1"
+    );
+    assert_eq!(
+        wait_value["schema"],
+        "veltile.dev/firecracker-uncertain-child-wait/v1"
+    );
+    assert_eq!(wait_value["uncertain_sha256"], sha256_hex(&marker_bytes));
+    assert!(
+        !state
+            .join("locks")
+            .join(format!("{prefix}child-wait.json"))
+            .exists()
+    );
+    assert!(
+        scope
+            .active(StopKey {
+                generation: &binding.generation,
+                owner: &binding.owner,
+                attempt: &binding.attempt
+            })
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn uncommitted_early_failure_retains_exact_wait_without_provider_or_terminal() -> io::Result<()> {
+    use crate::firecracker::{EarlyFailureStage, WaitOutcome, fixture_uncommitted};
+    let parent = Sandbox::new()?;
+    let state = parent.0.join("micro");
+    let lock = LifecycleGuard::acquire(&state, "alpha", false)?;
+    let scope = LaunchScope::from_held_guard(&state, "alpha", &lock)?;
+    let binding = binding("alpha");
+    let intent = scope.publish(binding.clone(), 42)?;
+    let launch = intent.uncommitted_launch(EarlyFailureStage::ApiConfiguration);
+    let (mut child, mut release) = fixture_uncommitted(7)?;
+    let (mut foreign, mut foreign_release) = fixture_uncommitted(8)?;
+    let identity = child.identity()?;
+    let foreign_identity = foreign.identity()?;
+    launch.persist(&scope, identity)?;
+    launch.persist(&scope, identity)?;
+    assert!(launch.persist(&scope, foreign_identity).is_err());
+    let other_stage = intent.uncommitted_launch(EarlyFailureStage::ApiIdentity);
+    assert!(other_stage.persist(&scope, identity).is_err());
+    release.write_all(b"go\n")?;
+    foreign_release.write_all(b"go\n")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    foreign.observe_and_reap(foreign_identity, deadline, |observed| {
+        assert!(launch.persist_wait(&scope, identity, observed).is_err());
+        Ok(())
+    })?;
+    assert!(
+        child
+            .observe_and_reap(identity, deadline, |_| Err(io::Error::other(
+                "injected persistence failure"
+            )))
+            .is_err()
+    );
+    child.observe_and_reap(identity, deadline, |observed| {
+        assert_eq!(observed.outcome(), WaitOutcome::Exited { status: 7 });
+        launch.persist_wait(&scope, identity, observed)?;
+        launch.persist_wait(&scope, identity, observed)
+    })?;
+    let prefix = format!("alpha.{}.firecracker-", binding.attempt);
+    let marker = state
+        .join("locks")
+        .join(format!("{prefix}uncommitted.json"));
+    let wait = state
+        .join("locks")
+        .join(format!("{prefix}uncommitted-wait.json"));
+    let raw = std::fs::read(marker)?;
+    let marker_value: serde_json::Value = serde_json::from_slice(&raw).map_err(io::Error::other)?;
+    let wait_value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(wait)?).map_err(io::Error::other)?;
+    assert_eq!(
+        marker_value["schema"],
+        "veltile.dev/firecracker-uncommitted-launch/v1"
+    );
+    assert_eq!(marker_value["stage"], "api_configuration");
+    assert!(marker_value.get("provider").is_none());
+    assert!(marker_value["child"].get("birth").is_none());
+    assert_eq!(
+        wait_value["schema"],
+        "veltile.dev/firecracker-uncommitted-child-wait/v1"
+    );
+    assert_eq!(wait_value["uncommitted_sha256"], sha256_hex(&raw));
+    assert_eq!(marker_value["child"], wait_value["child"]);
+    assert!(
+        !state
+            .join("locks")
+            .join(format!("{prefix}child-wait.json"))
+            .exists()
+    );
+    assert!(
+        scope
+            .active(StopKey {
+                generation: &binding.generation,
+                attempt: &binding.attempt,
+                owner: &binding.owner
+            })
+            .is_err()
+    );
+    Ok(())
+}

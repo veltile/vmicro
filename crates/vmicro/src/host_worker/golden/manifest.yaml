@@ -1,0 +1,17 @@
+
+apiVersion: veltile.dev/v1alpha1
+kind: Project
+machines:
+  - name: alpha
+    mode: micro
+    driver: micro
+    target: { os: linux, arch: arm64 }
+    image: images/base
+    imageDigest: sha256:0505050505050505050505050505050505050505050505050505050505050505
+    resources: { cpu: 2, memory_mib: 512, disk_gb: 2 }
+    readiness: agent
+    policy:
+      network: { mode: deny }
+      transfer: { mode: deny }
+      exec: { mode: deny }
+      tty: { mode: deny }

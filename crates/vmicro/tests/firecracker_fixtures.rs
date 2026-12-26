@@ -5,6 +5,24 @@
 //! unit tests; the Windows CLI frontend has its own state-free smoke target.
 #![cfg(unix)]
 
+#[cfg(target_os = "linux")]
+#[path = "../src/sha256.rs"]
+mod sha256;
+#[cfg(target_os = "linux")]
+use sha256::Sha256State;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_provider_sha256_matches_streamed_standard_vector() {
+    let mut state = Sha256State::new();
+    state.update(b"a");
+    state.update(b"bc");
+    assert_eq!(
+        state.finish_hex(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
 #[path = "../src/firecracker.rs"]
 mod firecracker;
 #[allow(dead_code)]

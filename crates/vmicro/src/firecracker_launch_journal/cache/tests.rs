@@ -149,3 +149,25 @@ fn cache_noreplace_syscall_retains_both_objects_on_collision() -> io::Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn held_worker_bundle_copy_reads_exact_descriptor_not_replaced_path_or_cursor() -> io::Result<()> {
+    use std::io::{Seek as _, SeekFrom};
+    let scratch = Scratch::new("worker-held")?;
+    let state = scratch.state();
+    let source = scratch.bundle()?;
+    let digest = crate::hash_bundle(&source, None).map_err(io::Error::other)?;
+    let mut kernel = File::open(source.join("vmlinux"))?;
+    let rootfs = File::open(source.join("rootfs.ext4"))?;
+    kernel.seek(SeekFrom::End(0))?;
+    let cursor = kernel.stream_position()?;
+    fs::rename(source.join("vmlinux"), source.join("retained"))?;
+    fs::write(source.join("vmlinux"), b"foreign replacement")?;
+    let lock = LifecycleGuard::acquire(&state, "worker", false)?;
+    let scope = LaunchScope::from_held_guard(&state, "worker", &lock)?;
+    let pinned = scope.pin_linux_bundle_held(&kernel, &rootfs, &digest, &"1".repeat(32))?;
+    assert_eq!(fs::read(pinned.0)?, b"kernel bytes");
+    assert_eq!(fs::read(pinned.1)?, b"rootfs bytes");
+    assert_eq!(kernel.stream_position()?, cursor);
+    Ok(())
+}

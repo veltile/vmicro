@@ -1,8 +1,8 @@
-name: Engine Linux ARM64 guest journal and host session qualification
+name: Engine Linux ARM64 native Create qualification
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-journal-host-session-r4]
+    branches: [ci/qualification-linux-arm64-host-create-r1]
 
 permissions:
   contents: read
@@ -12,17 +12,23 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-journal-host-session-r4' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-host-create-r1' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 70
+    timeout-minutes: 100
     env:
-      BASE_SHA: 8702afbf1f05c966b2d2a175d91f910e1019a4be
-      PRODUCT_TREE: c74813bd7d95374b4d03f9e221cd85b4bb99dc3d
+      BASE_SHA: a90104d897e0f16ff545f0d97e901924a4b9b1e1
+      PRODUCT_TREE: 6419b544a5e2a785c5ce1a0dfcdd102c550baca1
       TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
       RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+      EXPECTED_AGENT: aad2840df8be53518858140721fcae4cf438b01d19a9d5458a035f16c101fd8e
+      EXPECTED_VERIFIER: 3616c26051bcef35bbe2edcc2b3da9f039cf8f4bdf39bbfe4cbd7be08cef1dfd
       LC_ALL: C
+      TZ: UTC
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
     steps:
       - name: Read exact proof source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -34,10 +40,12 @@ jobs:
         shell: bash
         run: |
           test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = \
-            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-journal-host-session-r4:1"
+            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-host-create-r1:1"
           python3 -I -c 'import json, os; event=json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")); assert event["created"] is True and event["deleted"] is False and event["forced"] is False; assert event["before"] == "0"*40 and event["after"] == os.environ["GITHUB_SHA"] and event["ref"] == os.environ["GITHUB_REF"] and event["repository"]["id"] == 1494298072 and event["repository"]["full_name"] == "veltile/vmicro"'
           test "$(uname -s):$(uname -m)" = Linux:aarch64
           test "$(id -u)" -ne 0
+          test ! -e /run/veltile/host-v3.sock
+          test ! -L /run/veltile/host-v3.sock
           test ! -e /run/veltile/host-effect-v2.sock
           test ! -L /run/veltile/host-effect-v2.sock
           test ! -e /etc/veltile-compute
@@ -83,6 +91,7 @@ jobs:
             fi
           } | tee "$logs/qualification-preflight.txt"
       - name: Prepare pinned Rust and locked dependencies
+        id: prepared
         shell: bash
         env:
           CARGO_HOME: ${{ runner.temp }}/qualification-cargo
@@ -94,6 +103,7 @@ jobs:
           grep -Fx "host: ${TOOLCHAIN#1.100.1-}" "$RUNNER_TEMP/native-proof/qualification-rustc.txt"
           cargo "+$TOOLCHAIN" fetch --locked
       - name: Native workspace checks and strict lints offline
+        id: native
         shell: bash
         env:
           CARGO_HOME: ${{ runner.temp }}/qualification-cargo
@@ -124,63 +134,67 @@ jobs:
           # unregistered or below-floor logs are failures, never a test pass.
           capture inventory 2m python3 -I scripts/check-test-inventory.py tests/inventory.txt < "$logs/test.txt"
           capture target-counts 2m python3 -I -c 'import json, pathlib, runpy, sys; p=runpy.run_path("scripts/check-test-inventory.py"); blocks, errors=p["parse_log"](pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")); print(json.dumps({"counts": blocks, "parse_errors":errors}, sort_keys=True, indent=2)); sys.exit(bool(errors))' "$logs/test.txt"
-          # R3 native GNU run 51993710321 passed all 561 exact names and gates.
-          # Static MUSL run 51994439330 failed ancillary control length E0308.
-          # Requalify all 561 names after the portable ABI conversion; no provider.
-          capture journal-regressions 2m python3 -I -c '
+          # Exact native R2 run51998773997: 580/580, strict lint red. Requalify all prior+additive.
+          # Inert native clone fixtures are not a provider; no VM/root enrollment.
+          capture host-worker-regressions 2m python3 -I -c '
           import collections, hashlib, pathlib, re, runpy, sys
           p=runpy.run_path("scripts/check-test-inventory.py")
-          text=pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="strict")
-          expected={"bin:vmagent": 0, "bin:vmicro": 232, "lib:guest_agent": 38, "lib:micro_rpc": 23, "test:firecracker_fixtures": 119, "test:flush_root": 5, "test:handler": 17, "test:image_manifest": 9, "test:instance_cli": 0, "test:interop": 1, "test:linux_instance_cli": 61, "test:linux_lifecycle_containment": 7, "test:project_features": 4, "test:relay_v2": 1, "test:sec3_deadline_budget": 7, "test:sec3_decode_properties": 2, "test:serial_rpc": 9, "test:spawn": 9, "test:stats_protocol": 4, "test:stdio_native": 12, "test:stop_cli_arguments": 1, "test:windows_cli_frontend": 0}
-          additions=["lib:guest_agent\tagent_logs::tests::ring_has_hard_bound_monotonic_cursor_and_gap", "lib:guest_agent\tagent_logs::tests::actual_exec_events_share_ring_without_workload_bytes_or_generic_log_route", "lib:micro_rpc\tguest_logs::tests::exact_page_bound_cursor_and_no_trailing_or_unknown_event", "lib:micro_rpc\tguest_logs::tests::unadvertised_peer_gets_no_log_operation", "lib:micro_rpc\tguest_logs::tests::bounded_page_from_same_stream", "lib:micro_rpc\tguest_logs::tests::malformed_capability_and_oversized_reply_never_send_log_operation", "lib:micro_rpc\tguest_logs::tests::incomplete_page_and_expired_deadline_are_transport_not_unsupported", "lib:micro_rpc\tguest_logs::tests::negotiated_server_returns_only_valid_page_and_refuses_bad_cursor_frame", "bin:vmicro\tfirecracker::held_peer::tests::retained_guest_stream_rechecks_exact_provider_after_bytes", "test:firecracker_fixtures\tfirecracker::held_peer::tests::retained_guest_stream_rechecks_exact_provider_after_bytes", "test:linux_instance_cli\tlog_operands_wrong_owner_generation_or_attempt_refuse_before_state", "test:linux_instance_cli\tguest_logs_never_dials_unowned_live_socket_or_returns_fake_empty_page", "test:linux_instance_cli\tmissing_guest_logs_generation_refuses_without_writes"]
-          prior_hash="8befd55ab3f462430f189b5cba4d2eff103d426bafaa8e437de65d48df260db6"
-          transport=["bin:vmicro\thost_session::native::exact_reply_eof_accepts_half_close_without_closing_the_held_stream", "bin:vmicro\thost_session::native::exact_reply_eof_rejects_trailing_byte_and_unsolicited_rights", "bin:vmicro\thost_session::native::exact_reply_eof_requires_bounded_terminal_frame", "bin:vmicro\thost_session::native::unsolicited_rights_are_not_adopted_by_reply_reader", "bin:vmicro\thost_session::tests::p2_preparation_binds_canonical_exact_spawn_map_without_provider", "bin:vmicro\thost_session::tests::p2_preparation_held_initial_scope_refuses_existing_slot_without_effect", "bin:vmicro\thost_session::wire::identical_p2_wire_golden_and_strict_hold_only", "bin:vmicro\thost_session::wire::tests::strict_hex_and_canonical_requests"]
-          journal_hash="99f139a1054557ba0e4d7a6a7bd6a06aecee10322a309f56462a552e9cd61745"
-          combined_hash="82774be9946a8a523d3e7153e14d02d6e7a89ce86457e2eabbeccd1b0009c91f"
-          blocks, errors=p["parse_log"](text)
-          passed={name:state["passed"] for name,state in blocks.items()}
-          if errors or passed != expected or any(state["failed"] or state["results"]!=1 for state in blocks.values()):
-              raise SystemExit("native target set/count failure: "+repr((errors, passed)))
-          rows=[]
-          current=None
-          for line in text.splitlines():
-              h=p["RUNNING_RE"].match(line)
-              if h:
-                  current=p["target_name"]("unittests" if h.group(1) else "tests", h.group(2), h.group(3))
-              m=re.fullmatch(r"test (.+) [.][.][.] ok", line)
-              if m:
-                  if current is None:
-                      raise SystemExit("no current target")
-                  rows.append(current+"\t"+m.group(1))
-              if line.startswith("test result:") and not re.fullmatch(r"test result: ok[.] [0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s", line):
-                  raise SystemExit("non-clean Rust harness result: "+line)
-          actual=collections.Counter(rows)
-          if len(rows)!=561 or len({r.split("\t",1)[1] for r in rows})!=460 or collections.Counter(r.split("\t",1)[0] for r in rows)!=collections.Counter(expected):
-              raise SystemExit("native named-result count failure")
-          full_digest=hashlib.sha256(("\n".join(sorted(rows))+"\n").encode()).hexdigest()
-          if full_digest!=combined_hash:
-              raise SystemExit("combined native named-result multiset changed")
-          for item in transport:
-              print(item, "count="+str(actual[item]))
-              if actual[item]!=1:
-                  raise SystemExit("missing/duplicate P2 regression result")
-              del actual[item]
-          journal=sorted(actual.elements())
-          journal_digest=hashlib.sha256(("\n".join(journal)+"\n").encode()).hexdigest()
-          print("retained journal",len(journal),"sha256",journal_digest)
-          if len(journal)!=553 or journal_digest!=journal_hash:
-              raise SystemExit("previous journal native named-result multiset changed")
-          for addition in additions:
-              print(addition, "count="+str(actual[addition]))
-              if actual[addition]!=1:
-                  raise SystemExit("missing/duplicate new regression result")
-              del actual[addition]
-          retained=sorted(actual.elements())
-          digest=hashlib.sha256(("\n".join(retained)+"\n").encode()).hexdigest()
-          print("retained",len(retained),"sha256",digest)
-          if len(retained)!=540 or digest!=prior_hash:
-              raise SystemExit("previous native named-result multiset changed")
-          print("PASS: 540 prior + 13 journal + 8 P2 native test outcomes, 22 exact targets, 460 distinct unqualified names")
+          expected={"bin:vmagent": 0, "bin:vmicro": 283, "lib:guest_agent": 38, "lib:micro_rpc": 23, "test:firecracker_fixtures": 133, "test:flush_root": 5, "test:handler": 17, "test:image_manifest": 9, "test:instance_cli": 0, "test:interop": 1, "test:linux_instance_cli": 62, "test:linux_lifecycle_containment": 7, "test:project_features": 4, "test:relay_v2": 1, "test:sec3_deadline_budget": 7, "test:sec3_decode_properties": 2, "test:serial_rpc": 9, "test:spawn": 9, "test:stats_protocol": 4, "test:stdio_native": 12, "test:stop_cli_arguments": 1, "test:windows_cli_frontend": 0}
+          additions=["bin:vmicro\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_exact_catalog_assignment_paths_and_distinct_mount_seals", "test:firecracker_fixtures\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_exact_catalog_assignment_paths_and_distinct_mount_seals", "bin:vmicro\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_finite_enrolled_limits_and_canonical_cpu_sets", "test:firecracker_fixtures\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_finite_enrolled_limits_and_canonical_cpu_sets", "bin:vmicro\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_leaf_and_empty_controls_refuse_partial_or_foreign_values", "test:firecracker_fixtures\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_leaf_and_empty_controls_refuse_partial_or_foreign_values", "bin:vmicro\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_native_api_is_typed_without_constructing_root_handles", "test:firecracker_fixtures\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_native_api_is_typed_without_constructing_root_handles", "bin:vmicro\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_resource_digest_exact_parent_scope_excludes_provider_leaf", "test:firecracker_fixtures\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_resource_digest_exact_parent_scope_excludes_provider_leaf", "bin:vmicro\tfirecracker::supervisor::atomic::log::tests::log_cap_discards_overflow_without_misreporting_written_bytes", "test:firecracker_fixtures\tfirecracker::supervisor::atomic::log::tests::log_cap_discards_overflow_without_misreporting_written_bytes", "bin:vmicro\tfirecracker::supervisor::atomic::tests::held_static_elf_rejects_wrong_arch_dynamic_and_non_executable_entry", "test:firecracker_fixtures\tfirecracker::supervisor::atomic::tests::held_static_elf_rejects_wrong_arch_dynamic_and_non_executable_entry", "bin:vmicro\tfirecracker::supervisor::atomic::tests::native_clone_pidfd_gate_refusal_never_executes_inert_child", "test:firecracker_fixtures\tfirecracker::supervisor::atomic::tests::native_clone_pidfd_gate_refusal_never_executes_inert_child", "bin:vmicro\tfirecracker::supervisor::atomic::tests::native_clone_pidfd_held_execveat_reports_exact_inert_exit", "test:firecracker_fixtures\tfirecracker::supervisor::atomic::tests::native_clone_pidfd_held_execveat_reports_exact_inert_exit", "bin:vmicro\tfirecracker::supervisor::tests::early_spawn_failure_retains_exact_child_at_each_api_boundary", "test:firecracker_fixtures\tfirecracker::supervisor::tests::early_spawn_failure_retains_exact_child_at_each_api_boundary", "bin:vmicro\tfirecracker::supervisor::tests::final_api_binding_refusal_returns_direct_child_without_reaping", "test:firecracker_fixtures\tfirecracker::supervisor::tests::final_api_binding_refusal_returns_direct_child_without_reaping", "bin:vmicro\tfirecracker_launch_journal::tests::uncommitted_early_failure_retains_exact_wait_without_provider_or_terminal", "bin:vmicro\thost_worker::authority::admin::tests::explicit_root_exec_entitlement_rederives_a1_digest_without_changing_deny", "bin:vmicro\thost_worker::authority::transport::tests::exact_transport_adopts_seven_readonly_rights_and_refuses_extra_missing_or_trailing", "bin:vmicro\thost_worker::resources::native::tests::resource_mountinfo_requires_exact_mount_root_type_and_unique_id", "bin:vmicro\thost_worker::resources::tests::boot_identity_strict_nonzero_canonical_uuid", "bin:vmicro\thost_worker::resources::tests::cgroup_limits_all_ancestors_and_intersects_noncontiguous_effective_cpus", "bin:vmicro\thost_worker::resources::tests::cgroup_missing_limits_disjoint_cpu_or_exceeded_memory_cap_are_hold", "bin:vmicro\thost_worker::resources::tests::held_store_disk_uses_available_blocks_and_refuses_unknown_or_overflow", "bin:vmicro\thost_worker::resources::tests::malformed_cpu_sets_and_quota_are_refused_without_expansion_overflow", "bin:vmicro\thost_worker::resources::tests::malformed_missing_duplicate_negative_or_overflow_meminfo_is_hold", "bin:vmicro\thost_worker::resources::tests::physical_sample_never_credits_inactive_swap_or_guest_usage", "bin:vmicro\thost_worker::resources::tests::remeasurement_after_reservation_reduction_holds_instead_of_crediting", "bin:vmicro\thost_worker::resources::tests::simultaneous_reserved_totals_and_policy_floor_never_overcommit", "bin:vmicro\thost_worker::resources::tests::stale_future_wrong_boot_or_rebound_scope_cannot_authorize_capacity", "bin:vmicro\thost_worker::semantic::tests::catalog_semantic_charge_tracks_provider_limit_not_guest_ram", "bin:vmicro\thost_worker::semantic::tests::catalog_semantic_history_refuses_reanchored_flush_failure_and_wrong_retirement", "bin:vmicro\thost_worker::semantic::tests::catalog_semantic_history_rejects_reanchored_idempotent_commit_frame", "bin:vmicro\thost_worker::semantic::tests::catalog_semantic_history_retains_charge_until_exact_full_purge", "bin:vmicro\thost_worker::semantic::tests::catalog_semantic_replay_matches_shared_canonical_dispatch", "bin:vmicro\thost_worker::semantic::tests::catalog_semantic_replay_refuses_reanchored_wrong_charge_and_duplicate_dispatch", "bin:vmicro\thost_worker::semantic::tests::catalog_semantic_replay_refuses_wrong_enrollment_target_event_or_anchor", "bin:vmicro\thost_worker::spec::tests::exact_worker_charge_accounts_for_actual_provider_memory_and_storage", "bin:vmicro\thost_worker::wire::handshake_tests::exact_broker_challenge_roundtrips_shared_hello_and_refuses_invalid_shape", "test:firecracker_fixtures\tshared_provider_sha256_matches_streamed_standard_vector", "bin:vmicro\ttests::image_import_fences_broker_state_before_path_creation_or_log"]
+          prior_hash="dc6b4399c2347a93b864dc9781976efa32b9cc532c58f6f1fcb3d93260647a82"
+          full_hash="622e6368a82a6fadd179a41f7a66a4876428de355f9ed4fa235e657faeaa74b0"
+          def digest(rows):
+              return hashlib.sha256(("\n".join(sorted(rows))+"\n").encode()).hexdigest()
+          def validate(rows, emit=False):
+              if len(rows)!=627 or len({r.split("\t",1)[1] for r in rows})!=513 or collections.Counter(r.split("\t",1)[0] for r in rows)!=collections.Counter(expected):
+                  raise ValueError("native named-result count failure")
+              actual=collections.Counter(rows)
+              for item in additions:
+                  if emit:
+                      print(item, "count="+str(actual[item]))
+                  if actual[item]!=1:
+                      raise ValueError("missing/duplicate new regression result: "+item)
+                  del actual[item]
+              retained=sorted(actual.elements())
+              if len(retained)!=580 or digest(retained)!=prior_hash or digest(rows)!=full_hash:
+                  raise ValueError("native named-result multiset changed")
+              return retained
+          def require_rejected(rows, label):
+              try:
+                  validate(rows)
+              except ValueError:
+                  print("synthetic rejection", label)
+                  return
+              raise SystemExit("validator accepted synthetic "+label)
+          def parse(text):
+              blocks, errors=p["parse_log"](text)
+              passed={name:state["passed"] for name,state in blocks.items()}
+              if errors or passed != expected or any(state["failed"] or state["results"]!=1 for state in blocks.values()):
+                  raise SystemExit("native target set/count failure: "+repr((errors, passed)))
+              rows=[]
+              current=None
+              for line in text.splitlines():
+                  h=p["RUNNING_RE"].match(line)
+                  if h:
+                      current=p["target_name"]("unittests" if h.group(1) else "tests", h.group(2), h.group(3))
+                  m=re.fullmatch(r"test (.+) [.][.][.] ok", line)
+                  if m:
+                      if current is None:
+                          raise SystemExit("no current target")
+                      rows.append(current+"\t"+m.group(1))
+                  if line.startswith("test result:") and not re.fullmatch(r"test result: ok[.] [0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s", line):
+                      raise SystemExit("non-clean Rust harness result: "+line)
+              return rows
+          rows=parse(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8",errors="strict"))
+          retained=validate(rows, True)
+          require_rejected([r for r in rows if r!=additions[0]],"missing")
+          require_rejected([r if r!=additions[0] else additions[0]+"_substituted" for r in rows],"same-count substitution")
+          require_rejected([r if r!=additions[2] else additions[0] for r in rows],"same-count duplicate")
+          require_rejected([r if r!=retained[0] else retained[0]+"_substituted" for r in rows],"prior same-count substitution")
+          require_rejected([r if r!=additions[0] else "test:firecracker_fixtures\t"+r.split("\t",1)[1] for r in rows],"wrong target")
+          print("retained",len(retained),"sha256",digest(retained))
+          print("full",len(rows),"sha256",digest(rows))
+          print("PASS: 580 prior + 47 integrated Create native outcomes, 22 exact targets, 513 distinct unqualified names; no provider or positive permit exercised")
           ' "$logs/test.txt"
           capture doc-test 8m cargo test --workspace --locked --doc --all-features
           capture docs 8m bash scripts/check.sh --docs
@@ -192,19 +206,168 @@ jobs:
           status=$(git status --porcelain --untracked-files=all)
           test -z "$status"
           test "$failed" -eq 0
+      - name: Build locked native musl agent and engine only
+        if: ${{ !cancelled() && steps.prepared.outcome == 'success' }}
+        id: musl
+        env:
+          CARGO_HOME: ${{ runner.temp }}/image-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/image-target
+        run: |
+          set -euo pipefail
+          umask 077
+          logs="$RUNNER_TEMP/native-proof/musl"
+          mkdir -m700 "$logs"
+          trap 'rc=$?; printf "musl-build %s\n" "$rc" > "$logs/build-status.txt"' EXIT
+          [[ ! -e "$CARGO_HOME" && ! -e "$CARGO_TARGET_DIR" ]]
+          test "$(aarch64-linux-gnu-gcc -dumpmachine)" = aarch64-linux-gnu
+          timeout 5m rustup toolchain install "$TOOLCHAIN" --profile minimal --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/rustup.txt"
+          rustc "+$TOOLCHAIN" -vV | tee "$logs/rustc.txt"
+          grep -Fx "commit-hash: $RUST_COMMIT" "$logs/rustc.txt"
+          grep -Fx 'host: aarch64-unknown-linux-gnu' "$logs/rustc.txt"
+          sha256sum Cargo.lock > "$logs/cargo-lock.txt"
+          timeout 8m cargo "+$TOOLCHAIN" fetch --locked --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/cargo-fetch.txt"
+          # Exactly the image producer's agent command first.
+          timeout 12m cargo "+$TOOLCHAIN" build --locked --offline -p guest-agent --release --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/agent-build.txt"
+          agent="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/vmagent"
+          [[ -f "$agent" && ! -L "$agent" && -x "$agent" ]]
+          sha256sum "$agent" > "$logs/agent-initial-sha256.txt"
+          timeout 12m cargo "+$TOOLCHAIN" build --locked --offline -p vmicro --bin vmicro --release --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/engine-build.txt"
+          engine="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/vmicro"
+          [[ -f "$engine" && ! -L "$engine" && -x "$engine" ]]
+          sha256sum --check --strict "$logs/agent-initial-sha256.txt"
+          sha256sum --check --strict "$logs/cargo-lock.txt"
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+      - name: Verify both exact static ARM64 ELF files without execution
+        if: ${{ !cancelled() && steps.musl.outcome == 'success' }}
+        env:
+          CARGO_HOME: ${{ runner.temp }}/image-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/image-target
+        run: |
+          set -euo pipefail
+          umask 077
+          logs="$RUNNER_TEMP/native-proof/musl"
+          trap 'rc=$?; printf "musl-static-verification %s\n" "$rc" > "$logs/verification-status.txt"' EXIT
+          verifier="$RUNNER_TEMP/reviewed-static-elf.py"
+          # Exact previously reviewed and actually exercised image verifier.
+          # This is proof-only code; no product source file or runtime is changed.
+          (set -o noclobber; cat > "$verifier" <<'PY'
+          #!/usr/bin/env python3
+          """Verify the exact regular, static ELF64 guest agent bytes without executing them."""
+          import argparse
+          import hashlib
+          import os
+          import stat
+          import struct
+          import sys
+
+          MAX_AGENT = 128 * 1024 * 1024
+          MACHINES = {"arm64": 183, "x86_64": 62}
+
+
+          def require(ok, detail):
+              if not ok:
+                  raise ValueError(detail)
+
+
+          def verify_elf(data, arch):
+              require(len(data) >= 64 and data[:4] == b"\x7fELF", "invalid ELF header")
+              require(data[4:7] == b"\x02\x01\x01", "required ELF64 little-endian v1")
+              kind, machine, version, entry, phoff, _, _, ehsize, phentsize, phnum, *_ = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
+              require(kind in (2, 3) and machine == MACHINES[arch] and version == 1,
+                      "required executable or PIE of the selected machine")
+              require(ehsize == 64 and phentsize == 56 and 0 < phnum <= 1024 and phoff >= ehsize
+                      and phoff + phentsize * phnum <= len(data), "invalid program header table")
+              executable_entry = False
+              for i in range(phnum):
+                  segment, flags, offset, vaddr, _, filesz, memsz, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize)
+                  require(offset + filesz <= len(data), "segment is outside the file")
+                  require(segment != 3, "PT_INTERP is forbidden")
+                  if segment == 1:
+                      require(filesz <= memsz, "invalid PT_LOAD size")
+                      executable_entry |= bool(flags & 1 and filesz and entry and vaddr <= entry < vaddr + filesz)
+                  if segment == 2:
+                      require(filesz >= 16 and filesz % 16 == 0, "invalid PT_DYNAMIC table")
+                      tags = [tag for tag, _ in struct.iter_unpack("<qQ", data[offset:offset + filesz])]
+                      require(0 in tags, "unterminated PT_DYNAMIC table")
+                      require(1 not in tags, "DT_NEEDED is forbidden")
+              require(executable_entry, "ELF entry is not in a file-backed executable PT_LOAD")
+
+
+          def identity(meta):
+              return (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+
+
+          def static_digest(path, arch, expected=None):
+              before = os.lstat(path)
+              require(stat.S_ISREG(before.st_mode) and before.st_mode & 0o111 and 0 < before.st_size <= MAX_AGENT,
+                      "expected regular executable agent")
+              with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as held:
+                  initial = os.fstat(held.fileno())
+                  require(identity(initial) == identity(before), "guest agent was replaced")
+                  data = held.read(MAX_AGENT + 1)
+                  require(len(data) == initial.st_size and identity(initial) == identity(os.fstat(held.fileno())),
+                          "guest agent changed during verification")
+              require(identity(initial) == identity(os.lstat(path)), "guest agent path changed")
+              verify_elf(data, arch)
+              actual = hashlib.sha256(data).hexdigest()
+              if expected:
+                  require(len(expected) == 64 and actual == expected.lower(), "guest agent SHA-256 mismatch")
+              return actual
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("--file", required=True)
+              parser.add_argument("--arch", choices=MACHINES, required=True)
+              parser.add_argument("--sha256", default="")
+              args = parser.parse_args()
+              try:
+                  print(static_digest(args.file, args.arch, args.sha256))
+              except (OSError, ValueError, struct.error) as error:
+                  print(f"Guest agent refused: {error}", file=sys.stderr)
+                  return 1
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+          )
+          printf '%s  %s\n' "$EXPECTED_VERIFIER" "$verifier" | sha256sum --check --strict | tee "$logs/verifier.txt"
+          bin="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release"
+          for name in vmagent vmicro; do
+            file="$bin/$name"
+            [[ -f "$file" && ! -L "$file" && -x "$file" ]]
+            # Cargo may promote an artifact with link_or_copy; the raw path
+            # can have multiple hardlinks. The verified private copy cannot.
+            digest=$(sha256sum "$file" | cut -d ' ' -f1)
+            printf '%s %s %s\n' "$name" "$(stat -c '%s' "$file")" "$digest" | tee -a "$logs/actual-digests.txt"
+            test "$(python3 -I -B "$verifier" --file "$file" --arch arm64 --sha256 "$digest")" = "$digest"
+            readelf -h -l -d "$file" > "$logs/$name-elf.txt"
+          done
+          actual=$(sha256sum "$bin/vmagent" | cut -d ' ' -f1)
+          printf 'expected image vmagent %s\nactual rebuilt vmagent %s\n' "$EXPECTED_AGENT" "$actual" | tee "$logs/image-agent-comparison.txt"
+          if [[ "$actual" != "$EXPECTED_AGENT" ]]; then
+            echo 'HOLD: rebuilt agent differs; no paired static artifact will be published' | tee -a "$logs/image-agent-comparison.txt"
+            exit 1
+          fi
+          echo 'PASS exact binary match with qualified image agent' | tee -a "$logs/image-agent-comparison.txt"
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
       - name: Preserve native receipts, including failures
         if: always()
         shell: bash
         run: |
           logs="$RUNNER_TEMP/native-proof"
           if test -d "$logs"; then
-            (cd "$logs" && sha256sum *.txt > SHA256SUMS)
+            (cd "$logs" && find . -type f -name "*.txt" -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
           fi
       - name: Upload native test and lint logs
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-journal-host-session-r4
+          name: linux-arm64-host-create-r1
           path: ${{ runner.temp }}/native-proof
           if-no-files-found: warn
           retention-days: 7
