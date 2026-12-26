@@ -1,0 +1,378 @@
+name: Engine Linux ARM64 guest journal static diagnostic build
+
+on:
+  push:
+    branches: [ci/qualification-linux-arm64-guest-journal-static-r1]
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    if: >-
+      github.repository == 'veltile/vmicro' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-guest-journal-static-r1' &&
+      github.event.created == true &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE_SHA: 96bcba9152cb58c3f73c706a089a989449138ee1
+      PRODUCT_TREE: cbeb6b00c2f0607bde36a05ea5d040a18c5f4466
+      TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
+      RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+      # Independently verified exact successful image artifact identity.
+      EXPECTED_AGENT: aad2840df8be53518858140721fcae4cf438b01d19a9d5458a035f16c101fd8e
+      IMAGE_SOURCE_TREE: 00df265ac1fa5117f6a6aa75ea0b14b8cc07a11c
+      IMAGE_COMMIT: a5ce07cdb5e96cf01310180a5c5448b81b0849c9
+      IMAGE_RUN: "51990726754"
+      IMAGE_ARTIFACT: "17928961064"
+      IMAGE_ZIP_SHA256: ad565fb9851d4b734dd323333cb46b3a95a44c231f0f77c1f6d61e3334148b96
+      IMAGE_RECEIPT_ARTIFACT: "17928717802"
+      IMAGE_RECEIPT_ZIP_SHA256: 1be765228cd7e4dbaebe7b70e6caa4ba4daf5b2fab3d67c3cb431dd285233683
+      JOURNAL_NATIVE_COMMIT: a24ceb3dbd1c4de37aea710d8ae7b418afe1174e
+      JOURNAL_NATIVE_RUN: "51990248866"
+      JOURNAL_NATIVE_TEST_SHA256: 5360929be36d1a9a53b0bf39c2c40588fc11931a83b293030ae1bcb537989b4d
+      EXPECTED_CARGO_LOCK: 90272bc9643aa8aa07c5b9fe21464d2c6c9fafa68a9049e222c5c88275978c2a
+      EXPECTED_VERIFIER: 3616c26051bcef35bbe2edcc2b3da9f039cf8f4bdf39bbfe4cbd7be08cef1dfd
+      LC_ALL: C
+      TZ: UTC
+      # Same build flags as the qualified image build. Runner paths are step-scoped.
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Initialize bounded receipts
+        run: |
+          umask 077
+          mkdir "$RUNNER_TEMP/static-engine-receipts"
+          printf 'event %s\nref %s\nsha %s\nrun %s\nattempt %s\n' \
+            "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/static-engine-receipts/event.txt"
+      - name: Read exact source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require exact first-create proof source and image agent inputs
+        run: |
+          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = \
+            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-guest-journal-static-r1:1"
+          python3 -I -B - <<'PY'
+          import json, os, re
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+              event = json.load(source)
+          assert event["created"] is True and event["deleted"] is False and event["forced"] is False
+          assert event["before"] == "0"*40 and event["after"] == os.environ["GITHUB_SHA"]
+          assert event["ref"] == os.environ["GITHUB_REF"]
+          assert event["repository"]["id"] == 1494298072 and event["repository"]["full_name"] == "veltile/vmicro"
+          assert re.fullmatch("[a-f0-9]{40}", event["after"]) and event["after"] != "0"*40
+          PY
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$BASE_SHA"
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+          file=.github/workflows/qualification-linux-arm64-guest-journal-static.yml
+          test "$(git diff --name-status HEAD^ HEAD -- "$file")" = "$(printf 'A\t%s' "$file")"
+          git diff --exit-code "$BASE_SHA" HEAD -- .github/workflows/image.yml .github/workflows/kernel.yml .github/workflows/ci.yml .github/workflows/codeql.yml
+          test "$(git diff --name-only "$BASE_SHA" HEAD -- .github/workflows)" = "$file"
+          idx=$(mktemp -d "$RUNNER_TEMP/static-product-index.XXXXXXXX")
+          trap 'rm -f "$idx/index"; rmdir "$idx"' EXIT
+          GIT_INDEX_FILE="$idx/index" git read-tree HEAD
+          GIT_INDEX_FILE="$idx/index" git update-index --force-remove -- "$file"
+          test "$(GIT_INDEX_FILE="$idx/index" git write-tree)" = "$PRODUCT_TREE"
+          logs="$RUNNER_TEMP/static-engine-receipts"
+          printf 'head %s\nparent %s\nproduct-tree %s\nworkflow %s\n' \
+            "$GITHUB_SHA" "$BASE_SHA" "$PRODUCT_TREE" "$(git rev-parse HEAD:"$file")" > "$logs/source.txt"
+          {
+            # A template or missing upstream receipt must fail before any build.
+            [[ "$EXPECTED_AGENT" =~ ^[0-9a-f]{64}$ && "$EXPECTED_AGENT" != "$(printf '%064d' 0)" ]]
+            [[ "$IMAGE_COMMIT" =~ ^[0-9a-f]{40}$ && "$IMAGE_COMMIT" != "$(printf '%040d' 0)" ]]
+            [[ "$IMAGE_RUN" =~ ^[1-9][0-9]+$ && "$IMAGE_ARTIFACT" =~ ^[1-9][0-9]+$ && "$IMAGE_RECEIPT_ARTIFACT" =~ ^[1-9][0-9]+$ ]]
+            [[ "$IMAGE_ZIP_SHA256" =~ ^[0-9a-f]{64}$ && "$IMAGE_RECEIPT_ZIP_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            printf 'image commit %s\nimage run %s\nimage product %s\nimage payload artifact %s zip sha256 %s\nimage receipt artifact %s zip sha256 %s\n' \
+              "$IMAGE_COMMIT" "$IMAGE_RUN" "$IMAGE_SOURCE_TREE" "$IMAGE_ARTIFACT" "$IMAGE_ZIP_SHA256" "$IMAGE_RECEIPT_ARTIFACT" "$IMAGE_RECEIPT_ZIP_SHA256"
+            printf 'journal native commit %s\njournal native run %s\njournal native test sha256 %s\n' \
+              "$JOURNAL_NATIVE_COMMIT" "$JOURNAL_NATIVE_RUN" "$JOURNAL_NATIVE_TEST_SHA256"
+            test "$(git rev-parse HEAD:crates/guest-agent)" = 35979e170c85100cab87dc9b3af077dc96fd5e7b
+            test "$(git rev-parse HEAD:crates/micro-rpc)" = 0bd2046884d05eae0cbefb0f91aeabbefcfe1f9b
+            test "$(git rev-parse HEAD:Cargo.lock)" = 261877f422ff36ee4731f15864cafa329a5f98cb
+            test "$(git rev-parse HEAD:Cargo.toml)" = 619b477c0ff475b387aa059e8b52fa56b60c5e3a
+            test "$(git rev-parse HEAD:.cargo)" = ab20409e62524fe27100c0221261a2fa5a09e0d1
+            test "$(git rev-parse HEAD:rust-toolchain.toml)" = 44a7a12b1f2d9a1f76f214032f5d3bbdc05bb3bd
+            git ls-tree HEAD crates/guest-agent crates/micro-rpc Cargo.lock Cargo.toml .cargo rust-toolchain.toml
+            printf '%s  Cargo.lock\n' "$EXPECTED_CARGO_LOCK" | sha256sum --check --strict
+            printf 'expected image vmagent sha256 %s\n' "$EXPECTED_AGENT"
+          } | tee "$logs/agent-inputs.txt"
+      - name: Native nonprovider ARM runner preflight
+        run: |
+          test "$(uname -s):$(uname -m)" = Linux:aarch64
+          test "$(id -u)" -ne 0
+          grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+          for tool in firecracker jailer; do
+            if command -v "$tool" >/dev/null; then
+              echo "unexpected VM provider: $tool" >&2; exit 1
+            fi
+          done
+          for path in /etc/veltile /etc/veltile-host-authority /var/lib/veltile; do
+            [[ ! -e "$path" && ! -L "$path" ]]
+          done
+          {
+            uname -srm
+            id -u
+            for tool in rustup cargo aarch64-linux-gnu-gcc readelf sha256sum python3 timeout install; do
+              command -v "$tool"
+            done
+            test "$(aarch64-linux-gnu-gcc -dumpmachine)" = aarch64-linux-gnu
+            aarch64-linux-gnu-gcc --version
+            if test -c /dev/kvm; then
+              stat -c 'kvm character-device %a %u:%g' /dev/kvm
+            else
+              echo 'no KVM character device'
+            fi
+            echo 'No provider, VM, KVM open, ioctl, privileged tool install or execution of built binaries'
+          } 2>&1 | tee "$RUNNER_TEMP/static-engine-receipts/preflight.txt"
+      - name: Build locked native musl agent and engine only
+        env:
+          CARGO_HOME: ${{ runner.temp }}/image-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/image-target
+        run: |
+          umask 077
+          logs="$RUNNER_TEMP/static-engine-receipts"
+          [[ ! -e "$CARGO_HOME" && ! -e "$CARGO_TARGET_DIR" ]]
+          timeout 5m rustup toolchain install "$TOOLCHAIN" --profile minimal --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/rustup.txt"
+          rustc "+$TOOLCHAIN" -vV | tee "$logs/rustc.txt"
+          grep -Fx "commit-hash: $RUST_COMMIT" "$logs/rustc.txt"
+          grep -Fx 'host: aarch64-unknown-linux-gnu' "$logs/rustc.txt"
+          sha256sum Cargo.lock > "$logs/cargo-lock.txt"
+          timeout 8m cargo "+$TOOLCHAIN" fetch --locked --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/cargo-fetch.txt"
+          # Exactly the image producer's agent command first.
+          timeout 12m cargo "+$TOOLCHAIN" build --locked --offline -p guest-agent --release --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/agent-build.txt"
+          agent="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/vmagent"
+          [[ -f "$agent" && ! -L "$agent" && -x "$agent" ]]
+          sha256sum "$agent" > "$logs/agent-initial-sha256.txt"
+          timeout 12m cargo "+$TOOLCHAIN" build --locked --offline -p vmicro --bin vmicro --release --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/engine-build.txt"
+          engine="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/vmicro"
+          [[ -f "$engine" && ! -L "$engine" && -x "$engine" ]]
+          sha256sum --check --strict "$logs/agent-initial-sha256.txt"
+          sha256sum --check --strict "$logs/cargo-lock.txt"
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+      - name: Verify both exact static ARM64 ELF files without execution
+        env:
+          CARGO_HOME: ${{ runner.temp }}/image-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/image-target
+        run: |
+          umask 077
+          logs="$RUNNER_TEMP/static-engine-receipts"
+          verifier="$RUNNER_TEMP/reviewed-static-elf.py"
+          # Exact previously reviewed and actually exercised image verifier.
+          # This is proof-only code; no product source file or runtime is changed.
+          (set -o noclobber; cat > "$verifier" <<'PY'
+          #!/usr/bin/env python3
+          """Verify the exact regular, static ELF64 guest agent bytes without executing them."""
+          import argparse
+          import hashlib
+          import os
+          import stat
+          import struct
+          import sys
+
+          MAX_AGENT = 128 * 1024 * 1024
+          MACHINES = {"arm64": 183, "x86_64": 62}
+
+
+          def require(ok, detail):
+              if not ok:
+                  raise ValueError(detail)
+
+
+          def verify_elf(data, arch):
+              require(len(data) >= 64 and data[:4] == b"\x7fELF", "invalid ELF header")
+              require(data[4:7] == b"\x02\x01\x01", "required ELF64 little-endian v1")
+              kind, machine, version, entry, phoff, _, _, ehsize, phentsize, phnum, *_ = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
+              require(kind in (2, 3) and machine == MACHINES[arch] and version == 1,
+                      "required executable or PIE of the selected machine")
+              require(ehsize == 64 and phentsize == 56 and 0 < phnum <= 1024 and phoff >= ehsize
+                      and phoff + phentsize * phnum <= len(data), "invalid program header table")
+              executable_entry = False
+              for i in range(phnum):
+                  segment, flags, offset, vaddr, _, filesz, memsz, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize)
+                  require(offset + filesz <= len(data), "segment is outside the file")
+                  require(segment != 3, "PT_INTERP is forbidden")
+                  if segment == 1:
+                      require(filesz <= memsz, "invalid PT_LOAD size")
+                      executable_entry |= bool(flags & 1 and filesz and entry and vaddr <= entry < vaddr + filesz)
+                  if segment == 2:
+                      require(filesz >= 16 and filesz % 16 == 0, "invalid PT_DYNAMIC table")
+                      tags = [tag for tag, _ in struct.iter_unpack("<qQ", data[offset:offset + filesz])]
+                      require(0 in tags, "unterminated PT_DYNAMIC table")
+                      require(1 not in tags, "DT_NEEDED is forbidden")
+              require(executable_entry, "ELF entry is not in a file-backed executable PT_LOAD")
+
+
+          def identity(meta):
+              return (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+
+
+          def static_digest(path, arch, expected=None):
+              before = os.lstat(path)
+              require(stat.S_ISREG(before.st_mode) and before.st_mode & 0o111 and 0 < before.st_size <= MAX_AGENT,
+                      "expected regular executable agent")
+              with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as held:
+                  initial = os.fstat(held.fileno())
+                  require(identity(initial) == identity(before), "guest agent was replaced")
+                  data = held.read(MAX_AGENT + 1)
+                  require(len(data) == initial.st_size and identity(initial) == identity(os.fstat(held.fileno())),
+                          "guest agent changed during verification")
+              require(identity(initial) == identity(os.lstat(path)), "guest agent path changed")
+              verify_elf(data, arch)
+              actual = hashlib.sha256(data).hexdigest()
+              if expected:
+                  require(len(expected) == 64 and actual == expected.lower(), "guest agent SHA-256 mismatch")
+              return actual
+
+
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("--file", required=True)
+              parser.add_argument("--arch", choices=MACHINES, required=True)
+              parser.add_argument("--sha256", default="")
+              args = parser.parse_args()
+              try:
+                  print(static_digest(args.file, args.arch, args.sha256))
+              except (OSError, ValueError, struct.error) as error:
+                  print(f"Guest agent refused: {error}", file=sys.stderr)
+                  return 1
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          PY
+          )
+          printf '%s  %s\n' "$EXPECTED_VERIFIER" "$verifier" | sha256sum --check --strict | tee "$logs/verifier.txt"
+          bin="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release"
+          for name in vmagent vmicro; do
+            file="$bin/$name"
+            [[ -f "$file" && ! -L "$file" && -x "$file" ]]
+            # Cargo may promote an artifact with link_or_copy; the raw path
+            # can have multiple hardlinks. The verified private copy cannot.
+            digest=$(sha256sum "$file" | cut -d ' ' -f1)
+            printf '%s %s %s\n' "$name" "$(stat -c '%s' "$file")" "$digest" | tee -a "$logs/actual-digests.txt"
+            test "$(python3 -I -B "$verifier" --file "$file" --arch arm64 --sha256 "$digest")" = "$digest"
+            readelf -h -l -d "$file" > "$logs/$name-elf.txt"
+          done
+          actual=$(sha256sum "$bin/vmagent" | cut -d ' ' -f1)
+          printf 'expected image vmagent %s\nactual rebuilt vmagent %s\n' "$EXPECTED_AGENT" "$actual" | tee "$logs/image-agent-comparison.txt"
+          if [[ "$actual" != "$EXPECTED_AGENT" ]]; then
+            echo 'HOLD: rebuilt agent differs; no paired static artifact will be published' | tee -a "$logs/image-agent-comparison.txt"
+            exit 1
+          fi
+          echo 'PASS exact binary match with qualified image agent' | tee -a "$logs/image-agent-comparison.txt"
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+          payload="$RUNNER_TEMP/static-engine-success"
+          mkdir -m0700 "$payload"
+          # Publish only fresh independent leaves; source may be a Cargo
+          # hardlink, but source identity and bytes must remain stable.
+          python3 -I -B - "$bin" "$payload" "$logs/actual-digests.txt" <<'COPY' | tee "$logs/copy-custody.txt"
+          import hashlib, os, pathlib, re, stat, sys
+          source, destination, receipt = map(pathlib.Path, sys.argv[1:])
+          expected = {}
+          for line in receipt.read_text().splitlines():
+              name, size, digest = line.split()
+              assert name in ("vmagent", "vmicro") and name not in expected
+              assert re.fullmatch("[a-f0-9]{64}", digest) and 0 < int(size) <= 128*1024*1024
+              expected[name] = (int(size), digest)
+          assert set(expected) == {"vmagent", "vmicro"}
+          def identity(meta):
+              return (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+          def directory_identity(meta):
+              return (meta.st_dev, meta.st_ino, meta.st_uid, stat.S_IMODE(meta.st_mode))
+          initial_dir = destination.lstat()
+          assert stat.S_ISDIR(initial_dir.st_mode) and initial_dir.st_uid == os.geteuid() and stat.S_IMODE(initial_dir.st_mode) == 0o700
+          output_fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          try:
+              assert directory_identity(os.fstat(output_fd)) == directory_identity(initial_dir)
+              assert not os.listdir(output_fd)
+              for name, (size, digest) in sorted(expected.items()):
+                  path = source / name
+                  initial = path.lstat()
+                  assert stat.S_ISREG(initial.st_mode) and initial.st_mode & 0o111 and initial.st_uid == os.geteuid()
+                  assert initial.st_nlink >= 1 and initial.st_size == size
+                  with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as held:
+                      assert identity(os.fstat(held.fileno())) == identity(initial)
+                      with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=output_fd), "wb") as copy:
+                          copied = 0
+                          actual = hashlib.sha256()
+                          while data := held.read(1 << 20):
+                              copied += len(data)
+                              assert copied <= size
+                              actual.update(data)
+                              copy.write(data)
+                          assert copied == size and actual.hexdigest() == digest
+                          assert identity(os.fstat(held.fileno())) == identity(initial)
+                          assert identity(path.lstat()) == identity(initial)
+                          copy.flush()
+                          os.fchmod(copy.fileno(), 0o755)
+                          os.fsync(copy.fileno())
+                          final = os.fstat(copy.fileno())
+                          assert stat.S_ISREG(final.st_mode) and final.st_nlink == 1 and final.st_uid == os.geteuid()
+                          assert final.st_size == size and stat.S_IMODE(final.st_mode) == 0o755
+                          assert (final.st_dev, final.st_ino) != (initial.st_dev, initial.st_ino)
+                          assert identity(os.stat(name, dir_fd=output_fd, follow_symlinks=False)) == identity(final)
+                  print(f"{name}: source-links={initial.st_nlink} copied-links={final.st_nlink} bytes={size} sha256={digest}")
+              assert sorted(os.listdir(output_fd)) == ["vmagent", "vmicro"]
+              assert directory_identity(destination.lstat()) == directory_identity(initial_dir)
+              os.fsync(output_fd)
+          finally:
+              os.close(output_fd)
+          COPY
+          cp "$logs/source.txt" "$logs/agent-inputs.txt" "$logs/cargo-lock.txt" "$logs/rustc.txt" "$logs/actual-digests.txt" "$logs/image-agent-comparison.txt" "$payload/"
+          # Verify copied bytes against original measured sizes and digests.
+          while read -r name size digest; do
+            [[ "$name" == vmagent || "$name" == vmicro ]]
+            [[ -f "$payload/$name" && ! -L "$payload/$name" && -x "$payload/$name" ]]
+            test "$(stat -c '%h:%a:%u' "$payload/$name")" = "1:755:$(id -u)"
+            test "$(stat -c '%s' "$payload/$name")" = "$size"
+            test "$(python3 -I -B "$verifier" --file "$payload/$name" --arch arm64 --sha256 "$digest")" = "$digest"
+          done < "$logs/actual-digests.txt"
+          test "$(sha256sum "$payload/vmagent" | cut -d ' ' -f1)" = "$EXPECTED_AGENT"
+          (cd "$payload" && sha256sum vmagent vmicro *.txt > SHA256SUMS)
+          echo 'Static build only. Growth remains HOLD; no live or production qualification.' > "$logs/outcome.txt"
+      - name: Hash bounded receipts
+        if: always()
+        run: |
+          logs="$RUNNER_TEMP/static-engine-receipts"
+          if test -d "$logs"; then
+            (cd "$logs" && sha256sum *.txt > SHA256SUMS)
+          fi
+      - name: Upload verified static diagnostic binaries only
+        if: success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: linux-arm64-guest-journal-static-r1
+          path: ${{ runner.temp }}/static-engine-success
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload successful build receipts
+        if: success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: linux-arm64-guest-journal-static-success-receipts-r1
+          path: ${{ runner.temp }}/static-engine-receipts
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload failure receipts only
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: linux-arm64-guest-journal-static-failure-receipts-r1
+          path: ${{ runner.temp }}/static-engine-receipts
+          if-no-files-found: warn
+          retention-days: 7
