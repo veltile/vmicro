@@ -40,7 +40,7 @@ lib:guest_agent 25 linux-x86_64            # derived linux-x86_64 floor: 25 (23 
 bin:vmagent 0 none                         # binary harness has no #[cfg(test)] code: 0 unit tests by design; tagged `none` so it is registered but never required
 test:handler 16                            # real 16 on macos-aarch64; derived: 17 on linux-x86_64 (one #[cfg(target_os = "linux")] test)
 test:interop 1                             # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates; drives the native vmagent build)
-test:stdio_native 11                       # real 11 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] file gate; all 11 #[test] fns ungated — one inner #[cfg(not(target_os = "linux"))] block gate removes no test)
+test:stdio_native 12                       # Unix: 12 tests, including bounded usage-child timeout and reap.
 lib:micro_rpc 12                           # real 12 on macos-aarch64; derived: same on linux-x86_64 (no target_os-gated unit tests)
 test:flush_root 5                          # real 5 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:project_features 4                    # real 4 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)

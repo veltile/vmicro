@@ -39,8 +39,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // stay with their hosts.
 #[cfg(unix)]
 mod firecracker;
+#[cfg(target_os = "linux")]
+mod firecracker_guest;
+#[cfg(target_os = "linux")]
+mod firecracker_launch_journal;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod firecracker_retirement;
+#[cfg(target_os = "linux")]
+mod firecracker_stop;
+#[cfg(target_os = "linux")]
+mod firecracker_supervisor;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hyperv;
@@ -210,6 +218,10 @@ fn validate_state_root(path: &std::path::Path, create: bool) -> Result<(), Strin
             path.display()
         ));
     }
+    #[cfg(target_os = "linux")]
+    // SAFETY: geteuid has no pointer operands and returns effective identity.
+    let current_uid = Some(unsafe { libc::geteuid() });
+    #[cfg(not(target_os = "linux"))]
     let current_uid = std::process::Command::new("/usr/bin/id")
         .arg("-u")
         .output()
@@ -264,6 +276,9 @@ struct Cli {
 enum Command {
     /// Advertise supported admission contracts without starting a VM
     Capabilities,
+    /// Inspect native Firecracker prerequisites and an exact launch request.
+    #[cfg(target_os = "linux")]
+    NativePreflight,
     /// Boot a microVM from a JSON spec on stdin
     Spawn,
     /// Run one command inside the guest
@@ -439,6 +454,13 @@ fn main() -> ExitCode {
             }
         }
         return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == firecracker_supervisor::INTERNAL)
+    {
+        return ExitCode::from(firecracker_supervisor::worker_entry());
     }
     let cli = Cli::parse();
     ExitCode::from(run(cli.command))
@@ -708,7 +730,154 @@ fn read_instance(name: &str, paths: &ResolvedPaths) -> Result<(PathBuf, Instance
     }
     Ok((dir, instance))
 }
+/// Linux runtime operands must bind the exact managed attempt before any
+/// host/tool or state effect. Name-only Status is a read-only observation.
+#[cfg(target_os = "linux")]
+fn linux_operands_bound(command: &Command) -> bool {
+    use firecracker_launch_journal::{canonical_owner, canonical_run_id};
+    let exact = |owner: Option<&str>, attempt: Option<&str>| {
+        owner.is_some_and(canonical_owner) && attempt.is_some_and(canonical_run_id)
+    };
+    let name = |name: &str| validate_name(name).is_ok();
+    match command {
+        Command::CopyIn { .. } | Command::ExportDiff { .. } => false,
+        Command::Stop {
+            name: key,
+            generation,
+            attempt,
+            owner,
+            flush_guest,
+        } => {
+            name(key)
+                && exact(owner.as_deref(), attempt.as_deref())
+                && generation.as_deref().is_some_and(canonical_run_id)
+                && *flush_guest
+        }
+        Command::Purge {
+            name: key,
+            generation,
+            attempt,
+            owner,
+            disk_id,
+            flush_guest,
+        } => {
+            name(key)
+                && exact(owner.as_deref(), attempt.as_deref())
+                && canonical_run_id(generation)
+                && disk_id.as_deref().is_some_and(canonical_run_id)
+                && *flush_guest
+        }
+        Command::Exec {
+            name: key,
+            owner,
+            attempt,
+            ..
+        }
+        | Command::Stats {
+            name: key,
+            owner,
+            attempt,
+        } => name(key) && exact(owner.as_deref(), attempt.as_deref()),
+        Command::Status { name: key, .. } => name(key),
+        Command::Spawn
+        | Command::Image { .. }
+        | Command::Capabilities
+        | Command::NativePreflight => true,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn validate_linux_operands(command: &Command) -> Result<(), &'static str> {
+    if matches!(command, Command::CopyIn { .. } | Command::ExportDiff { .. }) {
+        return Err("managed Linux transfer is unsupported");
+    }
+    if linux_operands_bound(command) {
+        Ok(())
+    } else {
+        Err("invalid or missing exact managed Linux operands")
+    }
+}
+
+/// Managed Firecracker growth is currently reviewed only on Linux ARM64.
+/// This gate never consults environment, configuration or provider tools;
+/// existing exact owned observations and retirement are separate operations.
+#[cfg(target_os = "linux")]
+fn require_reviewed_linux_growth_architecture() -> Result<(), String> {
+    if cfg!(target_arch = "aarch64") {
+        Err("HOLD: Linux owned P0 integration requires exact native qualification".into())
+    } else {
+        Err(format!(
+            "firecracker_unsupported_target: managed Linux growth is reviewed only for aarch64 (binary target {})",
+            std::env::consts::ARCH
+        ))
+    }
+}
+
+/// Public and supervisor launches use the same real host prerequisites.
+/// This is not an environment override or a validation-only bypass.
+#[cfg(target_os = "linux")]
+fn admit_linux_host(paths: &ResolvedPaths) -> Result<(), String> {
+    prepare_firecracker_host(paths).map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+fn run(command: Command) -> u8 {
+    if let Err(error) = validate_linux_operands(&command) {
+        eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
+    // Capabilities must not probe tools on an unreviewed architecture.
+    // Reject new growth and diagnostic Spawn preflight before configuration,
+    // input, state or provider access. Retained exact operations remain routed.
+    if matches!(
+        &command,
+        Command::Spawn | Command::NativePreflight | Command::Capabilities
+    ) && let Err(error) = require_reviewed_linux_growth_architecture()
+    {
+        if matches!(&command, Command::Capabilities) {
+            println!("{}", linux_capabilities(Err(error)));
+            return 0;
+        }
+        eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
+    // Only explicit independent image import uses the existing registry
+    // setup. Every managed runtime capability and operation is read-only
+    // with respect to generic state setup and logging.
+    let image_import = matches!(
+        &command,
+        Command::Image {
+            command: ImageCommand::Add { .. }
+        }
+    );
+    let paths = match resolve_paths(image_import) {
+        Ok(paths) => paths,
+        Err(error) if matches!(&command, Command::Capabilities) => {
+            println!("{}", linux_capabilities(Err(error)));
+            return 0;
+        }
+        Err(error) => {
+            eprintln!("firecracker_runtime_refused: {error}");
+            return 2;
+        }
+    };
+    // New provider growth requires real host admission. Retained exact
+    // Stop/Purge/observations use their own held evidence instead; losing a
+    // formatter or launch tool must not strand an already owned instance.
+    if matches!(&command, Command::Spawn)
+        && let Err(error) = admit_linux_host(&paths)
+    {
+        eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
+    // Exact Linux dispatch branches in run_resolved never call an
+    // ownerless provider fallback, even when host prerequisites succeed.
+    run_resolved(command, &paths)
+}
+
 // CLI console contract: this function writes the pinned stderr protocol lines.
+#[cfg(not(target_os = "linux"))]
 #[allow(clippy::print_stderr)]
 fn run(command: Command) -> u8 {
     // Resolve never creates or appends anything: it is the read-only
@@ -735,6 +904,112 @@ fn run(command: Command) -> u8 {
     run_resolved(command, &paths)
 }
 
+#[cfg(target_os = "linux")]
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
+    if let Err(error) = validate_linux_operands(&command) {
+        eprintln!("firecracker_runtime_refused: {error}");
+        return 2;
+    }
+    match command {
+        Command::Capabilities => {
+            println!("{}", reviewed_linux_capabilities(paths));
+            0
+        }
+        Command::NativePreflight => firecracker_native_preflight(paths),
+        Command::Spawn => spawn_firecracker(paths),
+        Command::Image { command } => match command {
+            ImageCommand::Add { path, digest } => image_add(&path, digest.as_deref(), paths),
+            ImageCommand::Resolve { digest } => image_resolve(&digest, paths),
+        },
+        Command::Exec {
+            name,
+            owner,
+            attempt,
+            timeout_ms,
+            argv,
+        } => exec(
+            &name,
+            owner.as_deref(),
+            attempt.as_deref(),
+            timeout_ms,
+            &argv,
+            paths,
+        ),
+        Command::Status { name, .. } => firecracker_guest::status(&name, paths),
+        Command::Stats {
+            name,
+            owner,
+            attempt,
+        } => firecracker_guest::stats(&name, owner.as_deref(), attempt.as_deref(), paths),
+        Command::Stop {
+            name,
+            generation,
+            attempt,
+            owner,
+            flush_guest,
+        } => {
+            match firecracker_stop::stop(
+                &name,
+                generation.as_deref(),
+                attempt.as_deref(),
+                owner.as_deref(),
+                flush_guest,
+                paths,
+            ) {
+                Ok(terminal) => {
+                    if std::io::stdout()
+                        .write_all(&terminal)
+                        .and_then(|()| std::io::stdout().write_all(b"\n"))
+                        .is_ok()
+                    {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(error) => {
+                    eprintln!("stop: {error}");
+                    1
+                }
+            }
+        }
+        Command::Purge {
+            name,
+            generation,
+            attempt,
+            owner,
+            disk_id,
+            flush_guest,
+        } => {
+            let (Some(attempt), Some(owner), Some(disk)) =
+                (attempt.as_deref(), owner.as_deref(), disk_id.as_deref())
+            else {
+                eprintln!("purge: HOLD: requires exact generation, attempt, owner and disk");
+                return 1;
+            };
+            let target = firecracker_launch_journal::RetirementInput {
+                name: &name,
+                generation: &generation,
+                attempt,
+                owner,
+                disk,
+            };
+            match firecracker_retirement::purge_generation(&target, flush_guest, paths) {
+                Ok(raw) => std::str::from_utf8(&raw).map_or(1, |text| {
+                    println!("{text}");
+                    0
+                }),
+                Err(error) => {
+                    eprintln!("purge: {error}");
+                    1
+                }
+            }
+        }
+        Command::CopyIn { .. } | Command::ExportDiff { .. } => 2,
+    }
+}
+
 // CLI console contract: this function writes the pinned stdout/stderr protocol lines.
 // Structural debt (r11-s3 inventory): complex CLI dispatch logic; extraction deferred to a dedicated brief.
 #[allow(clippy::cognitive_complexity)]
@@ -744,6 +1019,7 @@ fn run(command: Command) -> u8 {
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::print_stdout)]
 #[allow(clippy::print_stderr)]
+#[cfg(not(target_os = "linux"))]
 fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
     match command {
         Command::Capabilities => {
@@ -1965,15 +2241,16 @@ fn hash_file(path: &std::path::Path) -> Result<String, String> {
 
 // CLI console contract: this function writes the pinned stderr protocol lines.
 #[allow(clippy::print_stderr)]
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn spawn(paths: &ResolvedPaths) -> u8 {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("VMICRO_FC_BIN").is_some() || paths.config.fc_bin.is_some() {
-        return spawn_firecracker(paths);
+    return spawn_firecracker(paths);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = paths;
+        eprintln!("no platform runtime for this host yet");
+        2
     }
-    let _ = paths;
-    eprintln!("no platform runtime for this host yet");
-    2
 }
 
 /// Admit the provider's JSON before resolving image files or pinning a bundle.
@@ -1984,6 +2261,9 @@ fn decode_firecracker_spawn_spec(input: &[u8]) -> Result<SpawnInput, String> {
     if !spec.forwards.is_empty() {
         return Err("port forwards are not supported on the Firecracker provider".into());
     }
+    if spec.vsock_port_id.is_some_and(|port| port != 1024) {
+        return Err("Firecracker requires the built-in guest control port (1024)".into());
+    }
     Ok(spec)
 }
 
@@ -1993,104 +2273,244 @@ fn decode_firecracker_spawn_spec(input: &[u8]) -> Result<SpawnInput, String> {
 #[allow(clippy::print_stderr)]
 #[cfg(target_os = "linux")]
 fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
-    let mut input = Vec::new();
-    if let Err(e) = std::io::stdin().read_to_end(&mut input) {
-        eprintln!("spawn: stdin: {e}");
+    firecracker_supervisor::launch(paths)
+}
+
+#[cfg(target_os = "linux")]
+fn resolved_firecracker_input(
+    input: &[u8],
+) -> Result<
+    (
+        firecracker_launch_journal::Binding,
+        PathBuf,
+        PathBuf,
+        SpawnInput,
+    ),
+    String,
+> {
+    let spec = decode_firecracker_spawn_spec(input)?;
+    let binding = firecracker_launch_journal::Binding::from_spec(&spec, input)?;
+    if spec.intent == "create" && binding.disk != binding.attempt {
+        return Err("managed Firecracker Create requires disk_id equal to attempt".into());
+    }
+    let (kernel, rootfs, spec) = resolve_spawn_spec(spec)?;
+    Ok((binding, kernel, rootfs, spec))
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_firecracker_host(paths: &ResolvedPaths) -> Result<firecracker::HostPreflight, String> {
+    require_reviewed_linux_growth_architecture()?;
+    firecracker::preflight_host(
+        firecracker::HostPaths {
+            firecracker: &firecracker_configured_bin(paths),
+            jailer: &firecracker_configured_jailer(paths),
+            mkfs: std::path::Path::new("mkfs.ext4"),
+        },
+        paths.config.fc_uid.unwrap_or(1000),
+        paths.config.fc_gid.unwrap_or(1000),
+        &hash_file,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn reviewed_linux_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
+    linux_capabilities(prepare_firecracker_host(paths))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_capabilities(host: Result<firecracker::HostPreflight, String>) -> serde_json::Value {
+    let (ready, report) = match host {
+        Ok(witness) => (
+            true,
+            serde_json::json!({"status":"ready","evidence":witness.diagnostic()}),
+        ),
+        Err(error) => (
+            false,
+            serde_json::json!({"status":"unavailable","detail":error}),
+        ),
+    };
+    let helpers = if ready {
+        serde_json::json!({"process_identity":true,"disk_id":true,"intent":true})
+    } else {
+        helper_probe_unavailable()
+    };
+    serde_json::json!({
+        "schema_version":1,
+        "managed_firecracker_lifecycle_implementation_v2":true,
+        "delegated_spawn":ready,
+        "project_flush":ready,
+        "managed_firecracker_lifecycle_v2":ready,
+        "helpers":helpers,
+        "firecracker_host":report,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_firecracker_launch(
+    paths: &ResolvedPaths,
+    binding: &firecracker_launch_journal::Binding,
+) -> Result<firecracker::LaunchPreflight, String> {
+    require_reviewed_linux_growth_architecture()?;
+    firecracker::preflight_launch(
+        firecracker::PreflightPaths {
+            state: &paths.state_dir,
+            firecracker: &firecracker_configured_bin(paths),
+            jailer: &firecracker_configured_jailer(paths),
+            mkfs: std::path::Path::new("mkfs.ext4"),
+        },
+        &jail_short_id(&binding.attempt),
+        paths.config.fc_uid.unwrap_or(1000),
+        paths.config.fc_gid.unwrap_or(1000),
+        &hash_file,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn native_preflight_record(
+    paths: &ResolvedPaths,
+    input: &[u8],
+) -> Result<serde_json::Value, String> {
+    require_reviewed_linux_growth_architecture()?;
+    let (binding, _kernel, _rootfs, spec) = resolved_firecracker_input(input)?;
+    let prepared = prepare_firecracker_launch(paths, &binding)?;
+    prepared.revalidate(&hash_file)?;
+    let boot = firecracker_launch_journal::boot_id().map_err(|e| e.to_string())?;
+    let mut report = prepared.diagnostic();
+    report["schema"] = "veltile.dev/firecracker-native-preflight/v1".into();
+    report["qualification"] = "preflight_only".into();
+    report["managed_firecracker_lifecycle_v2"] = false.into();
+    report["boot_id"] = boot.into();
+    report["binding"] = serde_json::to_value(&binding).map_err(|e| e.to_string())?;
+    report["intent"] = spec.intent.into();
+    Ok(report)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::print_stdout, clippy::print_stderr)]
+fn firecracker_native_preflight(paths: &ResolvedPaths) -> u8 {
+    if let Err(error) = require_reviewed_linux_growth_architecture() {
+        eprintln!("firecracker_runtime_refused: {error}");
         return 2;
     }
-    let spec = match decode_firecracker_spawn_spec(&input) {
-        Ok(spec) => spec,
+    match firecracker_supervisor::read_spec()
+        .map_err(|e| e.to_string())
+        .and_then(|input| native_preflight_record(paths, &input))
+    {
+        Ok(report) => {
+            println!("{report}");
+            0
+        }
+        Err(error) => {
+            eprintln!("native-preflight: {error}");
+            2
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines, clippy::print_stderr)]
+fn spawn_firecracker_owned(paths: &ResolvedPaths, input: &[u8]) -> u8 {
+    if let Err(error) = require_reviewed_linux_growth_architecture() {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
+    let (binding, kernel, rootfs, spec) = match resolved_firecracker_input(input) {
+        Ok(value) => value,
         Err(error) => {
             eprintln!("spawn: {error}");
             return 2;
         }
     };
-    let (kernel, rootfs, spec) = match resolve_spawn_spec(spec) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("spawn: {e}");
-            return 2;
-        }
-    };
-    if spec.intent == "resume"
-        && (spec.disk_id.is_none()
-            || !verify_resume_ownership(
-                &spec.name,
-                &OwnershipExpected {
-                    generation: spec.generation.as_deref(),
-                    attempt_id: None,
-                    owner_run_id: spec.owner_run_id.as_deref(),
-                    disk_id: spec.disk_id.as_deref(),
-                },
-                spec.attempt_id.as_deref(),
-                paths,
-            ))
-    {
-        eprintln!("spawn: resume ownership proof missing or mismatched");
-        return 2;
-    }
-    let (kernel, rootfs) = match pin_spawn_bundle(kernel, rootfs, &spec, paths) {
-        Ok(bundle) => bundle,
+    let generation = binding.generation.clone();
+    let attempt_id = binding.attempt.clone();
+    // Read-only host/tool admission precedes even the lifecycle lock.
+    // A routinely unsupported host must not claim a generation or CID.
+    let prepared = match prepare_firecracker_launch(paths, &binding) {
+        Ok(prepared) => prepared,
         Err(error) => {
-            eprintln!("spawn: cannot pin boot bundle: {error}");
+            eprintln!("spawn: {error}");
             return 2;
         }
     };
-    let fc = firecracker_configured_bin(paths);
-    let jailer = firecracker_configured_jailer(paths);
-    let generation = match spawn_generation(spec.generation.as_deref()) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("spawn: {e}");
-            return 2;
-        }
-    };
-    let attempt_id = spec.attempt_id.clone().unwrap_or_else(|| {
-        mint_attempt_id(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-        )
-    });
-    let disk_id = spec.disk_id.clone().unwrap_or_else(|| attempt_id.clone());
-    let digest = spec.image_digest.clone().unwrap_or_else(|| {
-        hash_bundle(kernel.parent().unwrap_or(&kernel), None)
-            .unwrap_or_else(|_| "unverified-local-image".into())
-    });
-    // D6: the vsock CID is allocated per attempt under the lifecycle lock
-    // and persisted in the record; the dialer later reads it back from the
-    // record instead of deriving it from the name. The allocation lock is a
-    // crash-safe flock held only for the scan-and-pick window; the
-    // lifecycle lock spans the whole provider start and record write.
-    let _lifecycle = match lock_instance_lifecycle(&paths.state_dir, &spec.name) {
+    let disk_id = binding.disk.clone();
+    let digest = binding.image_digest.clone();
+    let resume = spec.intent == "resume";
+    let lifecycle = match firecracker_launch_journal::LifecycleGuard::acquire(
+        &paths.state_dir,
+        &spec.name,
+        resume,
+    ) {
         Ok(lock) => lock,
         Err(error) => {
             eprintln!("spawn: cannot lock instance {}: {error}", spec.name);
             return 2;
         }
     };
-    if spec.intent == "create"
-        && let Err(error) = firecracker_retirement::admit_create(
-            &spec.name,
-            spec.owner_run_id.as_deref(),
-            &generation,
-            &attempt_id,
-            &disk_id,
-            paths,
-        )
+    let scope = match firecracker_launch_journal::LaunchScope::from_held_guard(
+        &paths.state_dir,
+        &spec.name,
+        &lifecycle,
+    ) {
+        Ok(scope) => scope,
+        Err(error) => {
+            eprintln!("spawn: {error}");
+            return 2;
+        }
+    };
+    let preflight = if resume {
+        scope.validate_resume(&binding)
+    } else {
+        scope.validate_create(&binding)
+    };
+    if let Err(error) = preflight {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
+    // Refuse unexplained runtime objects before any cache pin/import effect.
+    // Recheck the same inventory under the CID guard at actual reservation.
+    let inventory = scope.lock_cid_allocation(true).and_then(|guard| {
+        let _ = scope.inventory_cids()?;
+        guard.verify()
+    });
+    if let Err(error) = inventory {
+        eprintln!("spawn: {error}");
+        return 2;
+    }
+    let Some(source) = kernel.parent() else {
+        eprintln!("spawn: pinned Linux image has no bundle root");
+        return 2;
+    };
+    if rootfs.parent() != Some(source) || spec.initrd.is_some() {
+        eprintln!("spawn: Linux pinned bundle requires exact kernel/rootfs assets");
+        return 2;
+    }
+    let (kernel, rootfs) = match scope.pin_linux_bundle(source, &digest, &attempt_id) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            eprintln!("spawn: cannot pin boot bundle: {error}");
+            return 2;
+        }
+    };
+    // Recheck host/tool custody and actual pinned bundle readability while
+    // holding the lifecycle lock, still before any attempt/CID publication.
+    if let Err(error) = prepared
+        .revalidate(&hash_file)
+        .and_then(|()| prepared.check_bundle(&kernel, &rootfs))
     {
         eprintln!("spawn: {error}");
         return 2;
     }
-    let cid = match lock_cid_allocation(&paths.state_dir) {
-        Ok(_guard) => match firecracker::scan_used_vsock_cids(&paths.state_dir) {
-            Ok(used) => firecracker::allocate_cid(used),
-            Err(error) => {
-                eprintln!("spawn: {error}");
-                return 2;
-            }
-        },
+    // The immutable intent protects the CID after the allocation lock
+    // drops, even if the provider started and left no instance marker.
+    let (intent, cid) = match reserve_firecracker_launch(&scope, binding, resume) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("spawn: {error}");
+            return 2;
+        }
+    };
+    let boot_args = match intent.shutdown_boot_args(std::env::consts::ARCH) {
+        Ok(args) => args,
         Err(error) => {
             eprintln!("spawn: {error}");
             return 2;
@@ -2112,73 +2532,69 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             port: spec.vsock_port_id.unwrap_or(1024),
             cid,
         },
-        &paths.state_dir,
-        &fc,
-        &jailer,
-        &PathBuf::from("mkfs.ext4"),
-        paths.config.fc_uid.unwrap_or(1000),
-        paths.config.fc_gid.unwrap_or(1000),
+        &prepared,
         &hash_file,
+        &attempt_id,
+        &boot_args,
+        &intent,
     );
     match result {
-        Ok(spawned) => {
-            let dir = paths.state_dir.join(&spec.name);
-            // Every failure of the supervisor AFTER the provider spawn
-            // returned runs the same failure guard: the started VMM is
-            // stopped, the jail is swept fail-closed, and the recorded
-            // artifacts are removed per the verdict — never an unmanaged
-            // VM with no record.
+        Ok(mut spawned) => {
             let recorded = (|| -> Result<(), String> {
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    return Err(format!("state directory: {e}"));
-                }
+                let identity = spawned.provider_witness()?;
                 let instance = Instance {
-                    pid: spawned.pid,
+                    pid: identity.pid,
                     socket_path: spawned.vsock_socket.clone(),
                     image: kernel.parent().unwrap_or(&kernel).display().to_string(),
                     created_unix: SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs(),
-                    generation: Some(generation),
-                    attempt_id: Some(attempt_id),
-                    disk_id: Some(disk_id),
+                    generation: Some(generation.clone()),
+                    attempt_id: Some(attempt_id.clone()),
+                    disk_id: Some(disk_id.clone()),
                     spawn_claim_id: None,
                     service_id: None,
                     hyperv_vmid: None,
                     owner_run_id: spec.owner_run_id.clone(),
-                    proc_start: Some(spawned.proc_start),
+                    proc_start: Some(identity.birth),
                     transport: Some(Transport::Vsock),
                     vsock_cid: Some(cid),
                     forwards: spec.forwards.clone(),
                 };
                 let bytes = serde_json::to_vec(&instance)
                     .map_err(|e| format!("write instance registry: {e}"))?;
-                std::fs::write(dir.join("instance.json"), &bytes)
-                    .map_err(|e| format!("write instance registry: {e}"))?;
-                // The recorded identity must re-derive immediately after the
-                // record exists: the same start token must still answer for the
-                // recorded pid, or this spawn fails and the started VMM is
-                // cleaned up instead of leaking an unmanaged provider.
-                let verified = instance.proc_start.is_some()
-                    && process_start_token(spawned.pid) == instance.proc_start
-                    && non_running_process_state(spawned.pid).is_none();
-                if !verified {
-                    return Err("recorded provider identity failed verification".into());
-                }
+                intent
+                    .record_instance(&bytes, &spawned)
+                    .map_err(|error| format!("launch commitment: {error}"))?;
                 Ok(())
             })();
             match recorded {
-                Ok(()) => 0,
+                Ok(()) => {
+                    let owner = spec.owner_run_id.as_deref().unwrap_or_default();
+                    let key = firecracker_launch_journal::StopKey {
+                        generation: &generation,
+                        attempt: &attempt_id,
+                        owner,
+                    };
+                    let prepared =
+                        firecracker_supervisor::ready_from_scope(&scope, key, &spec.name, input);
+                    let (ready, reaper) = match prepared
+                        .and_then(|ready| spawned.take_reaper().map(|r| (ready, r)))
+                    {
+                        Ok(value) => value,
+                        Err(error) => {
+                            eprintln!("spawn: {error}");
+                            return 2;
+                        }
+                    };
+                    drop(intent);
+                    drop(scope);
+                    drop(lifecycle);
+                    firecracker_supervisor::announce_and_reap(paths, &ready, reaper)
+                }
                 Err(what) => {
-                    // No instance record survives a failed spawn — not
-                    // even a partial one; the jail removal takes the
-                    // vsock socket with it.
-                    let _ = std::fs::remove_file(dir.join("instance.json"));
-                    eprintln!(
-                        "spawn: {}",
-                        firecracker::supervisor_spawn_failure(&spawned, &spec.intent, &what)
-                    );
+                    eprintln!("spawn: {}", firecracker::retain_spawn_failure(&what));
                     2
                 }
             }
@@ -2188,6 +2604,28 @@ fn spawn_firecracker(paths: &ResolvedPaths) -> u8 {
             2
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn reserve_firecracker_launch<'a>(
+    scope: &'a firecracker_launch_journal::LaunchScope<'a>,
+    binding: firecracker_launch_journal::Binding,
+    resume: bool,
+) -> Result<(firecracker_launch_journal::PublishedIntent<'a>, u32), String> {
+    let cid_guard = scope
+        .lock_cid_allocation(true)
+        .map_err(|error| error.to_string())?;
+    let intents = scope.inventory_cids().map_err(|error| error.to_string())?;
+    let cid = firecracker::allocate_cid(intents);
+    cid_guard.verify().map_err(|error| error.to_string())?;
+    let published = if resume {
+        scope.publish_resume(binding, cid)
+    } else {
+        scope.publish(binding, cid)
+    }
+    .map_err(|error| error.to_string())?;
+    cid_guard.verify().map_err(|error| error.to_string())?;
+    Ok((published, cid))
 }
 
 #[cfg(windows)]
@@ -2547,7 +2985,7 @@ fn probe_helper_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
 /// VZ helper probe; every other host keeps the platform-helper probe and
 /// fails closed.
 fn capabilities_helpers(paths: &ResolvedPaths) -> serde_json::Value {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", test))]
     if supports_delegated_spawn(paths) {
         return firecracker_provider_capabilities(paths);
     }
@@ -2573,7 +3011,7 @@ fn firecracker_helper_capability_fields(
 
 /// Gather the Firecracker provider's own launch facts (the same
 /// resolutions as the spawn path) for the capabilities answer.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn firecracker_provider_capabilities(paths: &ResolvedPaths) -> serde_json::Value {
     use std::os::unix::fs::FileTypeExt;
     let identity_readable = std::fs::read_to_string("/proc/self/stat").is_ok()
@@ -3310,6 +3748,7 @@ fn flush_bound_guest(
 #[allow(clippy::too_many_arguments)]
 // Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
 #[allow(clippy::too_many_lines)]
+#[cfg(not(target_os = "linux"))]
 #[allow(clippy::print_stderr)]
 fn stop(
     name: &str,
@@ -4427,36 +4866,6 @@ fn stop_windows(
     0
 }
 
-/// D6: exclusive, crash-safe guard for the CID allocation window: an
-/// flock on a persistent lock file, released by the kernel when the holder
-/// dies, so a stale lock can never wedge future spawns.
-#[cfg(target_os = "linux")]
-fn lock_cid_allocation(state_dir: &std::path::Path) -> Result<std::fs::File, String> {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-    let lock_dir = state_dir.join("locks");
-    std::fs::create_dir_all(&lock_dir).map_err(|e| format!("cannot create locks dir: {e}"))?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(lock_dir.join("vsock-cid.lock"))
-        .map_err(|e| format!("cannot open the CID allocation lock: {e}"))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        // SAFETY: flock on an open descriptor.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(file);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err("the CID allocation lock is held by another spawn".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 #[cfg(unix)]
 fn lock_instance_lifecycle(
     state_dir: &std::path::Path,
@@ -4479,7 +4888,7 @@ fn lock_instance_lifecycle(
     Ok(file)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 struct UnixStopMode<'a> {
     generation: Option<&'a str>,
     managed_graceful: bool,
@@ -4495,7 +4904,7 @@ struct UnixStopMode<'a> {
 // Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::print_stderr)]
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn stop_unix(
     name: &str,
     dir: &std::path::Path,
@@ -4782,7 +5191,7 @@ fn managed_vz_stop_policy(
 #[cfg(unix)]
 const MANAGED_VZ_STOP_WAIT: Duration = Duration::from_secs(7);
 
-#[cfg(unix)]
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
 fn request_unix_stop(
     pid: i32,
     managed_graceful: bool,
@@ -5266,40 +5675,23 @@ fn exec(
     argv: &[std::ffi::OsString],
     paths: &ResolvedPaths,
 ) -> u8 {
-    let (_, instance) = match read_instance(name, paths) {
-        Ok(v) => v,
-        Err(e) if e.starts_with("unknown instance") => {
-            eprintln!("{e}");
-            return 129;
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            return 126;
-        }
-    };
-    if let Err(reason) = validate_bound_guest(name, &instance, owner, attempt, paths) {
-        eprintln!("exec: {reason} for instance {name}; exec refused");
-        return 126;
-    }
     let (input, timeout) = match exec_input(timeout_ms) {
         Ok(result) => result,
         Err(error) => return stdin_exit(&error),
     };
-    let _guard = match begin_bound_guest_operation(name, &instance, owner, attempt, paths) {
-        Ok(guard) => guard,
-        Err(reason) => {
-            eprintln!("exec: {reason} for instance {name}; exec refused");
-            return 126;
+    match firecracker_guest::with_client(name, owner, attempt, paths, |client| {
+        exec_client(client, argv, &input, timeout, true)
+    }) {
+        Ok(out) => {
+            let _ = std::io::stdout().write_all(&out.stdout);
+            let _ = std::io::stderr().write_all(&out.stderr);
+            out.exit_code.min(125)
         }
-    };
-    let client = match client_for_instance(name, &instance, paths) {
-        Ok(client) => client,
         Err(error) => {
-            eprintln!("exec: {error} for instance {name}; exec refused");
-            return 126;
+            eprintln!("exec: {error}");
+            if exec_timeout_error(&error) { 128 } else { 126 }
         }
-    };
-    exec_with_client(&client, timeout, argv, &input, owner.is_some())
+    }
 }
 // CLI console contract: this function writes the pinned stderr protocol lines.
 // Structural debt (r11-s3 inventory): the signature mirrors the pinned CLI/provider call shape; reshaping deferred to a dedicated brief.
