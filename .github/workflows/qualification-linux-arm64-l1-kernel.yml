@@ -1,0 +1,281 @@
+name: Linux ARM64 L1 host kernel qualification
+
+on:
+  push:
+    branches: [ci/qualification-linux-arm64-l1-kernel-r1]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  qualification:
+    if: >-
+      github.repository == 'veltile/vmicro' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-l1-kernel-r1' &&
+      github.event.created == true &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE_SHA: 9ba8da4f7dc8f01215eababff3a62649eb312aec
+      BASE_TREE: 2a91e14a6ef4d1715dc5bc71ba9d62396efa1e7b
+      BASE_KERNEL_ARTIFACT: '16642989952'
+      BASE_KERNEL_RUN: '49032605921'
+      BASE_KERNEL_HEAD: ee189462195dde5894f83731371775737379378b
+      BASE_KERNEL_ARCHIVE_SHA256: f2de59d7bdc39fd9d3fb6b2e29410fe57193303a3c2d3ad4e46282a179af9fa3
+      BASE_KERNEL_IMAGE_SHA256: 53a3e6a71ed2d5f8d8b76b0d293524ee3c22828d9afdbe0651fabb9e221b0b8f
+      BASE_KERNEL_CONFIG_SHA256: 9410e7391db773d2b0ce240aea6a21e7e2c79242eb8c83fa59a9cbc7a8d6b7f1
+      KERNEL_SOURCE_URL: https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz
+      KERNEL_TARBALL_SHA256: 92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec
+      RUSTUP_TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
+      RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+      LC_ALL: C
+      TZ: UTC
+    steps:
+      - name: Read exact proof source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify first-create branch and unprivileged native ARM environment
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-l1-kernel-r1:1"
+          python3 -I -c 'import json,os; e=json.load(open(os.environ["GITHUB_EVENT_PATH"])); assert e["created"] is True and e["deleted"] is False and e["forced"] is False; assert e["before"]=="0"*40 and e["after"]==os.environ["GITHUB_SHA"] and e["ref"]==os.environ["GITHUB_REF"] and e["repository"]["id"]==1494298072 and e["repository"]["full_name"]=="veltile/vmicro"'
+          test "$(uname -s):$(uname -m)" = Linux:aarch64
+          test "$(id -u)" -ne 0
+          grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$BASE_SHA"
+          test "$(git rev-parse "$BASE_SHA^{tree}")" = "$BASE_TREE"
+          file=.github/workflows/qualification-linux-arm64-l1-kernel.yml
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t%s' "$file")"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          for key in /etc/veltile-compute /var/lib/veltile /run/veltile/host-v3.sock; do
+            [[ ! -e "$key" && ! -L "$key" ]]
+          done
+          for cmd in firecracker jailer; do
+            if command -v "$cmd" >/dev/null 2>&1; then echo "Unexpected provider: $cmd" >&2; exit 1; fi
+          done
+          receipts="$RUNNER_TEMP/l1-kernel-receipts"
+          scratch="$RUNNER_TEMP/l1-kernel-build"
+          [[ ! -e "$receipts" && ! -e "$scratch" ]]
+          mkdir -m 700 "$receipts" "$scratch"
+          printf 'commit %s\nparent %s\nproduct-tree %s\nrun %s\narchitecture %s\n' "$GITHUB_SHA" "$BASE_SHA" "$BASE_TREE" "$GITHUB_RUN_ID" "$(uname -s -m)" > "$receipts/source.txt"
+          {
+            uname -srm
+            id -u
+            echo 'No root install, VM, provider, KVM open or guest execution.'
+            for cmd in gh curl python3 tar xz make aarch64-linux-gnu-gcc aarch64-linux-gnu-ld gcc flex bison bc pkg-config openssl rustup sha256sum timeout; do
+              command -v "$cmd"
+            done
+            test "$(aarch64-linux-gnu-gcc -dumpmachine)" = aarch64-linux-gnu
+            test "$(aarch64-linux-gnu-gcc -dumpfullversion)" = 13.3.0
+            aarch64-linux-gnu-gcc --version
+            aarch64-linux-gnu-ld --version
+            pkg-config --exists libelf openssl
+          } 2>&1 | tee "$receipts/dependencies.txt"
+          # If runner prerequisites are missing, fail; never sudo/install a provider.
+          timeout 5m rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal 2>&1 | tee "$receipts/rustup.txt"
+          rustc "+$RUSTUP_TOOLCHAIN" -vV > "$receipts/rustc.txt"
+          grep -Fx "commit-hash: $RUST_COMMIT" "$receipts/rustc.txt"
+      - name: Retrieve exact reviewed ARM baseline artifact and source tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          receipts="$RUNNER_TEMP/l1-kernel-receipts"
+          scratch="$RUNNER_TEMP/l1-kernel-build"
+          trap 'rc=$?; printf "input %s\n" "$rc" > "$receipts/input-status.txt"' EXIT
+          gh api "/repos/veltile/vmicro/actions/artifacts/$BASE_KERNEL_ARTIFACT" > "$receipts/baseline-artifact.json"
+          python3 -I - "$receipts/baseline-artifact.json" <<'PY'
+          import json,os,sys
+          a=json.load(open(sys.argv[1])); w=a["workflow_run"]
+          assert a["id"]==int(os.environ["BASE_KERNEL_ARTIFACT"]) and a["name"]=="kernel-arm64"
+          assert a["size_in_bytes"]==16372076 and a["expired"] is False
+          assert a["digest"]=="sha256:"+os.environ["BASE_KERNEL_ARCHIVE_SHA256"]
+          assert w["id"]==int(os.environ["BASE_KERNEL_RUN"]) and w["repository_id"]==1494298072
+          assert w["head_repository_id"]==1494298072 and w["head_sha"]==os.environ["BASE_KERNEL_HEAD"]
+          PY
+          timeout 5m gh api "/repos/veltile/vmicro/actions/artifacts/$BASE_KERNEL_ARTIFACT/zip" > "$scratch/baseline.zip"
+          test "$(stat -c '%s' "$scratch/baseline.zip")" = 16372076
+          printf '%s  %s\n' "$BASE_KERNEL_ARCHIVE_SHA256" "$scratch/baseline.zip" | sha256sum -c - | tee "$receipts/baseline-zip.txt"
+          python3 -I - "$scratch" <<'PY'
+          import hashlib,os,pathlib,stat,sys,zipfile
+          root=pathlib.Path(sys.argv[1])
+          with zipfile.ZipFile(root/"baseline.zip") as z:
+              names={a.filename:a for a in z.infolist()}
+              assert set(names)=={".config","Image","SHA256SUMS"} and len(z.infolist())==3
+              assert {n:i.file_size for n,i in names.items()}=={".config":325591,"Image":52439552,"SHA256SUMS":146}
+              for a in names.values():
+                  mode=a.external_attr>>16
+                  assert not a.is_dir() and not stat.S_ISLNK(mode)
+              assert z.testzip() is None
+              config=z.read(".config")
+              assert hashlib.sha256(config).hexdigest()==os.environ["BASE_KERNEL_CONFIG_SHA256"]
+              image=hashlib.sha256()
+              with z.open("Image") as f:
+                  while data:=f.read(1<<20): image.update(data)
+              assert image.hexdigest()==os.environ["BASE_KERNEL_IMAGE_SHA256"]
+              assert z.read("SHA256SUMS")==f'{image.hexdigest()}  Image\n{hashlib.sha256(config).hexdigest()}  .config\n'.encode()
+              (root/"baseline.config").write_bytes(config)
+          PY
+          # Exact published upstream tar, no latest/fallback and no branch source.
+          curl --fail --location --retry 2 --retry-max-time 120 --max-time 400 --max-filesize 300000000 --proto '=https' --proto-redir '=https' "$KERNEL_SOURCE_URL" -o "$scratch/linux-7.3.8.tar.xz"
+          test "$(stat -c '%s' "$scratch/linux-7.3.8.tar.xz")" -le 300000000
+          printf '%s  %s\n' "$KERNEL_TARBALL_SHA256" "$scratch/linux-7.3.8.tar.xz" | sha256sum -c - | tee "$receipts/source-tar.txt"
+      - name: Configure a distinct L1 kernel with exact reviewed functional delta
+        run: |
+          set -euo pipefail
+          umask 077
+          receipts="$RUNNER_TEMP/l1-kernel-receipts"
+          scratch="$RUNNER_TEMP/l1-kernel-build"
+          trap 'rc=$?; printf "config %s\n" "$rc" > "$receipts/config-status.txt"' EXIT
+          cd "$scratch"
+          tar -xf linux-7.3.8.tar.xz --no-same-owner --no-same-permissions
+          cd linux-7.3.8
+          cp ../baseline.config .config
+          grep -Fx '# CONFIG_CFS_BANDWIDTH is not set' .config
+          scripts/config --file .config --enable CFS_BANDWIDTH
+          timeout 5m make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- PAHOLE=/bin/false olddefconfig 2>&1 | tee "$receipts/olddefconfig.txt"
+          cp .config "$receipts/final.config"
+          cp ../baseline.config "$receipts/baseline.config"
+          # Compare the whole semantic configuration, not a selected subset.
+          # Only CFS_BANDWIDTH may change. The compiler description is a
+          # provenance string; the exact GCC/AS/LD/Rust numeric pins and
+          # all generated capability symbols remain unchanged.
+          cat > "$scratch/verify-config.py" <<'PY'
+          import hashlib,re,sys,pathlib
+          REQUIRED=("CFS_BANDWIDTH","CGROUPS","CGROUP_SCHED","FAIR_GROUP_SCHED","MEMCG","CGROUP_PIDS","CPUSETS","SWAP","EXT4_FS","EXT4_FS_POSIX_ACL","FS_POSIX_ACL","VIRTIO_BLK","VIRTIO_PCI","VIRTIO_CONSOLE","VIRTIO_VSOCKETS","VSOCKETS","DEVTMPFS","DEVTMPFS_MOUNT","BLK_DEV_INITRD","KVM","IKCONFIG","IKCONFIG_PROC","SECCOMP","SECCOMP_FILTER","PROC_FS","TMPFS")
+          def parse(raw):
+              cfg={}
+              for line in raw.decode("utf-8").splitlines():
+                  m=re.fullmatch(r"(CONFIG_[A-Z0-9_]+)=(.*)",line)
+                  if m: k,v=m.groups()
+                  else:
+                      m=re.fullmatch(r"# (CONFIG_[A-Z0-9_]+) is not set",line)
+                      if not m:continue
+                      k,v=m.group(1),"n"
+                  if k in cfg:raise ValueError("duplicate Kconfig member "+k)
+                  cfg[k]=v
+              return cfg
+          def verify(before,after):
+              if hashlib.sha256(before).hexdigest()!="9410e7391db773d2b0ce240aea6a21e7e2c79242eb8c83fa59a9cbc7a8d6b7f1":raise ValueError("baseline config bytes differ")
+              old,new=parse(before),parse(after)
+              delta={k:(old.get(k),new.get(k)) for k in sorted(old.keys()|new.keys()) if old.get(k)!=new.get(k)}
+              for k,(a,b) in delta.items():
+                  print(k,repr(a),"=>",repr(b))
+              if delta.get("CONFIG_CFS_BANDWIDTH")!=("n","y"):raise ValueError("exact CFS delta absent")
+              if set(delta)-{"CONFIG_CFS_BANDWIDTH","CONFIG_CC_VERSION_TEXT"}:raise ValueError("unreviewed config delta")
+              if any(new.get("CONFIG_"+k)!="y" for k in REQUIRED):raise ValueError("required L1 host builtin absent")
+              if new.get("CONFIG_VIRTIO_NET","n")=="y":raise ValueError("unexpected builtin network")
+              for k,v in {"GCC_VERSION":"130300","AS_VERSION":"24200","LD_VERSION":"24200","RUSTC_VERSION":"110001","RUSTC_LLVM_VERSION":"230105"}.items():
+                  if new.get("CONFIG_"+k)!=v:raise ValueError("toolchain numeric pin differs "+k)
+              print("PASS: reviewed minimal L1 config delta; no provider execution or runtime claim")
+          if __name__=="__main__":verify(pathlib.Path(sys.argv[1]).read_bytes(),pathlib.Path(sys.argv[2]).read_bytes())
+          PY
+          python3 -I "$scratch/verify-config.py" "../baseline.config" .config | tee "$receipts/config-delta.txt"
+      - name: Compile only raw ARM64 L1 Image, without boot or privileged operations
+        run: |
+          set -euo pipefail
+          umask 077
+          receipts="$RUNNER_TEMP/l1-kernel-receipts"
+          scratch="$RUNNER_TEMP/l1-kernel-build"
+          trap 'rc=$?; printf "build %s\n" "$rc" > "$receipts/build-status.txt"' EXIT
+          cd "$scratch/linux-7.3.8"
+          jobs=$(nproc); if (( jobs > 4 )); then jobs=4; fi
+          # The timestamp and build names are deliberate deterministic
+          # labels, not a claim about the source publication timestamp.
+          export KBUILD_BUILD_USER=veltile KBUILD_BUILD_HOST=l1-qualification
+          export KBUILD_BUILD_TIMESTAMP='2026-12-26 00:00:00 UTC'
+          timeout 50m make -j"$jobs" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- PAHOLE=/bin/false Image 2>&1 | tee "$receipts/build.txt"
+          cmp .config "$receipts/final.config"
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain --untracked-files=all)"
+      - name: Verify raw ARM header, embedded IKCONFIG and exact new artifact provenance
+        run: |
+          set -euo pipefail
+          umask 077
+          receipts="$RUNNER_TEMP/l1-kernel-receipts"
+          scratch="$RUNNER_TEMP/l1-kernel-build"
+          payload="$RUNNER_TEMP/l1-kernel-artifact"
+          trap 'rc=$?; printf "verify %s\n" "$rc" > "$receipts/verify-status.txt"' EXIT
+          [[ ! -e "$payload" ]]
+          mkdir -m 700 "$payload"
+          python3 -I - "$scratch" "$receipts" "$payload" <<'PY'
+          import hashlib,json,os,pathlib,stat,struct,sys,zlib
+          scratch,receipts,payload=map(pathlib.Path,sys.argv[1:])
+          src=scratch/"linux-7.3.8/arch/arm64/boot/Image"
+          conf=scratch/"linux-7.3.8/.config"
+          def read_bounded(path,cap):
+              before=path.lstat()
+              assert stat.S_ISREG(before.st_mode) and 0<before.st_size<=cap and before.st_uid==os.geteuid()
+              fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+              with os.fdopen(fd,"rb") as f:
+                  held=os.fstat(f.fileno())
+                  assert (held.st_dev,held.st_ino,held.st_size,held.st_mtime_ns)==(before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns)
+                  data=f.read(cap+1)
+                  after=os.fstat(f.fileno())
+                  assert len(data)==before.st_size and (after.st_dev,after.st_ino,after.st_size,after.st_ctime_ns,after.st_mtime_ns)==(before.st_dev,before.st_ino,before.st_size,before.st_ctime_ns,before.st_mtime_ns)
+              assert path.lstat().st_ino==before.st_ino
+              return data
+          image=read_bounded(src,128<<20)
+          config=read_bounded(conf,1<<20)
+          assert image[56:60]==b"ARM\x64"
+          offset,memsize,flags=struct.unpack_from("<QQQ",image,8)
+          assert offset==0 and 0<len(image)<=memsize<=256<<20 and not flags&1
+          start=image.find(b"IKCFG_ST");end=image.find(b"IKCFG_ED",start+8)
+          assert start>=0 and end>start+8 and image.count(b"IKCFG_ST")==1 and image.count(b"IKCFG_ED")==1
+          dec=zlib.decompressobj(16+zlib.MAX_WBITS)
+          embedded=dec.decompress(image[start+8:end],(1<<20)+1)
+          assert dec.eof and not dec.unused_data and not dec.unconsumed_tail and len(embedded)<=1<<20 and embedded==config
+          image_hash=hashlib.sha256(image).hexdigest();config_hash=hashlib.sha256(config).hexdigest()
+          assert image_hash!=os.environ["BASE_KERNEL_IMAGE_SHA256"] and config_hash!=os.environ["BASE_KERNEL_CONFIG_SHA256"]
+          def write_once(name,data):
+              dst=payload/name
+              with dst.open("xb") as f:
+                  f.write(data);f.flush();os.fsync(f.fileno())
+              assert hashlib.sha256(dst.read_bytes()).digest()==hashlib.sha256(data).digest()
+          write_once("Image",image);write_once(".config",config)
+          provenance={"schema":"veltile.dev/l1-kernel-proof/v1","architecture":"aarch64","role":"l1-host-only","source_url":os.environ["KERNEL_SOURCE_URL"],"source_tar_sha256":os.environ["KERNEL_TARBALL_SHA256"],"baseline_kernel_artifact":int(os.environ["BASE_KERNEL_ARTIFACT"]),"baseline_archive_sha256":os.environ["BASE_KERNEL_ARCHIVE_SHA256"],"baseline_config_sha256":os.environ["BASE_KERNEL_CONFIG_SHA256"],"baseline_image_sha256":os.environ["BASE_KERNEL_IMAGE_SHA256"],"commit":os.environ["GITHUB_SHA"],"run_id":int(os.environ["GITHUB_RUN_ID"]),"image_sha256":image_hash,"image_bytes":len(image),"config_sha256":config_hash,"config_bytes":len(config),"functional_config_delta":{"CONFIG_CFS_BANDWIDTH":["n","y"]},"embedded_config_matches":True,"runtime_preflight":"NOT_RUN","l2_replacement":False}
+          raw=(json.dumps(provenance,sort_keys=True,separators=(",",":"))+"\n").encode()
+          write_once("provenance.json",raw)
+          (receipts/"provenance.json").write_bytes(raw)
+          print(f"ARM Image {len(image)} bytes SHA256 {image_hash}; config {len(config)} bytes SHA256 {config_hash}")
+          PY
+          python3 -I "$scratch/verify-config.py" "$scratch/baseline.config" "$payload/.config" | tee "$receipts/final-config-delta.txt"
+          (cd "$payload" && sha256sum Image .config provenance.json > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
+          cp "$payload/SHA256SUMS" "$receipts/artifact-sha256.txt"
+          echo 'PASS: distinct L1-only kernel compile and embedded config; runtime KVM/PIDFS/cgroup/ext4 preflight NOT_RUN.' | tee "$receipts/outcome.txt"
+      - name: Hash bounded receipts, including failed stages
+        if: always()
+        run: |
+          receipts="$RUNNER_TEMP/l1-kernel-receipts"
+          if [[ -d "$receipts" ]]; then
+            (cd "$receipts" && find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          fi
+      - name: Upload verified L1-only kernel artifact
+        if: success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: linux-arm64-l1-kernel-r1
+          path: ${{ runner.temp }}/l1-kernel-artifact/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload receipt archive regardless of outcome
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: linux-arm64-l1-kernel-r1-receipts
+          path: ${{ runner.temp }}/l1-kernel-receipts/
+          if-no-files-found: warn
+          retention-days: 7
