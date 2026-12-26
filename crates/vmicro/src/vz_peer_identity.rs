@@ -1,6 +1,5 @@
-//! Inactive VZ peer-observation primitive. No CLI, proof producer, connector
-//! or VM lifecycle path invokes it. The caller must independently verify a
-//! committed helper record and keep its existing lifecycle guard around I/O.
+//! Native VZ helper identity bound to one already-connected Unix stream.
+//! The caller holds the exact committed slot and its lifecycle lock.
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::os::fd::AsRawFd;
@@ -56,8 +55,7 @@ impl<'a> PeerCheckpoint<'a> {
         Ok(held)
     }
 
-    // The future FLUSH exchange must use this borrowed stream and require the
-    // checkpoint again after its private ACK, before forming any eligibility.
+    // The same borrowed stream is reobserved after the complete exchange.
     const fn stream(&self) -> &'a UnixStream {
         self.stream
     }
@@ -72,6 +70,7 @@ impl<'a> PeerCheckpoint<'a> {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 enum PeerFlushError {
     Deadline,
@@ -80,6 +79,7 @@ enum PeerFlushError {
     After(io::Error),
 }
 
+#[cfg(test)]
 impl PeerCheckpoint<'_> {
     /// The caller keeps the separately validated runtime and its lifecycle
     /// guard current. Neither this observation nor an ACK authorizes STOP.
@@ -94,6 +94,7 @@ impl PeerCheckpoint<'_> {
     }
 }
 
+#[cfg(test)]
 fn flush_exact_with(
     stream: &mut UnixStream,
     expected: HelperIdentity,
@@ -116,6 +117,62 @@ fn flush_exact_with(
     require_remaining()?;
     checkpoint(stream, expected).map_err(PeerFlushError::After)?;
     require_remaining()
+}
+
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Binary-only VZ peer check; public visibility violates unreachable_pub"
+)]
+pub(super) fn verify_helper(pid: u32, birth: u64) -> io::Result<()> {
+    let expected = HelperIdentity::from_committed_snapshot(pid, birth)?;
+    if read_live_process(expected.pid)? != expected {
+        return Err(denied("VZ helper differs from committed instance"));
+    }
+    Ok(())
+}
+
+/// Negotiate and read a page only from the same exact helper stream.
+/// Unsupported is reported only after the second native peer checkpoint.
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Binary-only VZ peer check; public visibility violates unreachable_pub"
+)]
+pub(super) fn read_logs_exact(
+    stream: &mut UnixStream,
+    pid: u32,
+    birth: u64,
+    cursor: u64,
+    deadline: Instant,
+) -> Result<micro_rpc::guest_logs::LogPage, micro_rpc::guest_logs::LogError> {
+    use micro_rpc::guest_logs::LogError;
+    let expected =
+        HelperIdentity::from_committed_snapshot(pid, birth).map_err(|_| LogError::Transport)?;
+    read_logs_exact_with(stream, expected, cursor, deadline, |borrowed, identity| {
+        PeerCheckpoint::observe(borrowed, identity).map(|_| ())
+    })
+}
+
+fn read_logs_exact_with(
+    stream: &mut UnixStream,
+    expected: HelperIdentity,
+    cursor: u64,
+    deadline: Instant,
+    mut checkpoint: impl FnMut(&UnixStream, HelperIdentity) -> io::Result<()>,
+) -> Result<micro_rpc::guest_logs::LogPage, micro_rpc::guest_logs::LogError> {
+    use micro_rpc::guest_logs::{LogError, read_logs};
+    if Instant::now() >= deadline {
+        return Err(LogError::Transport);
+    }
+    checkpoint(stream, expected).map_err(|_| LogError::Transport)?;
+    if Instant::now() >= deadline {
+        return Err(LogError::Transport);
+    }
+    let page = read_logs(stream, cursor, deadline);
+    checkpoint(stream, expected).map_err(|_| LogError::Transport)?;
+    if Instant::now() >= deadline {
+        return Err(LogError::Transport);
+    }
+    page
 }
 
 fn verify_with(
@@ -226,5 +283,6 @@ fn local_peer_pid(stream: &UnixStream) -> io::Result<libc::pid_t> {
     Ok(pid)
 }
 
+#[cfg(test)]
 #[path = "vz_peer_identity/tests.rs"]
 mod tests;

@@ -53,6 +53,7 @@ mod firecracker_retirement;
 mod firecracker_stop;
 #[cfg(target_os = "linux")]
 mod firecracker_supervisor;
+mod guest_journal;
 #[cfg(target_os = "linux")]
 mod host_session;
 #[cfg(target_os = "linux")]
@@ -73,8 +74,10 @@ mod receipt_storage;
 #[cfg(any(not(target_os = "linux"), test))]
 mod transfer;
 #[cfg(target_os = "macos")]
+mod vz_guest_logs;
+#[cfg(target_os = "macos")]
 mod vz_launch;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 mod vz_peer_identity;
 #[cfg(all(test, unix))]
 mod vz_stop_evidence;
@@ -394,6 +397,8 @@ enum Command {
         generation: String,
         #[arg(long)]
         attempt: String,
+        #[command(flatten)]
+        query: guest_journal::Query,
     },
     /// Report the status of a microVM
     Status {
@@ -837,6 +842,7 @@ fn linux_operands_bound(command: &Command) -> bool {
             owner,
             generation,
             attempt,
+            ..
         } => name(key) && exact(Some(owner), Some(attempt)) && canonical_run_id(generation),
         Command::Status { name: key, .. } => name(key),
         Command::Spawn
@@ -940,6 +946,7 @@ fn run(command: Command) -> u8 {
 #[cfg(not(target_os = "linux"))]
 #[allow(clippy::print_stderr)]
 fn run(command: Command) -> u8 {
+    #[cfg(not(target_os = "macos"))]
     if matches!(&command, Command::GuestLogs { .. }) {
         eprintln!("authenticated guest logs unavailable on this host");
         return 131;
@@ -950,6 +957,7 @@ fn run(command: Command) -> u8 {
         &command,
         Command::Capabilities
             | Command::Stats { .. }
+            | Command::GuestLogs { .. }
             | Command::Status {
                 read_only: true,
                 ..
@@ -1045,7 +1053,17 @@ fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
             owner,
             generation,
             attempt,
-        } => firecracker_guest::logs(&name, &owner, &generation, &attempt, paths),
+            query,
+        } => firecracker_guest::logs(
+            guest_journal::Target {
+                name: &name,
+                owner: &owner,
+                generation: &generation,
+                attempt: &attempt,
+            },
+            query,
+            paths,
+        ),
         command @ (Command::Stop { .. } | Command::Purge { .. }) => {
             run_linux_lifecycle(command, paths)
         }
@@ -1135,6 +1153,24 @@ fn write_linux_stop_terminal(terminal: &[u8]) -> u8 {
 #[cfg(not(target_os = "linux"))]
 fn run_resolved(command: Command, paths: &ResolvedPaths) -> u8 {
     match command {
+        #[cfg(target_os = "macos")]
+        Command::GuestLogs {
+            name,
+            owner,
+            generation,
+            attempt,
+            query,
+        } => vz_guest_logs::logs(
+            guest_journal::Target {
+                name: &name,
+                owner: &owner,
+                generation: &generation,
+                attempt: &attempt,
+            },
+            query,
+            paths,
+        ),
+        #[cfg(not(target_os = "macos"))]
         Command::GuestLogs { .. } => {
             eprintln!("authenticated guest logs unavailable on this host");
             131

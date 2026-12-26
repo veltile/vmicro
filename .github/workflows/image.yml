@@ -1,98 +1,587 @@
 name: guest-image
+
+# Images are built only from an explicitly selected immutable ARM64 source.
 on:
-  workflow_run:
-    workflows: [micro-kernel]
-    types: [completed]
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full commit SHA of the selected main or rc branch
+        required: true
+        type: string
 
 permissions:
   actions: read
   contents: read
 
 jobs:
-  build:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-24.04
+  build-arm64:
+    if: >-
+      github.repository == 'veltile/vmicro' &&
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/rc/')) &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
+      RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+      EXPECTED_CARGO_LOCK: 90272bc9643aa8aa07c5b9fe21464d2c6c9fafa68a9049e222c5c88275978c2a
+      EXPECTED_VERIFIER: 3616c26051bcef35bbe2edcc2b3da9f039cf8f4bdf39bbfe4cbd7be08cef1dfd
+      KERNEL_IMAGE_SHA256_ARM64: "53a3e6a71ed2d5f8d8b76b0d293524ee3c22828d9afdbe0651fabb9e221b0b8f"
+      ALPINE_VERSION: "3.25.0"
+      ALPINE_MINIROOTFS_SHA256_AARCH64: "d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672"
+      ALPINE_URL: https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.0-aarch64.tar.gz
+      LC_ALL: C
+      TZ: UTC
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_TERM_COLOR: never
     steps:
-      - uses: actions/checkout@v5
-      # The shipped vmagent is built by the repository's pinned toolchain
-      # (rust-toolchain.toml, 1.100.1) — not a floating stable.
-      - uses: dtolnay/rust-toolchain@master
+      - name: Initialize bounded receipts
+        run: |
+          umask 077
+          for directory in native-proof static-engine-receipts image-receipts; do
+            mkdir "$RUNNER_TEMP/$directory"
+          done
+          printf 'event %s\nref %s\nsha %s\nrun %s\nattempt %s\n' \
+            "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/native-proof/event.txt"
+          cp "$RUNNER_TEMP/native-proof/event.txt" "$RUNNER_TEMP/static-engine-receipts/event.txt"
+          cp "$RUNNER_TEMP/native-proof/event.txt" "$RUNNER_TEMP/image-receipts/event.txt"
+      - name: Read exact source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          toolchain: 1.100.1
-          targets: aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
-      - name: Install musl targets for the pinned toolchain
-        run: rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
-      - name: Install musl tools and image deps
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact source and pinned inputs
         run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu cpio curl xz-utils e2fsprogs qemu-utils
-      - name: Test
-        run: cargo test --locked
-      - name: Build static vmagent (both arches)
+          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_RUN_ATTEMPT" = veltile/vmicro:workflow_dispatch:1
+          [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/rc/* ]]
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ && "$SOURCE_SHA" != "0000000000000000000000000000000000000000" ]]
+          test "$GITHUB_SHA" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          tree=$(git rev-parse HEAD^{tree})
+          printf 'PRODUCT_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
+          printf '%s  Cargo.lock\n' "$EXPECTED_CARGO_LOCK" | sha256sum --check --strict
+          printf '%s  guest/micro/check-static-vmagent.py\n' "$EXPECTED_VERIFIER" | sha256sum --check --strict
+          test "$(git ls-files '*.md')" = README.md
+          for directory in native-proof static-engine-receipts image-receipts; do
+            printf 'commit %s\nproduct-tree %s\nworkflow %s\nrun %s\nattempt %s\n' \
+              "$SOURCE_SHA" "$tree" "$(git rev-parse HEAD:.github/workflows/image.yml)" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/$directory/source.txt"
+            git ls-tree HEAD crates/guest-agent crates/micro-rpc guest Cargo.lock Cargo.toml .cargo rust-toolchain.toml >> "$RUNNER_TEMP/$directory/source.txt"
+          done
+          cp tests/inventory.txt "$RUNNER_TEMP/native-proof/inventory.txt"
+      - name: Nonprovider ARM runner preflight
         run: |
-          cargo build -p guest-agent --release --target aarch64-unknown-linux-musl
-          cargo build -p guest-agent --release --target x86_64-unknown-linux-musl
-          sha256sum target/*/release/vmagent
-      - name: Resolve micro-kernel run
-        id: kernel-run
+          test "$(uname -s):$(uname -m)" = Linux:aarch64
+          test "$(id -u)" -ne 0
+          grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+          for tool in firecracker jailer; do
+            if command -v "$tool" >/dev/null; then echo "unexpected provider $tool" >&2; exit 1; fi
+          done
+          for path in /etc/veltile /etc/veltile-host-authority /var/lib/veltile; do
+            [[ ! -e "$path" && ! -L "$path" ]]
+          done
+          {
+            uname -srm
+            id -u
+            for tool in python3 git gh curl rustup aarch64-linux-gnu-gcc sha256sum truncate mkfs.ext4 mke2fs mountpoint debugfs e2fsck readelf timeout sudo install tar find; do
+              command -v "$tool"
+            done
+            test "$(aarch64-linux-gnu-gcc -dumpmachine)" = aarch64-linux-gnu
+            aarch64-linux-gnu-gcc --version
+            e2fsck -V
+            debugfs -V
+            echo 'Preinstalled tools only; no provider or VM'
+          } 2>&1 | tee "$RUNNER_TEMP/image-receipts/preflight.txt"
+      - name: Prepare pinned Rust and locked dependencies
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/qualification-cargo
+        run: |
+          test ! -e "$CARGO_HOME"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          rustc "+$TOOLCHAIN" -vV | tee "$RUNNER_TEMP/native-proof/qualification-rustc.txt"
+          grep -Fx "commit-hash: $RUST_COMMIT" "$RUNNER_TEMP/native-proof/qualification-rustc.txt"
+          grep -Fx "host: ${TOOLCHAIN#1.100.1-}" "$RUNNER_TEMP/native-proof/qualification-rustc.txt"
+          cargo "+$TOOLCHAIN" fetch --locked
+      - name: Native workspace checks and strict lints offline
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/qualification-cargo
+          CARGO_NET_OFFLINE: 'true'
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          CARGO_TERM_COLOR: never
+          CARGO_TARGET_DIR: ${{ runner.temp }}/native-target
+          RUSTUP_TOOLCHAIN: ${{ env.TOOLCHAIN }}
+        run: |
+          logs="$RUNNER_TEMP/native-proof"
+          test ! -e "$CARGO_TARGET_DIR"
+          failed=0
+          capture() {
+            local label="$1" budget="$2"
+            shift 2
+            local rc
+            set +e
+            timeout "$budget" "$@" 2>&1 | tee "$logs/$label.txt"
+            rc=( "${PIPESTATUS[@]}" )
+            set -e
+            printf '%s %s %s\n' "$label" "${rc[0]}" "${rc[1]}" | tee -a "$logs/status.txt"
+            if test "${rc[0]}" -ne 0 || test "${rc[1]}" -ne 0; then failed=1; fi
+          }
+          capture fmt 3m bash scripts/check.sh --fmt
+          capture test 18m cargo test --workspace --locked --all-targets --all-features --no-fail-fast
+          # Keep the actual Rust test and inventory statuses separate. Incomplete,
+          # unregistered or below-floor logs are failures, never a test pass.
+          capture inventory 2m python3 -I scripts/check-test-inventory.py tests/inventory.txt < "$logs/test.txt"
+          capture target-counts 2m python3 -I -c 'import json, pathlib, runpy, sys; p=runpy.run_path("scripts/check-test-inventory.py"); blocks, errors=p["parse_log"](pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")); print(json.dumps({"counts": blocks, "parse_errors":errors}, sort_keys=True, indent=2)); sys.exit(bool(errors))' "$logs/test.txt"
+          # Record the exact native roster for this immutable source. The
+          # release qualification separately enforces its reviewed inventory.
+          capture native-roster 2m python3 -I -c '
+          import collections,hashlib,pathlib,re,runpy,sys
+          p=runpy.run_path("scripts/check-test-inventory.py")
+          text=pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="strict")
+          blocks,errors=p["parse_log"](text)
+          if errors or not blocks or any(state["failed"] or state["results"]!=1 for state in blocks.values()):
+              raise SystemExit("native target failure")
+          rows=[]
+          current=None
+          for line in text.splitlines():
+              header=p["RUNNING_RE"].match(line)
+              if header:
+                  current=p["target_name"]("unittests" if header.group(1) else "tests",header.group(2),header.group(3))
+              item=re.fullmatch(r"test (.+) [.][.][.] ok",line)
+              if item:
+                  if current is None:
+                      raise SystemExit("test has no owning target")
+                  rows.append(current+"\t"+item.group(1))
+              if line.startswith("test result:") and not re.fullmatch(r"test result: ok[.] [0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s",line):
+                  raise SystemExit("incomplete native harness result")
+          if len(rows)!=len(set(rows)) or collections.Counter(r.split("\t",1)[0] for r in rows)!=collections.Counter({name:state["passed"] for name,state in blocks.items()}):
+              raise SystemExit("native named roster incomplete")
+          print("tests",len(rows),"targets",len(blocks),"sha256",hashlib.sha256(("\n".join(sorted(rows))+"\n").encode()).hexdigest())
+          ' "$logs/test.txt"
+          capture doc-test 8m cargo test --workspace --locked --doc --all-features
+          capture docs 8m bash scripts/check.sh --docs
+          # Record the locked ARM native resolved graph; not a signed SBOM.
+          capture locked-graph 2m cargo metadata --locked --offline --format-version 1 --all-features --filter-platform aarch64-unknown-linux-gnu
+          capture lock-digest 2m bash -c 'printf "%s  Cargo.lock\n" "$EXPECTED_CARGO_LOCK" | sha256sum -c -'
+          capture lint-audit 15m bash scripts/check.sh --lint-audit
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+          test "$failed" -eq 0
+      - name: Pinned spelling gate
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/qualification-cargo
+          CARGO_BUILD_JOBS: '2'
+        run: |
+          logs="$RUNNER_TEMP/native-proof"
+          test -f "$logs/source.txt"
+          set +e
+          timeout 8m cargo "+$TOOLCHAIN" install --locked typos-cli --version 1.53.0 --root "$RUNNER_TEMP/qualification-spelling" 2>&1 | tee "$logs/typos-install.txt"
+          rc=( "${PIPESTATUS[@]}" )
+          set -e
+          printf 'typos-install %s %s\n' "${rc[0]}" "${rc[1]}" | tee -a "$logs/status.txt"
+          test "${rc[0]}" -eq 0
+          test "${rc[1]}" -eq 0
+          set +e
+          timeout 2m "$RUNNER_TEMP/qualification-spelling/bin/typos" 2>&1 | tee "$logs/typos.txt"
+          rc=( "${PIPESTATUS[@]}" )
+          set -e
+          printf 'typos %s %s\n' "${rc[0]}" "${rc[1]}" | tee -a "$logs/status.txt"
+          test "${rc[0]}" -eq 0
+          test "${rc[1]}" -eq 0
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Build locked native musl agent and engine only
+        env:
+          CARGO_HOME: ${{ runner.temp }}/image-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/image-target
+        run: |
+          umask 077
+          logs="$RUNNER_TEMP/static-engine-receipts"
+          [[ ! -e "$CARGO_HOME" && ! -e "$CARGO_TARGET_DIR" ]]
+          timeout 5m rustup toolchain install "$TOOLCHAIN" --profile minimal --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/rustup.txt"
+          rustc "+$TOOLCHAIN" -vV | tee "$logs/rustc.txt"
+          grep -Fx "commit-hash: $RUST_COMMIT" "$logs/rustc.txt"
+          grep -Fx 'host: aarch64-unknown-linux-gnu' "$logs/rustc.txt"
+          sha256sum Cargo.lock > "$logs/cargo-lock.txt"
+          timeout 8m cargo "+$TOOLCHAIN" fetch --locked --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/cargo-fetch.txt"
+          # Exactly the image producer's agent command first.
+          timeout 12m cargo "+$TOOLCHAIN" build --locked --offline -p guest-agent --release --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/agent-build.txt"
+          agent="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/vmagent"
+          [[ -f "$agent" && ! -L "$agent" && -x "$agent" ]]
+          sha256sum "$agent" > "$logs/agent-initial-sha256.txt"
+          timeout 12m cargo "+$TOOLCHAIN" build --locked --offline -p vmicro --bin vmicro --release --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/engine-build.txt"
+          engine="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/vmicro"
+          [[ -f "$engine" && ! -L "$engine" && -x "$engine" ]]
+          sha256sum --check --strict "$logs/agent-initial-sha256.txt"
+          sha256sum --check --strict "$logs/cargo-lock.txt"
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+      - name: Record same-run static and image provenance
+        run: |
+          umask 077
+          logs="$RUNNER_TEMP/static-engine-receipts"
+          image_logs="$RUNNER_TEMP/image-receipts"
+          native_logs="$RUNNER_TEMP/native-proof"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test "$(wc -l < "$native_logs/status.txt")" -eq 12
+          awk 'NF!=3 || $2!=0 || $3!=0 { exit 1 }' "$native_logs/status.txt"
+          native_sha=$(sha256sum "$native_logs/test.txt" | cut -d ' ' -f1)
+          agent="$RUNNER_TEMP/image-target/aarch64-unknown-linux-musl/release/vmagent"
+          sha256sum --check --strict "$logs/agent-initial-sha256.txt"
+          agent_sha=$(sha256sum "$agent" | cut -d ' ' -f1)
+          test "$(python3 -I -B guest/micro/check-static-vmagent.py --file "$agent" --arch arm64 --sha256 "$agent_sha")" = "$agent_sha"
+          printf '%s\n' "$agent_sha" > "$image_logs/agent-sha256.txt"
+          readelf -h -l -d "$agent" > "$image_logs/agent-elf.txt"
+          cp "$logs/cargo-lock.txt" "$image_logs/cargo-lock.txt"
+          printf 'same native proof: %s run %s test sha256 %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$native_sha" > "$logs/agent-inputs.txt"
+          git ls-tree HEAD crates/guest-agent crates/micro-rpc guest Cargo.lock Cargo.toml .cargo rust-toolchain.toml >> "$logs/agent-inputs.txt"
+          printf 'same built agent sha256 %s\n' "$agent_sha" >> "$logs/agent-inputs.txt"
+          cp "$logs/agent-inputs.txt" "$image_logs/agent-source.txt"
+      - name: Verify reviewed kernel metadata and archive
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
-            run_id="${{ github.event.workflow_run.id }}"
-          else
-            run_id="$(gh run list --workflow kernel.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
-          fi
-          [[ "$run_id" =~ ^[0-9]+$ ]] || { echo "Could not resolve a successful micro-kernel run" >&2; exit 1; }
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-      - name: Download arm64 kernel artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: kernel-arm64
-          path: kernels/arm64
-          github-token: ${{ github.token }}
-          run-id: ${{ steps.kernel-run.outputs.run_id }}
-      - name: Download x86_64 kernel artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: kernel-x86_64
-          path: kernels/x86_64
-          github-token: ${{ github.token }}
-          run-id: ${{ steps.kernel-run.outputs.run_id }}
-      - name: Build guest images
-        env:
-          ALPINE_VERSION: "3.25.0"
-          ALPINE_MINIROOTFS_SHA256_AARCH64: "d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672"
-          ALPINE_MINIROOTFS_SHA256_X86_64: "2ca566adec81d9e0002c2a50366c3a139236bfc9b5763165fd02809613bab568"
-          FETCH_KERNEL_URL_AARCH64: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/linux-lts-7.3.8-r0.apk"
-          FETCH_KERNEL_URL_X86_64: "https://dl-cdn.alpinelinux.org/alpine/v3.25/main/x86_64/linux-lts-7.3.8-r0.apk"
-          FETCH_KERNEL_SHA256_AARCH64: "c09024b8a0ca86790b02f5f1156aebdcea743a5695c6c6a4d5831b50c5be7a0c"
-          FETCH_KERNEL_SHA256_X86_64: "d7cf97229ea0199b9d98a0ef7a9f783a5f94486d8ce5f6814791f2cee4950b7a"
-          KERNEL_IMAGE_SHA256_ARM64: "53a3e6a71ed2d5f8d8b76b0d293524ee3c22828d9afdbe0651fabb9e221b0b8f"
-          KERNEL_IMAGE_SHA256_X86_64: "791e3aeb479c6c166c662fd3bedfb7e0f3f29ad478eae83ca5f961c4190175a8"
+          umask 077
+          timeout 10m python3 -I -B guest/micro/fetch-reviewed-kernels.py --arch arm64 --out "$RUNNER_TEMP/image-kernel" 2>&1 | tee "$RUNNER_TEMP/image-receipts/kernel.txt"
+          [[ -d "$RUNNER_TEMP/image-kernel/arm64" && ! -e "$RUNNER_TEMP/image-kernel/x86_64" ]]
+          test "$(python3 -I -B guest/micro/fetch-reviewed-kernels.py --arch arm64 --print-image-sha256)" = "$KERNEL_IMAGE_SHA256_ARM64"
+          printf '%s  %s\n' "$KERNEL_IMAGE_SHA256_ARM64" "$RUNNER_TEMP/image-kernel/arm64/Image" | sha256sum --check --strict
+      - name: Fetch exact hashed Alpine input
         run: |
-          set -euo pipefail
-          verify_kernel() {
-            local arch="$1" image="$2" pin="$3" pin_name="$4" dir="kernels/$1" actual
-            [[ -s "$dir/$image" && -s "$dir/SHA256SUMS" ]] || { echo "Missing $image or SHA256SUMS in $dir" >&2; exit 1; }
-            # Artifact download skips hidden .config; validate only the image entry.
-            grep -E "^[[:xdigit:]]{64}  ${image}$" "$dir/SHA256SUMS" > "$dir/image.SHA256SUMS" || { echo "No checksum entry for $image in $dir/SHA256SUMS" >&2; exit 1; }
-            (cd "$dir" && sha256sum --check --strict image.SHA256SUMS)
-            [[ "$pin" != *PLACEHOLDER* ]] || { echo "$pin_name is PLACEHOLDER; refusing to build $arch until the lead pins its digest" >&2; exit 1; }
-            actual="$(sha256sum "$dir/$image" | cut -d ' ' -f 1)"
-            [[ "$actual" == "$pin" ]] || { echo "$arch kernel digest mismatch: expected $pin, got $actual" >&2; exit 1; }
+          umask 077
+          mkdir "$RUNNER_TEMP/image-alpine"
+          curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
+            "$ALPINE_URL" -o "$RUNNER_TEMP/image-alpine/minirootfs.tar.gz"
+          printf '%s  %s\n' "$ALPINE_MINIROOTFS_SHA256_AARCH64" "$RUNNER_TEMP/image-alpine/minirootfs.tar.gz" | sha256sum --check --strict | tee "$RUNNER_TEMP/image-receipts/alpine.txt"
+          printf 'official HTTPS archive %s\nSHA256 %s\nHash provenance, not signature verification\n' "$ALPINE_URL" "$ALPINE_MINIROOTFS_SHA256_AARCH64" >> "$RUNNER_TEMP/image-receipts/alpine.txt"
+      - name: Rootless guest image fixtures
+        run: |
+          logs="$RUNNER_TEMP/image-receipts"
+          agent="$RUNNER_TEMP/image-target/aarch64-unknown-linux-musl/release/vmagent"
+          digest=$(cat "$logs/agent-sha256.txt")
+          capture() {
+            local label="$1"; shift
+            timeout 3m "$@" 2>&1 | tee "$logs/$label.txt"
           }
-          verify_kernel arm64 Image "$KERNEL_IMAGE_SHA256_ARM64" KERNEL_IMAGE_SHA256_ARM64
-          sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env VMAGENT_BIN=target/aarch64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/arm64/Image" bash guest/micro/build-micro-image.sh arm64
-          verify_kernel x86_64 bzImage "$KERNEL_IMAGE_SHA256_X86_64" KERNEL_IMAGE_SHA256_X86_64
-          sudo --preserve-env=ALPINE_VERSION,ALPINE_MINIROOTFS_SHA256_AARCH64,ALPINE_MINIROOTFS_SHA256_X86_64,FETCH_KERNEL_URL_AARCH64,FETCH_KERNEL_URL_X86_64,FETCH_KERNEL_SHA256_AARCH64,FETCH_KERNEL_SHA256_X86_64,KERNEL_IMAGE_SHA256_ARM64,KERNEL_IMAGE_SHA256_X86_64 env VMAGENT_BIN=target/x86_64-unknown-linux-musl/release/vmagent KERNEL_BIN="$PWD/kernels/x86_64/bzImage" bash guest/micro/build-micro-image.sh x86_64
-      - uses: actions/upload-artifact@v6
+          capture static-elf python3 -I -B guest/micro/test-static-vmagent.py
+          capture output-custody python3 -I -B guest/micro/test-reviewed-image-output.py
+          capture scratch-cleanup bash guest/micro/test-rootfs-scratch-cleanup.sh
+          capture kernel-fixtures python3 -I -B guest/micro/test-reviewed-kernels.py
+          capture mountpoint-fixtures bash guest/micro/test-rootfs-mountpoints.sh
+          capture guest-tools bash guest/micro/test-rootfs-guest-tools.sh "$RUNNER_TEMP/image-alpine/minirootfs.tar.gz"
+          capture installed-agent bash guest/micro/test-rootfs-vmagent.sh arm64 "$agent" "$digest"
+          capture disposable-bundle bash guest/micro/test-make-e2e-bundle.sh
+          # Refuse skipped ext4 coverage rather than crediting an incomplete check.
+          if grep -E '^SKIP([[:space:]]|$)' "$logs/mountpoint-fixtures.txt" "$logs/disposable-bundle.txt"; then exit 1; fi
+          test "$(id -u)" -ne 0
+          grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+          echo 'All rootless fixtures passed; no guest execution or real mount' | tee "$logs/fixtures-complete.txt"
+      - name: Assemble reviewed image in isolated root scratch
+        run: |
+          umask 077
+          logs="$RUNNER_TEMP/image-receipts"
+          test -f "$logs/fixtures-complete.txt"
+          mkdir "$RUNNER_TEMP/image-verified"
+          digest=$(cat "$logs/agent-sha256.txt")
+          test "$digest" = "$(sha256sum "$RUNNER_TEMP/image-target/aarch64-unknown-linux-musl/release/vmagent" | cut -d ' ' -f1)"
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+          helpers=(build-micro-image.sh check-static-vmagent.py fetch-reviewed-kernels.py kernel-inputs.json reviewed-image-output.py rootfs-guest-tools.sh rootfs-mountpoints.sh)
+          (cd guest/micro && sha256sum "${helpers[@]}") > "$logs/assembly-helpers.txt"
+          # Fresh hosted-runner root custody, never an existing VM or product state.
+          root=$(sudo -n /usr/bin/mktemp -d /var/lib/veltile-image-build.XXXXXXXX)
+          printf '%s\n' "$root" > "$logs/root-scratch.txt"
+          [[ "$root" =~ ^/var/lib/veltile-image-build\.[a-zA-Z0-9]+$ ]]
+          # A timeout or mounted/unknown cleanup is a failed assembly. Do not
+          # recursively remove retained root scratch, or recover by force.
+          sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C TZ=UTC /usr/bin/timeout 10m /bin/bash -se -- \
+            "$root" "$GITHUB_WORKSPACE/guest/micro" "$logs/assembly-helpers.txt" \
+            "$RUNNER_TEMP/image-target/aarch64-unknown-linux-musl/release/vmagent" "$digest" \
+            "$RUNNER_TEMP/image-kernel/arm64/Image" "$KERNEL_IMAGE_SHA256_ARM64" \
+            "$RUNNER_TEMP/image-alpine/minirootfs.tar.gz" "$ALPINE_MINIROOTFS_SHA256_AARCH64" "$ALPINE_VERSION" <<'ROOT' 2>&1 | tee "$logs/assembly.txt"
+          set -euo pipefail
+          umask 077
+          root=$1; source=$2; helper_hashes=$3; agent=$4; agent_sha=$5; kernel=$6; kernel_sha=$7; alpine=$8; alpine_sha=$9; version=${10}
+          [[ "$EUID" -eq 0 && "$(uname -s):$(uname -m)" = Linux:aarch64 ]]
+          test "$(stat -c '%u:%g:%a' "$root")" = 0:0:700
+          test ! -L "$root"
+          mkdir -m700 "$root/scripts" "$root/scratch"
+          for file in build-micro-image.sh check-static-vmagent.py fetch-reviewed-kernels.py kernel-inputs.json reviewed-image-output.py rootfs-guest-tools.sh rootfs-mountpoints.sh; do
+            install -m0400 "$source/$file" "$root/scripts/$file"
+          done
+          install -m0400 "$helper_hashes" "$root/helper-hashes"
+          (cd "$root/scripts" && sha256sum --check --strict "$root/helper-hashes")
+          install -m0500 "$agent" "$root/vmagent"
+          install -m0400 "$kernel" "$root/Image"
+          install -m0400 "$alpine" "$root/minirootfs.tar.gz"
+          printf '%s  %s\n' "$agent_sha" "$root/vmagent" "$kernel_sha" "$root/Image" "$alpine_sha" "$root/minirootfs.tar.gz" | sha256sum --check --strict
+          test "$(python3 -I -B "$root/scripts/check-static-vmagent.py" --file "$root/vmagent" --arch arm64 --sha256 "$agent_sha")" = "$agent_sha"
+          # Use only verified local data after entering root; no credential or network handoff.
+          TMPDIR="$root/scratch" OUTPUT_DIR="$root/output" VELTILE_REVIEWED_IMAGE=1 ROOTFS_SIZE=512M \
+            ALPINE_VERSION="$version" ALPINE_MINIROOTFS_URL="file://$root/minirootfs.tar.gz" ALPINE_MINIROOTFS_SHA256_AARCH64="$alpine_sha" \
+            VMAGENT_BIN="$root/vmagent" VMAGENT_SHA256="$agent_sha" KERNEL_BIN="$root/Image" KERNEL_IMAGE_SHA256_ARM64="$kernel_sha" \
+            /bin/bash "$root/scripts/build-micro-image.sh" arm64
+          remaining=$(find "$root/scratch" -mindepth 1 -maxdepth 1 -print -quit)
+          test -z "$remaining"
+          files=$(find "$root/output" -mindepth 1 -maxdepth 1 -type f -links 1 -printf '%f\n' | sort)
+          test "$files" = "$(printf 'manifest\nrootfs.ext4\nvmlinux')"
+          entries=$(find "$root/output" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          test "$entries" = "$files"
+          ROOT
+          # No privileged tools receive runner-owned output paths. Copy only
+          # the three known completed regular files from our fresh private root.
+          for file in manifest rootfs.ext4 vmlinux; do
+            (set -o noclobber; sudo -n /usr/bin/cat "$root/output/$file" > "$RUNNER_TEMP/image-verified/$file")
+          done
+      - name: Independently verify unmounted final bytes
+        run: |
+          umask 077
+          logs="$RUNNER_TEMP/image-receipts"
+          image="$RUNNER_TEMP/image-verified"
+          agent_sha=$(cat "$logs/agent-sha256.txt")
+          mkdir "$RUNNER_TEMP/image-readonly-dumps"
+          dumps="$RUNNER_TEMP/image-readonly-dumps"
+          {
+            test "$(id -u)" -ne 0
+            sha256sum "$image/vmlinux" "$image/rootfs.ext4" "$image/manifest"
+            e2fsck -fn "$image/rootfs.ext4"
+            # Read-only checks are rerun on the exported ext4, never the builder's working image.
+            source guest/micro/rootfs-mountpoints.sh
+            source guest/micro/rootfs-guest-tools.sh
+            rootfs_mountpoint_state "$image/rootfs.ext4" / 755
+            for path in dev proc sys run tmp workspace; do
+              mode=755; [[ "$path" != tmp ]] || mode=1777
+              rootfs_mountpoint_state "$image/rootfs.ext4" "/$path" "$mode"
+              debugfs -R "stat /$path" "$image/rootfs.ext4"
+            done
+            verify_guest_tools "$image/rootfs.ext4" arm64 "$dumps"
+            verify_image_agent "$image/rootfs.ext4" "$agent_sha" "$dumps"
+            # Dumped inode bytes must also independently pass static ELF proof.
+            chmod 0500 "$dumps/verified-vmagent"
+            test "$(python3 -I -B guest/micro/check-static-vmagent.py --file "$dumps/verified-vmagent" --arch arm64 --sha256 "$agent_sha")" = "$agent_sha"
+            python3 -I -B - "$image" "$logs" "$KERNEL_IMAGE_SHA256_ARM64" "$agent_sha" <<'PY'
+          import hashlib, json, pathlib, stat, sys
+          image, logs = map(pathlib.Path, sys.argv[1:3])
+          kernel_pin, agent_pin = sys.argv[3:5]
+          manifest = {}
+          for line in (image / "manifest").read_text().splitlines():
+              key, value = line.split("=", 1)
+              assert key not in manifest
+              manifest[key] = value
+          expected = {"KERNEL", "ROOTFS", "CMDLINE", "SHA256_KERNEL", "SHA256_ROOTFS", "SHA256_VMAGENT", "ARCH"}
+          assert set(manifest) == expected
+          root = (logs / "root-scratch.txt").read_text().strip()
+          assert manifest["KERNEL"] == root + "/output/vmlinux" and manifest["ROOTFS"] == root + "/output/rootfs.ext4"
+          assert manifest["ARCH"] == "arm64" and manifest["CMDLINE"] == "console=ttyS0 quiet ip=off init=/vmagent"
+          assert manifest["SHA256_KERNEL"] == kernel_pin and manifest["SHA256_VMAGENT"] == agent_pin
+          bundle = hashlib.sha256(b"vmicro-image-v1")
+          hashes = {}
+          for name, key in (("vmlinux", "SHA256_KERNEL"), ("rootfs.ext4", "SHA256_ROOTFS")):
+              file = image / name
+              before = file.lstat()
+              assert stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size > 0
+              bundle.update(before.st_size.to_bytes(8, "little"))
+              single = hashlib.sha256()
+              with file.open("rb") as stream:
+                  while data := stream.read(1 << 20):
+                      bundle.update(data)
+                      single.update(data)
+              after = file.lstat()
+              assert (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+              assert single.hexdigest() == manifest[key]
+              hashes[name] = single.hexdigest()
+          hashes["vmagent"] = agent_pin
+          hashes["bundle"] = bundle.hexdigest()
+          hashes["assembly_manifest"] = hashlib.sha256((image / "manifest").read_bytes()).hexdigest()
+          (logs / "image-digests.txt").write_text(json.dumps(hashes, sort_keys=True, indent=2) + "\n")
+          PY
+            # A second complete hash pass proves read-only verification left both bytes unchanged.
+            python3 -I -B -c 'import hashlib,json,pathlib,sys; p=pathlib.Path(sys.argv[1]); h=json.load(open(sys.argv[2])); assert all(hashlib.file_digest((p/n).open("rb"),"sha256").hexdigest()==h[n] for n in ("vmlinux","rootfs.ext4"))' "$image" "$logs/image-digests.txt"
+            echo 'PASS independent ARM ext4, mountpoints, toolbox, exact static vmagent, image and canonical bundle digest'
+          } 2>&1 | tee "$logs/final-verification.txt"
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+          # Consumer bundle is exactly two payloads. Keep the builder manifest
+          # intact as provenance, not as a portable absolute-path manifest.
+          mkdir "$RUNNER_TEMP/image-success" "$RUNNER_TEMP/image-success/bundle"
+          cp "$image/vmlinux" "$image/rootfs.ext4" "$RUNNER_TEMP/image-success/bundle/"
+          cp "$image/manifest" "$RUNNER_TEMP/image-success/assembly-manifest"
+          cp "$logs/image-digests.txt" "$logs/agent-sha256.txt" "$logs/source.txt" "$logs/agent-source.txt" "$logs/cargo-lock.txt" "$logs/kernel.txt" "$logs/alpine.txt" "$RUNNER_TEMP/image-success/"
+          (cd "$RUNNER_TEMP/image-success" && sha256sum bundle/vmlinux bundle/rootfs.ext4 assembly-manifest *.txt > SHA256SUMS)
+          python3 -I -B -c 'import hashlib,json,pathlib,sys; p=pathlib.Path(sys.argv[1]); h=json.load(open(p/"image-digests.txt")); assert all(hashlib.file_digest((p/"bundle"/n).open("rb"),"sha256").hexdigest()==h[n] for n in ("vmlinux","rootfs.ext4")); assert hashlib.sha256((p/"assembly-manifest").read_bytes()).hexdigest()==h["assembly_manifest"]' "$RUNNER_TEMP/image-success"
+      - name: Verify both exact static ARM64 ELF files without execution
+        env:
+          CARGO_HOME: ${{ runner.temp }}/image-cargo
+          CARGO_TARGET_DIR: ${{ runner.temp }}/image-target
+        run: |
+          umask 077
+          logs="$RUNNER_TEMP/static-engine-receipts"
+          verifier="$GITHUB_WORKSPACE/guest/micro/check-static-vmagent.py"
+          printf '%s  %s\n' "$EXPECTED_VERIFIER" "$verifier" | sha256sum --check --strict | tee "$logs/verifier.txt"
+          bin="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release"
+          for name in vmagent vmicro; do
+            file="$bin/$name"
+            [[ -f "$file" && ! -L "$file" && -x "$file" ]]
+            # Cargo may promote an artifact with link_or_copy; the raw path
+            # can have multiple hardlinks. The verified private copy cannot.
+            digest=$(sha256sum "$file" | cut -d ' ' -f1)
+            printf '%s %s %s\n' "$name" "$(stat -c '%s' "$file")" "$digest" | tee -a "$logs/actual-digests.txt"
+            test "$(python3 -I -B "$verifier" --file "$file" --arch arm64 --sha256 "$digest")" = "$digest"
+            readelf -h -l -d "$file" > "$logs/$name-elf.txt"
+            if [[ "$name" == vmicro ]]; then
+              # The root-held worker admits only a fixed static ET_EXEC.
+              grep -Eq '^[[:space:]]*Type:[[:space:]]+EXEC \(' "$logs/$name-elf.txt"
+              if grep -Eq '^[[:space:]]+(DYNAMIC|INTERP)[[:space:]]' "$logs/$name-elf.txt"; then exit 1; fi
+            fi
+          done
+          image_logs="$RUNNER_TEMP/image-receipts"
+          EXPECTED_AGENT=$(cat "$image_logs/agent-sha256.txt")
+          test "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["vmagent"])' "$image_logs/image-digests.txt")" = "$EXPECTED_AGENT"
+          actual=$(sha256sum "$bin/vmagent" | cut -d ' ' -f1)
+          printf 'expected image vmagent %s\nactual same-run vmagent %s\n' "$EXPECTED_AGENT" "$actual" | tee "$logs/image-agent-comparison.txt"
+          if [[ "$actual" != "$EXPECTED_AGENT" ]]; then
+            echo 'HOLD: same-run agent differs; no paired static artifact will be published' | tee -a "$logs/image-agent-comparison.txt"
+            exit 1
+          fi
+          echo 'PASS exact binary match with independently verified same-run image agent' | tee -a "$logs/image-agent-comparison.txt"
+          status=$(git status --porcelain --untracked-files=all)
+          test -z "$status"
+          payload="$RUNNER_TEMP/static-engine-success"
+          mkdir -m0700 "$payload"
+          # Publish only fresh independent leaves; source may be a Cargo
+          # hardlink, but source identity and bytes must remain stable.
+          python3 -I -B - "$bin" "$payload" "$logs/actual-digests.txt" <<'COPY' | tee "$logs/copy-custody.txt"
+          import hashlib, os, pathlib, re, stat, sys
+          source, destination, receipt = map(pathlib.Path, sys.argv[1:])
+          expected = {}
+          for line in receipt.read_text().splitlines():
+              name, size, digest = line.split()
+              assert name in ("vmagent", "vmicro") and name not in expected
+              assert re.fullmatch("[a-f0-9]{64}", digest) and 0 < int(size) <= 128*1024*1024
+              expected[name] = (int(size), digest)
+          assert set(expected) == {"vmagent", "vmicro"}
+          def identity(meta):
+              return (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+          def directory_identity(meta):
+              return (meta.st_dev, meta.st_ino, meta.st_uid, stat.S_IMODE(meta.st_mode))
+          initial_dir = destination.lstat()
+          assert stat.S_ISDIR(initial_dir.st_mode) and initial_dir.st_uid == os.geteuid() and stat.S_IMODE(initial_dir.st_mode) == 0o700
+          output_fd = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          try:
+              assert directory_identity(os.fstat(output_fd)) == directory_identity(initial_dir)
+              assert not os.listdir(output_fd)
+              for name, (size, digest) in sorted(expected.items()):
+                  path = source / name
+                  initial = path.lstat()
+                  assert stat.S_ISREG(initial.st_mode) and initial.st_mode & 0o111 and initial.st_uid == os.geteuid()
+                  assert initial.st_nlink >= 1 and initial.st_size == size
+                  with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as held:
+                      assert identity(os.fstat(held.fileno())) == identity(initial)
+                      with os.fdopen(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=output_fd), "wb") as copy:
+                          copied = 0
+                          actual = hashlib.sha256()
+                          while data := held.read(1 << 20):
+                              copied += len(data)
+                              assert copied <= size
+                              actual.update(data)
+                              copy.write(data)
+                          assert copied == size and actual.hexdigest() == digest
+                          assert identity(os.fstat(held.fileno())) == identity(initial)
+                          assert identity(path.lstat()) == identity(initial)
+                          copy.flush()
+                          os.fchmod(copy.fileno(), 0o755)
+                          os.fsync(copy.fileno())
+                          final = os.fstat(copy.fileno())
+                          assert stat.S_ISREG(final.st_mode) and final.st_nlink == 1 and final.st_uid == os.geteuid()
+                          assert final.st_size == size and stat.S_IMODE(final.st_mode) == 0o755
+                          assert (final.st_dev, final.st_ino) != (initial.st_dev, initial.st_ino)
+                          assert identity(os.stat(name, dir_fd=output_fd, follow_symlinks=False)) == identity(final)
+                  print(f"{name}: source-links={initial.st_nlink} copied-links={final.st_nlink} bytes={size} sha256={digest}")
+              assert sorted(os.listdir(output_fd)) == ["vmagent", "vmicro"]
+              assert directory_identity(destination.lstat()) == directory_identity(initial_dir)
+              os.fsync(output_fd)
+          finally:
+              os.close(output_fd)
+          COPY
+          cp "$logs/source.txt" "$logs/agent-inputs.txt" "$logs/cargo-lock.txt" "$logs/rustc.txt" "$logs/actual-digests.txt" "$logs/image-agent-comparison.txt" "$payload/"
+          # Verify copied bytes against original measured sizes and digests.
+          while read -r name size digest; do
+            [[ "$name" == vmagent || "$name" == vmicro ]]
+            [[ -f "$payload/$name" && ! -L "$payload/$name" && -x "$payload/$name" ]]
+            test "$(stat -c '%h:%a:%u' "$payload/$name")" = "1:755:$(id -u)"
+            test "$(stat -c '%s' "$payload/$name")" = "$size"
+            test "$(python3 -I -B "$verifier" --file "$payload/$name" --arch arm64 --sha256 "$digest")" = "$digest"
+          done < "$logs/actual-digests.txt"
+          test "$(sha256sum "$payload/vmagent" | cut -d ' ' -f1)" = "$EXPECTED_AGENT"
+          (cd "$payload" && sha256sum vmagent vmicro *.txt > SHA256SUMS)
+          echo 'Static build only. Growth remains HOLD; no live or production qualification.' > "$logs/outcome.txt"
+      - name: Bind exact combined image, static and native receipts
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          native="$RUNNER_TEMP/native-proof"
+          static="$RUNNER_TEMP/static-engine-receipts"
+          image="$RUNNER_TEMP/image-receipts"
+          agent_sha=$(cat "$image/agent-sha256.txt")
+          test "$(sha256sum "$RUNNER_TEMP/static-engine-success/vmagent" | cut -d ' ' -f1)" = "$agent_sha"
+          test "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["vmagent"])' "$image/image-digests.txt")" = "$agent_sha"
+          grep -Fx 'PASS exact binary match with independently verified same-run image agent' "$static/image-agent-comparison.txt"
+          printf 'source %s\nproduct-tree %s\nrun %s\nagent sha256 %s\n' "$GITHUB_SHA" "$PRODUCT_TREE" "$GITHUB_RUN_ID" "$agent_sha" > "$RUNNER_TEMP/combined-proof.txt"
+          sha256sum "$native/test.txt" "$native/lint-audit.txt" "$static/actual-digests.txt" "$image/image-digests.txt" >> "$RUNNER_TEMP/combined-proof.txt"
+          cp "$RUNNER_TEMP/combined-proof.txt" "$native/combined-proof.txt"
+          cp "$RUNNER_TEMP/combined-proof.txt" "$static/combined-proof.txt"
+          cp "$RUNNER_TEMP/combined-proof.txt" "$image/combined-proof.txt"
+          cp "$RUNNER_TEMP/combined-proof.txt" "$RUNNER_TEMP/image-success/combined-proof.txt"
+          cp "$RUNNER_TEMP/combined-proof.txt" "$RUNNER_TEMP/static-engine-success/combined-proof.txt"
+          (cd "$RUNNER_TEMP/image-success" && sha256sum bundle/vmlinux bundle/rootfs.ext4 assembly-manifest *.txt > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
+          (cd "$RUNNER_TEMP/static-engine-success" && sha256sum vmagent vmicro *.txt > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
+          cmp "$RUNNER_TEMP/image-success/combined-proof.txt" "$RUNNER_TEMP/static-engine-success/combined-proof.txt"
+      - name: Hash all bounded receipts
         if: always()
+        run: |
+          for directory in native-proof static-engine-receipts image-receipts; do
+            logs="$RUNNER_TEMP/$directory"
+            if test -d "$logs"; then
+              (cd "$logs" && sha256sum *.txt > SHA256SUMS)
+            fi
+          done
+      - name: Upload verified ARM image only
+        if: success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: micro-guest-images
-          path: |
-            out-arm64/**
-            out-x86_64/**
+          name: micro-guest-images-arm64
+          path: ${{ runner.temp }}/image-success
           if-no-files-found: error
+          retention-days: 7
+      - name: Upload verified ARM static binaries only
+        if: success()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: micro-runtime-arm64
+          path: ${{ runner.temp }}/static-engine-success
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload exact combined receipts after any result
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: micro-guest-image-receipts-arm64
+          path: |
+            ${{ runner.temp }}/native-proof
+            ${{ runner.temp }}/static-engine-receipts
+            ${{ runner.temp }}/image-receipts
+          if-no-files-found: warn
+          retention-days: 7

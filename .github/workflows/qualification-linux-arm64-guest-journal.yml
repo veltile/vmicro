@@ -1,8 +1,8 @@
-name: Engine ARM64 native, static and image qualification
+name: Engine ARM64 runtime requalification
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-final-r1]
+    branches: [ci/qualification-linux-arm64-runtime-r2]
 
 permissions:
   actions: read
@@ -13,41 +13,46 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-final-r1' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-runtime-r2' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
     env:
-      BASE_SHA: 9ba8da4f7dc8f01215eababff3a62649eb312aec
-      PRODUCT_TREE: 11e6aae10d97a7aebed4f7bc50de1cdae57e8075
+      BASE_SHA: 252f51465d803eb7ae3618e471268e1e70f61ab6
+      PRODUCT_TREE: ea2b569f903f38acabcf26a2df74ba72bf8c1058
       PROOF_DIFF_KIND: M
       TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
       RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
-      FINAL_TARGET_COUNTS: '{"bin:vmagent":0,"bin:vmicro":311,"lib:guest_agent":38,"lib:micro_rpc":23,"test:firecracker_fixtures":133,"test:flush_root":5,"test:handler":17,"test:image_manifest":9,"test:instance_cli":0,"test:interop":1,"test:linux_instance_cli":62,"test:linux_lifecycle_containment":7,"test:project_features":4,"test:relay_v2":1,"test:sec3_deadline_budget":7,"test:sec3_decode_properties":2,"test:serial_rpc":9,"test:spawn":9,"test:stats_protocol":4,"test:stdio_native":12,"test:stop_cli_arguments":1,"test:windows_cli_frontend":0}'
-      FINAL_NAMED_ADDITIONS: '["bin:vmicro\tfirecracker::held_peer::tests::worker_parent_rejects_same_process_socketpair","bin:vmicro\tfirecracker::preflight::tests::enrolled_preflight_refuses_relative_tools_before_native_effect","bin:vmicro\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_exact_catalog_assignment_paths_and_distinct_mount_seals","bin:vmicro\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_finite_enrolled_limits_and_canonical_cpu_sets","bin:vmicro\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_leaf_and_empty_controls_refuse_partial_or_foreign_values","bin:vmicro\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_native_api_is_typed_without_constructing_root_handles","bin:vmicro\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_resource_digest_exact_parent_scope_excludes_provider_leaf","bin:vmicro\tfirecracker::supervisor::atomic::log::tests::log_cap_discards_overflow_without_misreporting_written_bytes","bin:vmicro\tfirecracker::supervisor::atomic::tests::held_static_elf_rejects_wrong_arch_dynamic_and_non_executable_entry","bin:vmicro\tfirecracker::supervisor::atomic::tests::native_clone_pidfd_gate_refusal_never_executes_inert_child","bin:vmicro\tfirecracker::supervisor::atomic::tests::native_clone_pidfd_held_execveat_reports_exact_inert_exit","bin:vmicro\tfirecracker::supervisor::tests::early_spawn_failure_retains_exact_child_at_each_api_boundary","bin:vmicro\tfirecracker::supervisor::tests::final_api_binding_refusal_returns_direct_child_without_reaping","bin:vmicro\tfirecracker_launch_journal::cache::tests::held_worker_bundle_copy_reads_exact_descriptor_not_replaced_path_or_cursor","bin:vmicro\tfirecracker_launch_journal::runtime::operation_binding_tests::private_existing_operation_binding_rejects_changed_disk_commit_or_spec","bin:vmicro\tfirecracker_launch_journal::tests::intent_alone_cannot_admit_provider_and_uncertain_child_wait_is_not_terminal","bin:vmicro\tfirecracker_launch_journal::tests::uncommitted_early_failure_retains_exact_wait_without_provider_or_terminal","bin:vmicro\tfirecracker_retirement::transaction::generation::log_witness_tests::private_retirement_requires_exact_original_terminal_output_pair","bin:vmicro\tfirecracker_retirement::transaction::plan::capture::output_tests::terminal_stderr_audit_requires_exact_bounded_written_bytes_and_complete_drain","bin:vmicro\tfirecracker_supervisor::tests::private_worker_ready_contains_exact_ticket_and_committed_identity","bin:vmicro\thost_worker::anchor::tests::independent_anchor_accepts_bounded_history_larger_than_sixty_four_kib","bin:vmicro\thost_worker::anchor::tests::independent_anchor_matches_all_prefix_rows_and_rejects_replacement","bin:vmicro\thost_worker::anchor::tests::independent_anchor_refuses_torn_tip_or_wrong_installation","bin:vmicro\thost_worker::authority::admin::tests::explicit_root_exec_entitlement_rederives_a1_digest_without_changing_deny","bin:vmicro\thost_worker::authority::manifest_witness_tests::worker_manifest_witness_accepts_a1_one_mib_not_oversize_or_record_limit","bin:vmicro\thost_worker::authority::tests::immutable_receipt_reobservation_refuses_equal_bytes_in_replacement_inode","bin:vmicro\thost_worker::authority::tests::worker_ready_requires_actual_write_pipe_and_valid_descriptor","bin:vmicro\thost_worker::authority::transport::tests::exact_transport_adopts_seven_readonly_rights_and_refuses_extra_missing_or_trailing","bin:vmicro\thost_worker::operation::effects::tests::exact_operation_guest_log_page_never_splits_typed_text_events","bin:vmicro\thost_worker::operation::effects::tests::exact_operation_guest_log_page_reports_completion_and_invalid_cursor","bin:vmicro\thost_worker::operation::native::tests::original_ready_requires_exact_canonical_line_and_no_extra_fields","bin:vmicro\thost_worker::operation::native::tests::provider_output_pending_requires_v2_and_distinct_exact_seals","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_distinct_deadlines_and_consumed_digest_are_exact","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_duplicate_descriptor_seal_or_wrong_challenge_refuses","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_goldens_bind_every_stage","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_historical_consume_checks_both_deadlines","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_same_mount_different_device_refuses","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_status_is_exact_admitted_phase_without_purge","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_wrong_identity_commit_or_entitlement_refuses","bin:vmicro\thost_worker::operation::provider_log::tests::provider_log_page_never_overruns_observed_prefix_or_accepts_future_cursor","bin:vmicro\thost_worker::operation::public_wire::tests::actual_typed_outcome_requires_same_request_and_operation","bin:vmicro\thost_worker::operation::public_wire::tests::canonical_open_and_command_exact_roundtrip","bin:vmicro\thost_worker::operation::public_wire::tests::challenge_binds_exact_install_boot_target_and_deadline","bin:vmicro\thost_worker::operation::public_wire::tests::exec_preserves_binary_exit_and_bounds","bin:vmicro\thost_worker::operation::public_wire::tests::noncanonical_duplicate_unknown_and_invalid_keys_refused","bin:vmicro\thost_worker::operation::public_wire::tests::stats_and_logs_validate_counters_and_monotonic_cursor_shape","bin:vmicro\thost_worker::operation::public_wire::tests::stopped_and_purged_require_exact_normal_wait_and_prior_reference","bin:vmicro\thost_worker::operation::result::tests::transient_result_frame_exact_big_endian_binary_and_bounded_size","bin:vmicro\thost_worker::resources::native::tests::resource_mountinfo_requires_exact_mount_root_type_and_unique_id","bin:vmicro\thost_worker::resources::tests::boot_identity_strict_nonzero_canonical_uuid","bin:vmicro\thost_worker::resources::tests::cgroup_limits_all_ancestors_and_intersects_noncontiguous_effective_cpus","bin:vmicro\thost_worker::resources::tests::cgroup_missing_limits_disjoint_cpu_or_exceeded_memory_cap_are_hold","bin:vmicro\thost_worker::resources::tests::held_store_disk_uses_available_blocks_and_refuses_unknown_or_overflow","bin:vmicro\thost_worker::resources::tests::malformed_cpu_sets_and_quota_are_refused_without_expansion_overflow","bin:vmicro\thost_worker::resources::tests::malformed_missing_duplicate_negative_or_overflow_meminfo_is_hold","bin:vmicro\thost_worker::resources::tests::physical_sample_never_credits_inactive_swap_or_guest_usage","bin:vmicro\thost_worker::resources::tests::remeasurement_after_reservation_reduction_holds_instead_of_crediting","bin:vmicro\thost_worker::resources::tests::simultaneous_reserved_totals_and_policy_floor_never_overcommit","bin:vmicro\thost_worker::resources::tests::stale_future_wrong_boot_or_rebound_scope_cannot_authorize_capacity","bin:vmicro\thost_worker::semantic::tests::catalog_operation_replay_refuses_extra_valid_closed_sibling_history","bin:vmicro\thost_worker::semantic::tests::catalog_operation_replay_requires_current_commit_and_exact_original_create","bin:vmicro\thost_worker::semantic::tests::catalog_operation_replay_requires_exact_terminal_and_refuses_old_or_closed_attempt","bin:vmicro\thost_worker::semantic::tests::catalog_semantic_charge_tracks_provider_limit_not_guest_ram","bin:vmicro\thost_worker::semantic::tests::catalog_semantic_history_refuses_reanchored_flush_failure_and_wrong_retirement","bin:vmicro\thost_worker::semantic::tests::catalog_semantic_history_rejects_reanchored_idempotent_commit_frame","bin:vmicro\thost_worker::semantic::tests::catalog_semantic_history_retains_charge_until_exact_full_purge","bin:vmicro\thost_worker::semantic::tests::catalog_semantic_replay_matches_shared_canonical_dispatch","bin:vmicro\thost_worker::semantic::tests::catalog_semantic_replay_refuses_reanchored_wrong_charge_and_duplicate_dispatch","bin:vmicro\thost_worker::semantic::tests::catalog_semantic_replay_refuses_wrong_enrollment_target_event_or_anchor","bin:vmicro\thost_worker::spec::tests::exact_worker_charge_accounts_for_actual_provider_memory_and_storage","bin:vmicro\thost_worker::spec::tests::worker_spec_refuses_substituted_scope_spec_and_resume_disk","bin:vmicro\thost_worker::spec::tests::worker_spec_uses_independently_short_runtime_and_full_root_scope","bin:vmicro\thost_worker::wire::envelope_tests::dispatch_envelope_binds_independent_record_not_legacy_observation","bin:vmicro\thost_worker::wire::handshake_tests::exact_broker_challenge_roundtrips_shared_hello_and_refuses_invalid_shape","bin:vmicro\thost_worker::wire::shared_golden::broker_worker_shared_golden_record_projection_spawn_event_and_envelope","bin:vmicro\thost_worker::wire::tests::a2_record_exact_create_spec_and_independently_anchored_event_match","bin:vmicro\thost_worker::wire::tests::a2_record_refuses_substitutions_aliases_trailing_or_unanchored_event","bin:vmicro\thost_worker::wire::tests::provider_pending_v2_binds_distinct_original_log_and_audit_incarnations","bin:vmicro\ttests::image_import_fences_broker_state_before_path_creation_or_log","test:firecracker_fixtures\tfirecracker::held_peer::tests::worker_parent_rejects_same_process_socketpair","test:firecracker_fixtures\tfirecracker::preflight::tests::enrolled_preflight_refuses_relative_tools_before_native_effect","test:firecracker_fixtures\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_exact_catalog_assignment_paths_and_distinct_mount_seals","test:firecracker_fixtures\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_finite_enrolled_limits_and_canonical_cpu_sets","test:firecracker_fixtures\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_leaf_and_empty_controls_refuse_partial_or_foreign_values","test:firecracker_fixtures\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_native_api_is_typed_without_constructing_root_handles","test:firecracker_fixtures\tfirecracker::supervisor::atomic::cgroup::tests::provider_cgroup_resource_digest_exact_parent_scope_excludes_provider_leaf","test:firecracker_fixtures\tfirecracker::supervisor::atomic::log::tests::log_cap_discards_overflow_without_misreporting_written_bytes","test:firecracker_fixtures\tfirecracker::supervisor::atomic::tests::held_static_elf_rejects_wrong_arch_dynamic_and_non_executable_entry","test:firecracker_fixtures\tfirecracker::supervisor::atomic::tests::native_clone_pidfd_gate_refusal_never_executes_inert_child","test:firecracker_fixtures\tfirecracker::supervisor::atomic::tests::native_clone_pidfd_held_execveat_reports_exact_inert_exit","test:firecracker_fixtures\tfirecracker::supervisor::tests::early_spawn_failure_retains_exact_child_at_each_api_boundary","test:firecracker_fixtures\tfirecracker::supervisor::tests::final_api_binding_refusal_returns_direct_child_without_reaping","test:firecracker_fixtures\tshared_provider_sha256_matches_streamed_standard_vector","test:linux_instance_cli\thidden_worker_cli_never_accepts_caller_argv_env_or_old_stdin_entry"]'
-      FINAL_TEST_COUNT: '655'
-      FINAL_UNQUALIFIED_NAME_COUNT: '541'
-      FINAL_NAMES_SHA256: 21e55aa2075395656ad682526039293b74e5f3be5f694d03fe74c2056b0d0e5d
-      PRIOR_NATIVE_NAMES_SHA256: 17347037489cafbb2780f0411c81c3c5f5cdbba0d6bbbdadb3375550d4272212
-      PRIOR_NATIVE_RECEIPT_SHA256: 5fd05ae3031569f15746f77c41a9fc61a326dd3b96ad1da06de0af7d76cae5a2
-      FINAL_OPERATION_ADDITIONS: '["bin:vmicro\tfirecracker_launch_journal::runtime::operation_binding_tests::private_existing_operation_binding_rejects_changed_disk_commit_or_spec","bin:vmicro\tfirecracker_retirement::transaction::generation::log_witness_tests::private_retirement_requires_exact_original_terminal_output_pair","bin:vmicro\tfirecracker_retirement::transaction::plan::capture::output_tests::terminal_stderr_audit_requires_exact_bounded_written_bytes_and_complete_drain","bin:vmicro\thost_worker::operation::effects::tests::exact_operation_guest_log_page_never_splits_typed_text_events","bin:vmicro\thost_worker::operation::effects::tests::exact_operation_guest_log_page_reports_completion_and_invalid_cursor","bin:vmicro\thost_worker::operation::native::tests::original_ready_requires_exact_canonical_line_and_no_extra_fields","bin:vmicro\thost_worker::operation::native::tests::provider_output_pending_requires_v2_and_distinct_exact_seals","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_distinct_deadlines_and_consumed_digest_are_exact","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_duplicate_descriptor_seal_or_wrong_challenge_refuses","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_goldens_bind_every_stage","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_historical_consume_checks_both_deadlines","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_same_mount_different_device_refuses","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_status_is_exact_admitted_phase_without_purge","bin:vmicro\thost_worker::operation::op_wire::tests::private_operation_wrong_identity_commit_or_entitlement_refuses","bin:vmicro\thost_worker::operation::provider_log::tests::provider_log_page_never_overruns_observed_prefix_or_accepts_future_cursor","bin:vmicro\thost_worker::operation::public_wire::tests::actual_typed_outcome_requires_same_request_and_operation","bin:vmicro\thost_worker::operation::public_wire::tests::canonical_open_and_command_exact_roundtrip","bin:vmicro\thost_worker::operation::public_wire::tests::challenge_binds_exact_install_boot_target_and_deadline","bin:vmicro\thost_worker::operation::public_wire::tests::exec_preserves_binary_exit_and_bounds","bin:vmicro\thost_worker::operation::public_wire::tests::noncanonical_duplicate_unknown_and_invalid_keys_refused","bin:vmicro\thost_worker::operation::public_wire::tests::stats_and_logs_validate_counters_and_monotonic_cursor_shape","bin:vmicro\thost_worker::operation::public_wire::tests::stopped_and_purged_require_exact_normal_wait_and_prior_reference","bin:vmicro\thost_worker::operation::result::tests::transient_result_frame_exact_big_endian_binary_and_bounded_size","bin:vmicro\thost_worker::semantic::tests::catalog_operation_replay_refuses_extra_valid_closed_sibling_history","bin:vmicro\thost_worker::semantic::tests::catalog_operation_replay_requires_current_commit_and_exact_original_create","bin:vmicro\thost_worker::semantic::tests::catalog_operation_replay_requires_exact_terminal_and_refuses_old_or_closed_attempt"]'
+      FINAL_TARGET_COUNTS: '{"bin:vmagent":0,"bin:vmicro":315,"lib:guest_agent":38,"lib:micro_rpc":23,"test:firecracker_fixtures":133,"test:flush_root":5,"test:handler":17,"test:image_manifest":9,"test:instance_cli":0,"test:interop":1,"test:linux_instance_cli":62,"test:linux_lifecycle_containment":7,"test:project_features":4,"test:relay_v2":1,"test:sec3_deadline_budget":7,"test:sec3_decode_properties":2,"test:serial_rpc":9,"test:spawn":9,"test:stats_protocol":4,"test:stdio_native":12,"test:stop_cli_arguments":1,"test:windows_cli_frontend":0}'
+      FINAL_NAMED_ADDITIONS: '["bin:vmicro\tguest_journal::cli_guest_journal_bounds_are_parsed_before_state_resolution","bin:vmicro\tguest_journal::tests::cli_guest_journal_default_exact_shape_and_retained_gap","bin:vmicro\tguest_journal::tests::cli_guest_journal_exact_cursor_end_and_malformed_response","bin:vmicro\tguest_journal::tests::cli_guest_journal_limits_complete_events_and_uses_exact_next_cursor"]'
+      FINAL_TEST_COUNT: '659'
+      FINAL_UNQUALIFIED_NAME_COUNT: '545'
+      FINAL_NAMES_SHA256: d2ebb0de435270b2c62c4e148d00d3b5890ed5085decbdad2f9a3159aef27b88
+      PRIOR_NATIVE_NAMES_SHA256: 21e55aa2075395656ad682526039293b74e5f3be5f694d03fe74c2056b0d0e5d
+      PRIOR_NATIVE_RECEIPT_SHA256: 8be83482bf8a3efba37a19df46a7525ad4d13a7c01e8abfa7aa268fe831b0cc7
       AGENT_SOURCE_TREE: 836dd3112ebc9dee97d00e85419a43bee5a7b02b
       RPC_SOURCE_TREE: 0bd2046884d05eae0cbefb0f91aeabbefcfe1f9b
       GUEST_SOURCE_TREE: aff87c24a0c2d3270ccbd41a222e12921e5f88bc
       CI_WORKFLOW_BLOB: eba32b1c120277674989d75e06538b7c524e8ac9
-      IMAGE_WORKFLOW_BLOB: 3cea0686bec2630b32ea64c2bde60d4b8badaafc
+      IMAGE_WORKFLOW_BLOB: b291ba5a1d5e2087c65713959dba1d2f9c4d9587
       KERNEL_WORKFLOW_BLOB: 723e252505b51d4d51ef5e62e48c436798f4e01a
       CODEQL_WORKFLOW_BLOB: c398a166f1b621aa4c9f1f5149c6a67919240252
       EXPECTED_CARGO_LOCK: 90272bc9643aa8aa07c5b9fe21464d2c6c9fafa68a9049e222c5c88275978c2a
       EXPECTED_VERIFIER: 3616c26051bcef35bbe2edcc2b3da9f039cf8f4bdf39bbfe4cbd7be08cef1dfd
-      KERNEL_IMAGE_SHA256_ARM64: "53a3e6a71ed2d5f8d8b76b0d293524ee3c22828d9afdbe0651fabb9e221b0b8f"
-      ALPINE_VERSION: "3.25.0"
-      ALPINE_MINIROOTFS_SHA256_AARCH64: "d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672"
-      ALPINE_URL: https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.0-aarch64.tar.gz
+      PRIOR_IMAGE_RUN: '52018846133'
+      PRIOR_IMAGE_ARTIFACT: '17939856155'
+      PRIOR_IMAGE_SIZE: '21465824'
+      PRIOR_IMAGE_ZIP_SHA256: 37d791961fe03f40e679dbfc94428324dec3e5aab62af1edc93d396212613461
+      PRIOR_IMAGE_PRODUCT: 11e6aae10d97a7aebed4f7bc50de1cdae57e8075
+      EXPECTED_AGENT: aad2840df8be53518858140721fcae4cf438b01d19a9d5458a035f16c101fd8e
+      EXPECTED_KERNEL: 53a3e6a71ed2d5f8d8b76b0d293524ee3c22828d9afdbe0651fabb9e221b0b8f
+      EXPECTED_ROOTFS: 2ec7b0f9a240990aa7b7913089840f9069671fba647ecc92ac97d469b42e969c
+      EXPECTED_BUNDLE: 6bb2f165499a94a6a7573450963391d5900cb1e929a169c81a7821ddc7a6b418
+      EXPECTED_ASSEMBLY_MANIFEST: a22958b0cb0e7b1c911a885e09318898ccd8ff8913c70493af1cce7f994e3664
       LC_ALL: C
       TZ: UTC
       CARGO_INCREMENTAL: '0'
@@ -73,7 +78,7 @@ jobs:
       - name: Require exact first-create event
         run: |
           test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = \
-            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-final-r1:1"
+            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-runtime-r2:1"
           python3 -I -B - <<'PY'
           import json, os, re
           with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
@@ -121,7 +126,7 @@ jobs:
           additions=json.loads(os.environ["FINAL_NAMED_ADDITIONS"])
           assert counts and all(isinstance(x,int) and x>=0 for x in counts.values())
           assert len(set(additions)) == len(additions) and all("\t" in x for x in additions)
-          assert sum(counts.values())==int(os.environ["FINAL_TEST_COUNT"])==561+len(additions)
+          assert sum(counts.values())==int(os.environ["FINAL_TEST_COUNT"])==655+len(additions)
           assert 460<=int(os.environ["FINAL_UNQUALIFIED_NAME_COUNT"])<=int(os.environ["FINAL_TEST_COUNT"])
           PY
           printf 'commit %s\nparent %s\nproduct-tree %s\nrunner %s\nrun %s\nattempt %s\n' \
@@ -145,15 +150,10 @@ jobs:
           {
             uname -srm
             id -u
-            for tool in python3 git gh curl rustup aarch64-linux-gnu-gcc sha256sum truncate mkfs.ext4 mke2fs mountpoint debugfs e2fsck readelf timeout sudo install tar find; do
-              command -v "$tool"
-            done
+            for tool in python3 git gh rustup aarch64-linux-gnu-gcc sha256sum readelf timeout; do command -v "$tool"; done
             test "$(aarch64-linux-gnu-gcc -dumpmachine)" = aarch64-linux-gnu
-            aarch64-linux-gnu-gcc --version
-            e2fsck -V
-            debugfs -V
-            echo 'Preinstalled tools only; no host package installation or provider/VM; optional read-only KVM API diagnostic separately'
-          } 2>&1 | tee "$RUNNER_TEMP/image-receipts/preflight.txt"
+            echo 'No provider, VM, image rebuild, mount or sudo in this qualification'
+          } > "$RUNNER_TEMP/native-proof/qualification-preflight.txt"
       - name: Optional KVM API capability receipt only
         run: |
           python3 -I -B - <<'PY' | tee "$RUNNER_TEMP/native-proof/kvm-capability.txt"
@@ -224,81 +224,34 @@ jobs:
           # unregistered or below-floor logs are failures, never a test pass.
           capture inventory 2m python3 -I scripts/check-test-inventory.py tests/inventory.txt < "$logs/test.txt"
           capture target-counts 2m python3 -I -c 'import json, pathlib, runpy, sys; p=runpy.run_path("scripts/check-test-inventory.py"); blocks, errors=p["parse_log"](pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")); print(json.dumps({"counts": blocks, "parse_errors":errors}, sort_keys=True, indent=2)); sys.exit(bool(errors))' "$logs/test.txt"
-          # Preserve the exact earlier ARM64 native roster and all new regressions.
           capture journal-regressions 2m python3 -I -c '
-          import collections, hashlib, json, os, pathlib, re, runpy, sys
+          import collections,hashlib,json,os,pathlib,re,runpy,sys
           p=runpy.run_path("scripts/check-test-inventory.py")
-          text=pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="strict")
+          text=pathlib.Path(sys.argv[1]).read_text(encoding="utf-8",errors="strict")
           expected=json.loads(os.environ["FINAL_TARGET_COUNTS"])
-          additions=["lib:guest_agent\tagent_logs::tests::ring_has_hard_bound_monotonic_cursor_and_gap", "lib:guest_agent\tagent_logs::tests::actual_exec_events_share_ring_without_workload_bytes_or_generic_log_route", "lib:micro_rpc\tguest_logs::tests::exact_page_bound_cursor_and_no_trailing_or_unknown_event", "lib:micro_rpc\tguest_logs::tests::unadvertised_peer_gets_no_log_operation", "lib:micro_rpc\tguest_logs::tests::bounded_page_from_same_stream", "lib:micro_rpc\tguest_logs::tests::malformed_capability_and_oversized_reply_never_send_log_operation", "lib:micro_rpc\tguest_logs::tests::incomplete_page_and_expired_deadline_are_transport_not_unsupported", "lib:micro_rpc\tguest_logs::tests::negotiated_server_returns_only_valid_page_and_refuses_bad_cursor_frame", "bin:vmicro\tfirecracker::held_peer::tests::retained_guest_stream_rechecks_exact_provider_after_bytes", "test:firecracker_fixtures\tfirecracker::held_peer::tests::retained_guest_stream_rechecks_exact_provider_after_bytes", "test:linux_instance_cli\tlog_operands_wrong_owner_generation_or_attempt_refuse_before_state", "test:linux_instance_cli\tguest_logs_never_dials_unowned_live_socket_or_returns_fake_empty_page", "test:linux_instance_cli\tmissing_guest_logs_generation_refuses_without_writes"]
-          prior_hash="8befd55ab3f462430f189b5cba4d2eff103d426bafaa8e437de65d48df260db6"
-          transport=["bin:vmicro\thost_session::native::exact_reply_eof_accepts_half_close_without_closing_the_held_stream", "bin:vmicro\thost_session::native::exact_reply_eof_rejects_trailing_byte_and_unsolicited_rights", "bin:vmicro\thost_session::native::exact_reply_eof_requires_bounded_terminal_frame", "bin:vmicro\thost_session::native::unsolicited_rights_are_not_adopted_by_reply_reader", "bin:vmicro\thost_session::tests::p2_preparation_binds_canonical_exact_spawn_map_without_provider", "bin:vmicro\thost_session::tests::p2_preparation_held_initial_scope_refuses_existing_slot_without_effect", "bin:vmicro\thost_session::wire::identical_p2_wire_golden_and_strict_hold_only", "bin:vmicro\thost_session::wire::tests::strict_hex_and_canonical_requests"]
-          journal_hash="99f139a1054557ba0e4d7a6a7bd6a06aecee10322a309f56462a552e9cd61745"
-          combined_hash="82774be9946a8a523d3e7153e14d02d6e7a89ce86457e2eabbeccd1b0009c91f"
-          blocks, errors=p["parse_log"](text)
-          passed={name:state["passed"] for name,state in blocks.items()}
-          if errors or passed != expected or any(state["failed"] or state["results"]!=1 for state in blocks.values()):
-              raise SystemExit("native target set/count failure: "+repr((errors, passed)))
+          blocks,errors=p["parse_log"](text)
+          if errors or {name:state["passed"] for name,state in blocks.items()}!=expected or any(state["failed"] or state["results"]!=1 for state in blocks.values()):
+              raise SystemExit("native exact target roster failure")
           rows=[]
           current=None
           for line in text.splitlines():
-              h=p["RUNNING_RE"].match(line)
-              if h:
-                  current=p["target_name"]("unittests" if h.group(1) else "tests", h.group(2), h.group(3))
-              m=re.fullmatch(r"test (.+) [.][.][.] ok", line)
-              if m:
-                  if current is None:
-                      raise SystemExit("no current target")
-                  rows.append(current+"\t"+m.group(1))
-              if line.startswith("test result:") and not re.fullmatch(r"test result: ok[.] [0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s", line):
-                  raise SystemExit("non-clean Rust harness result: "+line)
-          actual=collections.Counter(rows)
-          if len(rows)!=int(os.environ["FINAL_TEST_COUNT"]) or len({r.split("\t",1)[1] for r in rows})!=int(os.environ["FINAL_UNQUALIFIED_NAME_COUNT"]) or collections.Counter(r.split("\t",1)[0] for r in rows)!=collections.Counter(expected):
-              raise SystemExit("native named-result count failure")
-          full_digest=hashlib.sha256(("\n".join(sorted(rows))+"\n").encode()).hexdigest()
-          if full_digest!=os.environ["FINAL_NAMES_SHA256"]:
-              raise SystemExit("final combined native named-result multiset changed")
-          operation_additions=json.loads(os.environ["FINAL_OPERATION_ADDITIONS"])
-          if len(operation_additions)!=26 or len(set(operation_additions))!=26 or any(actual[item]!=1 for item in operation_additions):
-              raise SystemExit("operation or retirement regression missing/duplicate")
-          prior=actual.copy()
-          for item in operation_additions:
-              del prior[item]
-          prior_rows=sorted(prior.elements())
-          prior_digest=hashlib.sha256(("\n".join(prior_rows)+"\n").encode()).hexdigest()
-          if len(prior_rows)!=629 or prior_digest!=os.environ["PRIOR_NATIVE_NAMES_SHA256"]:
-              raise SystemExit("prior exact 629 named outcomes changed")
-          print("retained prior native",len(prior_rows),"sha256",prior_digest)
-          print("prior actual test receipt sha256",os.environ["PRIOR_NATIVE_RECEIPT_SHA256"])
-          extra=json.loads(os.environ["FINAL_NAMED_ADDITIONS"])
-          for item in extra:
-              if actual[item]!=1:
-                  raise SystemExit("missing/duplicate additive final regression result")
-              del actual[item]
-          previous=sorted(actual.elements())
-          if len(previous)!=561 or hashlib.sha256(("\n".join(previous)+"\n").encode()).hexdigest()!=combined_hash:
-              raise SystemExit("previous exact 561 named outcomes changed")
-          for item in transport:
-              print(item, "count="+str(actual[item]))
-              if actual[item]!=1:
-                  raise SystemExit("missing/duplicate P2 regression result")
-              del actual[item]
-          journal=sorted(actual.elements())
-          journal_digest=hashlib.sha256(("\n".join(journal)+"\n").encode()).hexdigest()
-          print("retained journal",len(journal),"sha256",journal_digest)
-          if len(journal)!=553 or journal_digest!=journal_hash:
-              raise SystemExit("previous journal native named-result multiset changed")
-          for addition in additions:
-              print(addition, "count="+str(actual[addition]))
-              if actual[addition]!=1:
-                  raise SystemExit("missing/duplicate new regression result")
-              del actual[addition]
-          retained=sorted(actual.elements())
-          digest=hashlib.sha256(("\n".join(retained)+"\n").encode()).hexdigest()
-          print("retained",len(retained),"sha256",digest)
-          if len(retained)!=540 or digest!=prior_hash:
-              raise SystemExit("previous native named-result multiset changed")
-          print("PASS final exact native test set, including 540 prior + 13 journal + 8 P2 retained outcomes and all exact additive outcomes")
+              header=p["RUNNING_RE"].match(line)
+              if header: current=p["target_name"]("unittests" if header.group(1) else "tests",header.group(2),header.group(3))
+              match=re.fullmatch(r"test (.+) [.][.][.] ok",line)
+              if match:
+                  if current is None: raise SystemExit("no owning target")
+                  rows.append(current+"\t"+match.group(1))
+              if line.startswith("test result:") and not re.fullmatch(r"test result: ok[.] [0-9]+ passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9.]+s",line):
+                  raise SystemExit("non-clean Rust harness result")
+          def digest(items):return hashlib.sha256(("\n".join(sorted(items))+"\n").encode()).hexdigest()
+          if len(rows)!=int(os.environ["FINAL_TEST_COUNT"]) or len(set(rows))!=len(rows) or len({row.split("\t",1)[1] for row in rows})!=int(os.environ["FINAL_UNQUALIFIED_NAME_COUNT"]) or digest(rows)!=os.environ["FINAL_NAMES_SHA256"]:
+              raise SystemExit("exact native named results differ")
+          actual=set(rows)
+          additions=json.loads(os.environ["FINAL_NAMED_ADDITIONS"])
+          if len(additions)!=4 or len(set(additions))!=4 or not set(additions)<=actual: raise SystemExit("missing journal regressions")
+          prior=actual-set(additions)
+          if len(prior)!=655 or digest(prior)!=os.environ["PRIOR_NATIVE_NAMES_SHA256"]: raise SystemExit("prior qualified roster changed")
+          print("exact native",len(rows),"sha256",digest(rows));print("retained native",len(prior),"sha256",digest(prior))
           ' "$logs/test.txt"
           capture doc-test 8m cargo test --workspace --locked --doc --all-features
           capture docs 8m bash scripts/check.sh --docs
@@ -333,6 +286,76 @@ jobs:
           test "${rc[0]}" -eq 0
           test "${rc[1]}" -eq 0
           test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Verify previously qualified image bytes and source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          logs="$RUNNER_TEMP/image-receipts"
+          archive="$RUNNER_TEMP/prior-qualified-image.zip"
+          test ! -e "$archive"
+          timeout 2m gh api "repos/veltile/vmicro/actions/runs/$PRIOR_IMAGE_RUN" > "$logs/prior-run.txt"
+          timeout 2m gh api "repos/veltile/vmicro/actions/artifacts/$PRIOR_IMAGE_ARTIFACT" > "$logs/prior-artifact.txt"
+          python3 -I -B - "$logs" <<'PY'
+          import json,os,pathlib,sys
+          p=pathlib.Path(sys.argv[1]); run=json.loads((p/"prior-run.txt").read_bytes()); artifact=json.loads((p/"prior-artifact.txt").read_bytes())
+          def exact(actual,expected):
+              assert all(type(actual.get(k)) is type(v) and actual[k]==v for k,v in expected.items())
+          rid=int(os.environ["PRIOR_IMAGE_RUN"]); aid=int(os.environ["PRIOR_IMAGE_ARTIFACT"])
+          exact(run,{"id":rid,"workflow_id":469462374,"path":".github/workflows/qualification-linux-arm64-guest-journal.yml","head_sha":os.environ["BASE_SHA"],"head_branch":"ci/qualification-linux-arm64-final-r1","event":"push","status":"completed","conclusion":"success","run_attempt":1})
+          for name in ("repository","head_repository"): exact(run[name],{"id":1494298072,"full_name":"veltile/vmicro"})
+          exact(artifact,{"id":aid,"name":"engine-arm64-image-r1","size_in_bytes":int(os.environ["PRIOR_IMAGE_SIZE"]),"digest":"sha256:"+os.environ["PRIOR_IMAGE_ZIP_SHA256"],"expired":False})
+          exact(artifact["workflow_run"],{"id":rid,"repository_id":1494298072,"head_repository_id":1494298072,"head_sha":os.environ["BASE_SHA"],"head_branch":"ci/qualification-linux-arm64-final-r1"})
+          PY
+          timeout 4m gh api "repos/veltile/vmicro/actions/artifacts/$PRIOR_IMAGE_ARTIFACT/zip" > "$archive"
+          test "$(stat -c '%s' "$archive")" = "$PRIOR_IMAGE_SIZE"
+          printf '%s  %s\n' "$PRIOR_IMAGE_ZIP_SHA256" "$archive" | sha256sum --check --strict > "$logs/prior-image-zip.txt"
+          python3 -I -B - "$archive" "$logs" <<'PY'
+          import hashlib,json,os,pathlib,re,stat,subprocess,sys,zipfile
+          archive,logs=map(pathlib.Path,sys.argv[1:]); expected={"SHA256SUMS","agent-sha256.txt","agent-source.txt","alpine.txt","assembly-manifest","bundle/rootfs.ext4","bundle/vmlinux","cargo-lock.txt","combined-proof.txt","image-digests.txt","kernel.txt","source.txt"}
+          env=os.environ
+          with zipfile.ZipFile(archive) as z:
+              entries=z.infolist(); assert len(entries)==len(expected) and {e.filename for e in entries}==expected
+              assert all(not e.is_dir() and not stat.S_ISLNK(e.external_attr>>16) and not e.flag_bits&1 and 0<e.file_size<=536870912 for e in entries)
+              assert z.getinfo("bundle/rootfs.ext4").file_size==536870912 and z.getinfo("bundle/vmlinux").file_size==52439552
+              def small(name):
+                  assert z.getinfo(name).file_size<=1048576
+                  return z.read(name)
+              def sha(name):
+                  with z.open(name) as f: return hashlib.file_digest(f,"sha256").hexdigest()
+              manifest={}
+              for line in small("SHA256SUMS").decode("utf-8","strict").splitlines():
+                  match=re.fullmatch(r"([a-f0-9]{64})  (.+)",line); assert match and match[2] not in manifest
+                  manifest[match[2]]=match[1]
+              assert set(manifest)==expected-{"SHA256SUMS"} and all(sha(name)==pin for name,pin in manifest.items())
+              pins={"assembly_manifest":env["EXPECTED_ASSEMBLY_MANIFEST"],"bundle":env["EXPECTED_BUNDLE"],"rootfs.ext4":env["EXPECTED_ROOTFS"],"vmagent":env["EXPECTED_AGENT"],"vmlinux":env["EXPECTED_KERNEL"]}
+              assert json.loads(small("image-digests.txt"))==pins and manifest["assembly-manifest"]==pins["assembly_manifest"] and manifest["bundle/rootfs.ext4"]==pins["rootfs.ext4"] and manifest["bundle/vmlinux"]==pins["vmlinux"]
+              digest=hashlib.sha256(b"vmicro-image-v1")
+              for name in ("bundle/vmlinux","bundle/rootfs.ext4"):
+                  digest.update(z.getinfo(name).file_size.to_bytes(8,"little"))
+                  with z.open(name) as f:
+                      while chunk:=f.read(1<<20): digest.update(chunk)
+              assert digest.hexdigest()==pins["bundle"]
+              assert small("agent-sha256.txt")==f"{pins['vmagent']}\n".encode()
+              assert small("cargo-lock.txt")==f"{env['EXPECTED_CARGO_LOCK']}  Cargo.lock\n".encode()
+              source=small("source.txt").decode("utf-8","strict")
+              assert f"head {env['BASE_SHA']}\n" in source and f"product-tree {env['PRIOR_IMAGE_PRODUCT']}\n" in source and "workflow 2591485184ad8767c89fadda62bec7f603d22aa6\n" in source
+              # This proves exact current guest/agent/build inputs are those
+              # which produced the prior independently verified guest image.
+              current=subprocess.check_output(["git","ls-tree","HEAD","crates/guest-agent","crates/micro-rpc","guest","Cargo.lock","Cargo.toml",".cargo","rust-toolchain.toml"])
+              agent_source=f"same native proof: {env['BASE_SHA']} run {env['PRIOR_IMAGE_RUN']} test sha256 {env['PRIOR_NATIVE_RECEIPT_SHA256']}\n".encode()+current+f"same built agent sha256 {pins['vmagent']}\n".encode()
+              assert small("agent-source.txt")==agent_source
+              combined=small("combined-proof.txt")
+              assert hashlib.sha256(combined).hexdigest()=="5bd71db7f933fea87235fb76a5e5a5d7e46266540aaa963ed6303e8ffbf6649b"
+              for name in ("agent-source.txt","agent-sha256.txt","image-digests.txt","cargo-lock.txt","assembly-manifest","source.txt","combined-proof.txt"):
+                  leaf="prior-"+name
+                  (logs/leaf).write_bytes(small(name))
+              (logs/"agent-sha256.txt").write_bytes(small("agent-sha256.txt"))
+              (logs/"image-digests.txt").write_bytes(small("image-digests.txt"))
+              verified={"prior_run":int(env["PRIOR_IMAGE_RUN"]),"artifact_id":int(env["PRIOR_IMAGE_ARTIFACT"]),"archive_sha256":env["PRIOR_IMAGE_ZIP_SHA256"],"prior_product":env["PRIOR_IMAGE_PRODUCT"],"source_subtrees_unchanged":True,"image_rebuilt":False,"digests":pins}
+              (logs/"prior-image-verified.txt").write_text(json.dumps(verified,sort_keys=True,indent=2)+"\n")
+              print("PASS exact prior image archive, full member hashes, canonical bundle and unchanged source subtrees; no image rebuild")
+          PY
       - name: Build locked native musl agent and engine only
         env:
           CARGO_HOME: ${{ runner.temp }}/image-cargo
@@ -351,6 +374,7 @@ jobs:
           timeout 12m cargo "+$TOOLCHAIN" build --locked --offline -p guest-agent --release --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/agent-build.txt"
           agent="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/vmagent"
           [[ -f "$agent" && ! -L "$agent" && -x "$agent" ]]
+          printf '%s  %s\n' "$EXPECTED_AGENT" "$agent" | sha256sum --check --strict
           sha256sum "$agent" > "$logs/agent-initial-sha256.txt"
           timeout 12m cargo "+$TOOLCHAIN" build --locked --offline -p vmicro --bin vmicro --release --target aarch64-unknown-linux-musl 2>&1 | tee "$logs/engine-build.txt"
           engine="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/vmicro"
@@ -359,202 +383,19 @@ jobs:
           sha256sum --check --strict "$logs/cargo-lock.txt"
           status=$(git status --porcelain --untracked-files=all)
           test -z "$status"
-      - name: Record same-run static and image provenance
+      - name: Bind fresh native and static proof to the unchanged image
         run: |
-          umask 077
           logs="$RUNNER_TEMP/static-engine-receipts"
-          image_logs="$RUNNER_TEMP/image-receipts"
-          native_logs="$RUNNER_TEMP/native-proof"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test -z "$(git status --porcelain --untracked-files=all)"
-          test "$(wc -l < "$native_logs/status.txt")" -eq 12
-          awk 'NF!=3 || $2!=0 || $3!=0 { exit 1 }' "$native_logs/status.txt"
-          native_sha=$(sha256sum "$native_logs/test.txt" | cut -d ' ' -f1)
+          native="$RUNNER_TEMP/native-proof"
+          image="$RUNNER_TEMP/image-receipts"
+          test "$(wc -l < "$native/status.txt")" -eq 12
+          awk 'NF!=3 || $2!=0 || $3!=0 { exit 1 }' "$native/status.txt"
+          test "$(cat "$image/agent-sha256.txt")" = "$EXPECTED_AGENT"
           agent="$RUNNER_TEMP/image-target/aarch64-unknown-linux-musl/release/vmagent"
-          sha256sum --check --strict "$logs/agent-initial-sha256.txt"
-          agent_sha=$(sha256sum "$agent" | cut -d ' ' -f1)
-          test "$(python3 -I -B guest/micro/check-static-vmagent.py --file "$agent" --arch arm64 --sha256 "$agent_sha")" = "$agent_sha"
-          printf '%s\n' "$agent_sha" > "$image_logs/agent-sha256.txt"
-          readelf -h -l -d "$agent" > "$image_logs/agent-elf.txt"
-          cp "$logs/cargo-lock.txt" "$image_logs/cargo-lock.txt"
-          printf 'same native proof: %s run %s test sha256 %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$native_sha" > "$logs/agent-inputs.txt"
+          printf '%s  %s\n' "$EXPECTED_AGENT" "$agent" | sha256sum --check --strict
+          printf 'fresh native proof: %s run %s test sha256 %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$(sha256sum "$native/test.txt" | cut -d ' ' -f1)" > "$logs/agent-inputs.txt"
           git ls-tree HEAD crates/guest-agent crates/micro-rpc guest Cargo.lock Cargo.toml .cargo rust-toolchain.toml >> "$logs/agent-inputs.txt"
-          printf 'same built agent sha256 %s\n' "$agent_sha" >> "$logs/agent-inputs.txt"
-          cp "$logs/agent-inputs.txt" "$image_logs/agent-source.txt"
-      - name: Verify reviewed kernel metadata and archive
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          umask 077
-          timeout 10m python3 -I -B guest/micro/fetch-reviewed-kernels.py --arch arm64 --out "$RUNNER_TEMP/image-kernel" 2>&1 | tee "$RUNNER_TEMP/image-receipts/kernel.txt"
-          [[ -d "$RUNNER_TEMP/image-kernel/arm64" && ! -e "$RUNNER_TEMP/image-kernel/x86_64" ]]
-          test "$(python3 -I -B guest/micro/fetch-reviewed-kernels.py --arch arm64 --print-image-sha256)" = "$KERNEL_IMAGE_SHA256_ARM64"
-          printf '%s  %s\n' "$KERNEL_IMAGE_SHA256_ARM64" "$RUNNER_TEMP/image-kernel/arm64/Image" | sha256sum --check --strict
-      - name: Fetch exact hashed Alpine input
-        run: |
-          umask 077
-          mkdir "$RUNNER_TEMP/image-alpine"
-          curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --connect-timeout 15 --max-time 180 \
-            "$ALPINE_URL" -o "$RUNNER_TEMP/image-alpine/minirootfs.tar.gz"
-          printf '%s  %s\n' "$ALPINE_MINIROOTFS_SHA256_AARCH64" "$RUNNER_TEMP/image-alpine/minirootfs.tar.gz" | sha256sum --check --strict | tee "$RUNNER_TEMP/image-receipts/alpine.txt"
-          printf 'official HTTPS archive %s\nSHA256 %s\nHash provenance, not signature verification\n' "$ALPINE_URL" "$ALPINE_MINIROOTFS_SHA256_AARCH64" >> "$RUNNER_TEMP/image-receipts/alpine.txt"
-      - name: Rootless guest image fixtures
-        run: |
-          logs="$RUNNER_TEMP/image-receipts"
-          agent="$RUNNER_TEMP/image-target/aarch64-unknown-linux-musl/release/vmagent"
-          digest=$(cat "$logs/agent-sha256.txt")
-          capture() {
-            local label="$1"; shift
-            timeout 3m "$@" 2>&1 | tee "$logs/$label.txt"
-          }
-          capture static-elf python3 -I -B guest/micro/test-static-vmagent.py
-          capture output-custody python3 -I -B guest/micro/test-reviewed-image-output.py
-          capture scratch-cleanup bash guest/micro/test-rootfs-scratch-cleanup.sh
-          capture kernel-fixtures python3 -I -B guest/micro/test-reviewed-kernels.py
-          capture mountpoint-fixtures bash guest/micro/test-rootfs-mountpoints.sh
-          capture guest-tools bash guest/micro/test-rootfs-guest-tools.sh "$RUNNER_TEMP/image-alpine/minirootfs.tar.gz"
-          capture installed-agent bash guest/micro/test-rootfs-vmagent.sh arm64 "$agent" "$digest"
-          capture disposable-bundle bash guest/micro/test-make-e2e-bundle.sh
-          # Refuse skipped ext4 coverage rather than crediting an incomplete check.
-          if grep -E '^SKIP([[:space:]]|$)' "$logs/mountpoint-fixtures.txt" "$logs/disposable-bundle.txt"; then exit 1; fi
-          test "$(id -u)" -ne 0
-          grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
-          status=$(git status --porcelain --untracked-files=all)
-          test -z "$status"
-          echo 'All rootless fixtures passed; no guest execution or real mount' | tee "$logs/fixtures-complete.txt"
-      - name: Assemble reviewed image in isolated root scratch
-        run: |
-          umask 077
-          logs="$RUNNER_TEMP/image-receipts"
-          test -f "$logs/fixtures-complete.txt"
-          mkdir "$RUNNER_TEMP/image-verified"
-          digest=$(cat "$logs/agent-sha256.txt")
-          test "$digest" = "$(sha256sum "$RUNNER_TEMP/image-target/aarch64-unknown-linux-musl/release/vmagent" | cut -d ' ' -f1)"
-          status=$(git status --porcelain --untracked-files=all)
-          test -z "$status"
-          helpers=(build-micro-image.sh check-static-vmagent.py fetch-reviewed-kernels.py kernel-inputs.json reviewed-image-output.py rootfs-guest-tools.sh rootfs-mountpoints.sh)
-          (cd guest/micro && sha256sum "${helpers[@]}") > "$logs/assembly-helpers.txt"
-          # Fresh hosted-runner root custody, never an existing VM or product state.
-          root=$(sudo -n /usr/bin/mktemp -d /var/lib/veltile-image-qualification.XXXXXXXX)
-          printf '%s\n' "$root" > "$logs/root-scratch.txt"
-          [[ "$root" =~ ^/var/lib/veltile-image-qualification\.[a-zA-Z0-9]+$ ]]
-          # A timeout or mounted/unknown cleanup is a failed assembly. Do not
-          # recursively remove retained root scratch, or recover by force.
-          sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C TZ=UTC /usr/bin/timeout 10m /bin/bash -se -- \
-            "$root" "$GITHUB_WORKSPACE/guest/micro" "$logs/assembly-helpers.txt" \
-            "$RUNNER_TEMP/image-target/aarch64-unknown-linux-musl/release/vmagent" "$digest" \
-            "$RUNNER_TEMP/image-kernel/arm64/Image" "$KERNEL_IMAGE_SHA256_ARM64" \
-            "$RUNNER_TEMP/image-alpine/minirootfs.tar.gz" "$ALPINE_MINIROOTFS_SHA256_AARCH64" "$ALPINE_VERSION" <<'ROOT' 2>&1 | tee "$logs/assembly.txt"
-          set -euo pipefail
-          umask 077
-          root=$1; source=$2; helper_hashes=$3; agent=$4; agent_sha=$5; kernel=$6; kernel_sha=$7; alpine=$8; alpine_sha=$9; version=${10}
-          [[ "$EUID" -eq 0 && "$(uname -s):$(uname -m)" = Linux:aarch64 ]]
-          test "$(stat -c '%u:%g:%a' "$root")" = 0:0:700
-          test ! -L "$root"
-          mkdir -m700 "$root/scripts" "$root/scratch"
-          for file in build-micro-image.sh check-static-vmagent.py fetch-reviewed-kernels.py kernel-inputs.json reviewed-image-output.py rootfs-guest-tools.sh rootfs-mountpoints.sh; do
-            install -m0400 "$source/$file" "$root/scripts/$file"
-          done
-          install -m0400 "$helper_hashes" "$root/helper-hashes"
-          (cd "$root/scripts" && sha256sum --check --strict "$root/helper-hashes")
-          install -m0500 "$agent" "$root/vmagent"
-          install -m0400 "$kernel" "$root/Image"
-          install -m0400 "$alpine" "$root/minirootfs.tar.gz"
-          printf '%s  %s\n' "$agent_sha" "$root/vmagent" "$kernel_sha" "$root/Image" "$alpine_sha" "$root/minirootfs.tar.gz" | sha256sum --check --strict
-          test "$(python3 -I -B "$root/scripts/check-static-vmagent.py" --file "$root/vmagent" --arch arm64 --sha256 "$agent_sha")" = "$agent_sha"
-          # Use only verified local data after entering root; no credential or network handoff.
-          TMPDIR="$root/scratch" OUTPUT_DIR="$root/output" VELTILE_REVIEWED_IMAGE=1 ROOTFS_SIZE=512M \
-            ALPINE_VERSION="$version" ALPINE_MINIROOTFS_URL="file://$root/minirootfs.tar.gz" ALPINE_MINIROOTFS_SHA256_AARCH64="$alpine_sha" \
-            VMAGENT_BIN="$root/vmagent" VMAGENT_SHA256="$agent_sha" KERNEL_BIN="$root/Image" KERNEL_IMAGE_SHA256_ARM64="$kernel_sha" \
-            /bin/bash "$root/scripts/build-micro-image.sh" arm64
-          remaining=$(find "$root/scratch" -mindepth 1 -maxdepth 1 -print -quit)
-          test -z "$remaining"
-          files=$(find "$root/output" -mindepth 1 -maxdepth 1 -type f -links 1 -printf '%f\n' | sort)
-          test "$files" = "$(printf 'manifest\nrootfs.ext4\nvmlinux')"
-          entries=$(find "$root/output" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
-          test "$entries" = "$files"
-          ROOT
-          # No privileged tools receive runner-owned output paths. Copy only
-          # the three known completed regular files from our fresh private root.
-          for file in manifest rootfs.ext4 vmlinux; do
-            (set -o noclobber; sudo -n /usr/bin/cat "$root/output/$file" > "$RUNNER_TEMP/image-verified/$file")
-          done
-      - name: Independently verify unmounted final bytes
-        run: |
-          umask 077
-          logs="$RUNNER_TEMP/image-receipts"
-          image="$RUNNER_TEMP/image-verified"
-          agent_sha=$(cat "$logs/agent-sha256.txt")
-          mkdir "$RUNNER_TEMP/image-readonly-dumps"
-          dumps="$RUNNER_TEMP/image-readonly-dumps"
-          {
-            test "$(id -u)" -ne 0
-            sha256sum "$image/vmlinux" "$image/rootfs.ext4" "$image/manifest"
-            e2fsck -fn "$image/rootfs.ext4"
-            # Read-only checks are rerun on the exported ext4, never the builder's working image.
-            source guest/micro/rootfs-mountpoints.sh
-            source guest/micro/rootfs-guest-tools.sh
-            rootfs_mountpoint_state "$image/rootfs.ext4" / 755
-            for path in dev proc sys run tmp workspace; do
-              mode=755; [[ "$path" != tmp ]] || mode=1777
-              rootfs_mountpoint_state "$image/rootfs.ext4" "/$path" "$mode"
-              debugfs -R "stat /$path" "$image/rootfs.ext4"
-            done
-            verify_guest_tools "$image/rootfs.ext4" arm64 "$dumps"
-            verify_image_agent "$image/rootfs.ext4" "$agent_sha" "$dumps"
-            # Dumped inode bytes must also independently pass static ELF proof.
-            chmod 0500 "$dumps/verified-vmagent"
-            test "$(python3 -I -B guest/micro/check-static-vmagent.py --file "$dumps/verified-vmagent" --arch arm64 --sha256 "$agent_sha")" = "$agent_sha"
-            python3 -I -B - "$image" "$logs" "$KERNEL_IMAGE_SHA256_ARM64" "$agent_sha" <<'PY'
-          import hashlib, json, pathlib, stat, sys
-          image, logs = map(pathlib.Path, sys.argv[1:3])
-          kernel_pin, agent_pin = sys.argv[3:5]
-          manifest = {}
-          for line in (image / "manifest").read_text().splitlines():
-              key, value = line.split("=", 1)
-              assert key not in manifest
-              manifest[key] = value
-          expected = {"KERNEL", "ROOTFS", "CMDLINE", "SHA256_KERNEL", "SHA256_ROOTFS", "SHA256_VMAGENT", "ARCH"}
-          assert set(manifest) == expected
-          root = (logs / "root-scratch.txt").read_text().strip()
-          assert manifest["KERNEL"] == root + "/output/vmlinux" and manifest["ROOTFS"] == root + "/output/rootfs.ext4"
-          assert manifest["ARCH"] == "arm64" and manifest["CMDLINE"] == "console=ttyS0 quiet ip=off init=/vmagent"
-          assert manifest["SHA256_KERNEL"] == kernel_pin and manifest["SHA256_VMAGENT"] == agent_pin
-          bundle = hashlib.sha256(b"vmicro-image-v1")
-          hashes = {}
-          for name, key in (("vmlinux", "SHA256_KERNEL"), ("rootfs.ext4", "SHA256_ROOTFS")):
-              file = image / name
-              before = file.lstat()
-              assert stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size > 0
-              bundle.update(before.st_size.to_bytes(8, "little"))
-              single = hashlib.sha256()
-              with file.open("rb") as stream:
-                  while data := stream.read(1 << 20):
-                      bundle.update(data)
-                      single.update(data)
-              after = file.lstat()
-              assert (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) == (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-              assert single.hexdigest() == manifest[key]
-              hashes[name] = single.hexdigest()
-          hashes["vmagent"] = agent_pin
-          hashes["bundle"] = bundle.hexdigest()
-          hashes["assembly_manifest"] = hashlib.sha256((image / "manifest").read_bytes()).hexdigest()
-          (logs / "image-digests.txt").write_text(json.dumps(hashes, sort_keys=True, indent=2) + "\n")
-          PY
-            # A second complete hash pass proves read-only verification left both bytes unchanged.
-            python3 -I -B -c 'import hashlib,json,pathlib,sys; p=pathlib.Path(sys.argv[1]); h=json.load(open(sys.argv[2])); assert all(hashlib.file_digest((p/n).open("rb"),"sha256").hexdigest()==h[n] for n in ("vmlinux","rootfs.ext4"))' "$image" "$logs/image-digests.txt"
-            echo 'PASS independent ARM ext4, mountpoints, toolbox, exact static vmagent, image and canonical bundle digest'
-          } 2>&1 | tee "$logs/final-verification.txt"
-          status=$(git status --porcelain --untracked-files=all)
-          test -z "$status"
-          # Consumer bundle is exactly two payloads. Keep the builder manifest
-          # intact as provenance, not as a portable absolute-path manifest.
-          mkdir "$RUNNER_TEMP/image-success" "$RUNNER_TEMP/image-success/bundle"
-          cp "$image/vmlinux" "$image/rootfs.ext4" "$RUNNER_TEMP/image-success/bundle/"
-          cp "$image/manifest" "$RUNNER_TEMP/image-success/assembly-manifest"
-          cp "$logs/image-digests.txt" "$logs/agent-sha256.txt" "$logs/source.txt" "$logs/agent-source.txt" "$logs/cargo-lock.txt" "$logs/kernel.txt" "$logs/alpine.txt" "$RUNNER_TEMP/image-success/"
-          (cd "$RUNNER_TEMP/image-success" && sha256sum bundle/vmlinux bundle/rootfs.ext4 assembly-manifest *.txt > SHA256SUMS)
-          python3 -I -B -c 'import hashlib,json,pathlib,sys; p=pathlib.Path(sys.argv[1]); h=json.load(open(p/"image-digests.txt")); assert all(hashlib.file_digest((p/"bundle"/n).open("rb"),"sha256").hexdigest()==h[n] for n in ("vmlinux","rootfs.ext4")); assert hashlib.sha256((p/"assembly-manifest").read_bytes()).hexdigest()==h["assembly_manifest"]' "$RUNNER_TEMP/image-success"
+          printf 'same built agent sha256 %s\nprior image run %s artifact %s archive sha256 %s\n' "$EXPECTED_AGENT" "$PRIOR_IMAGE_RUN" "$PRIOR_IMAGE_ARTIFACT" "$PRIOR_IMAGE_ZIP_SHA256" >> "$logs/agent-inputs.txt"
       - name: Verify both exact static ARM64 ELF files without execution
         env:
           CARGO_HOME: ${{ runner.temp }}/image-cargo
@@ -562,92 +403,7 @@ jobs:
         run: |
           umask 077
           logs="$RUNNER_TEMP/static-engine-receipts"
-          verifier="$RUNNER_TEMP/reviewed-static-elf.py"
-          # Exact previously reviewed and actually exercised image verifier.
-          # This is proof-only code; no product source file or runtime is changed.
-          (set -o noclobber; cat > "$verifier" <<'PY'
-          #!/usr/bin/env python3
-          """Verify the exact regular, static ELF64 guest agent bytes without executing them."""
-          import argparse
-          import hashlib
-          import os
-          import stat
-          import struct
-          import sys
-
-          MAX_AGENT = 128 * 1024 * 1024
-          MACHINES = {"arm64": 183, "x86_64": 62}
-
-
-          def require(ok, detail):
-              if not ok:
-                  raise ValueError(detail)
-
-
-          def verify_elf(data, arch):
-              require(len(data) >= 64 and data[:4] == b"\x7fELF", "invalid ELF header")
-              require(data[4:7] == b"\x02\x01\x01", "required ELF64 little-endian v1")
-              kind, machine, version, entry, phoff, _, _, ehsize, phentsize, phnum, *_ = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
-              require(kind in (2, 3) and machine == MACHINES[arch] and version == 1,
-                      "required executable or PIE of the selected machine")
-              require(ehsize == 64 and phentsize == 56 and 0 < phnum <= 1024 and phoff >= ehsize
-                      and phoff + phentsize * phnum <= len(data), "invalid program header table")
-              executable_entry = False
-              for i in range(phnum):
-                  segment, flags, offset, vaddr, _, filesz, memsz, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize)
-                  require(offset + filesz <= len(data), "segment is outside the file")
-                  require(segment != 3, "PT_INTERP is forbidden")
-                  if segment == 1:
-                      require(filesz <= memsz, "invalid PT_LOAD size")
-                      executable_entry |= bool(flags & 1 and filesz and entry and vaddr <= entry < vaddr + filesz)
-                  if segment == 2:
-                      require(filesz >= 16 and filesz % 16 == 0, "invalid PT_DYNAMIC table")
-                      tags = [tag for tag, _ in struct.iter_unpack("<qQ", data[offset:offset + filesz])]
-                      require(0 in tags, "unterminated PT_DYNAMIC table")
-                      require(1 not in tags, "DT_NEEDED is forbidden")
-              require(executable_entry, "ELF entry is not in a file-backed executable PT_LOAD")
-
-
-          def identity(meta):
-              return (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
-
-
-          def static_digest(path, arch, expected=None):
-              before = os.lstat(path)
-              require(stat.S_ISREG(before.st_mode) and before.st_mode & 0o111 and 0 < before.st_size <= MAX_AGENT,
-                      "expected regular executable agent")
-              with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as held:
-                  initial = os.fstat(held.fileno())
-                  require(identity(initial) == identity(before), "guest agent was replaced")
-                  data = held.read(MAX_AGENT + 1)
-                  require(len(data) == initial.st_size and identity(initial) == identity(os.fstat(held.fileno())),
-                          "guest agent changed during verification")
-              require(identity(initial) == identity(os.lstat(path)), "guest agent path changed")
-              verify_elf(data, arch)
-              actual = hashlib.sha256(data).hexdigest()
-              if expected:
-                  require(len(expected) == 64 and actual == expected.lower(), "guest agent SHA-256 mismatch")
-              return actual
-
-
-          def main():
-              parser = argparse.ArgumentParser(description=__doc__)
-              parser.add_argument("--file", required=True)
-              parser.add_argument("--arch", choices=MACHINES, required=True)
-              parser.add_argument("--sha256", default="")
-              args = parser.parse_args()
-              try:
-                  print(static_digest(args.file, args.arch, args.sha256))
-              except (OSError, ValueError, struct.error) as error:
-                  print(f"Guest agent refused: {error}", file=sys.stderr)
-                  return 1
-              return 0
-
-
-          if __name__ == "__main__":
-              sys.exit(main())
-          PY
-          )
+          verifier="$GITHUB_WORKSPACE/guest/micro/check-static-vmagent.py"
           printf '%s  %s\n' "$EXPECTED_VERIFIER" "$verifier" | sha256sum --check --strict | tee "$logs/verifier.txt"
           bin="$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release"
           for name in vmagent vmicro; do
@@ -659,22 +415,19 @@ jobs:
             printf '%s %s %s\n' "$name" "$(stat -c '%s' "$file")" "$digest" | tee -a "$logs/actual-digests.txt"
             test "$(python3 -I -B "$verifier" --file "$file" --arch arm64 --sha256 "$digest")" = "$digest"
             readelf -h -l -d "$file" > "$logs/$name-elf.txt"
-            if [[ "$name" == vmicro ]]; then
-              # The root-held worker admits only a fixed static ET_EXEC.
-              grep -Eq '^[[:space:]]*Type:[[:space:]]+EXEC \(' "$logs/$name-elf.txt"
-              if grep -Eq '^[[:space:]]+(DYNAMIC|INTERP)[[:space:]]' "$logs/$name-elf.txt"; then exit 1; fi
-            fi
+            grep -Eq '^[[:space:]]*Type:[[:space:]]+EXEC \(' "$logs/$name-elf.txt"
+            if grep -Eq '^[[:space:]]+(DYNAMIC|INTERP)[[:space:]]' "$logs/$name-elf.txt"; then exit 1; fi
           done
           image_logs="$RUNNER_TEMP/image-receipts"
-          EXPECTED_AGENT=$(cat "$image_logs/agent-sha256.txt")
+          test "$(cat "$image_logs/agent-sha256.txt")" = "$EXPECTED_AGENT"
           test "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["vmagent"])' "$image_logs/image-digests.txt")" = "$EXPECTED_AGENT"
           actual=$(sha256sum "$bin/vmagent" | cut -d ' ' -f1)
-          printf 'expected image vmagent %s\nactual same-run vmagent %s\n' "$EXPECTED_AGENT" "$actual" | tee "$logs/image-agent-comparison.txt"
+          printf 'expected image vmagent %s\nactual newly built vmagent %s\n' "$EXPECTED_AGENT" "$actual" | tee "$logs/image-agent-comparison.txt"
           if [[ "$actual" != "$EXPECTED_AGENT" ]]; then
-            echo 'HOLD: same-run agent differs; no paired static artifact will be published' | tee -a "$logs/image-agent-comparison.txt"
+            echo 'HOLD: newly built agent differs; no paired static artifact will be published' | tee -a "$logs/image-agent-comparison.txt"
             exit 1
           fi
-          echo 'PASS exact binary match with independently verified same-run image agent' | tee -a "$logs/image-agent-comparison.txt"
+          echo 'PASS exact binary match with independently verified prior image agent' | tee -a "$logs/image-agent-comparison.txt"
           status=$(git status --porcelain --untracked-files=all)
           test -z "$status"
           payload="$RUNNER_TEMP/static-engine-success"
@@ -746,27 +499,21 @@ jobs:
           test "$(sha256sum "$payload/vmagent" | cut -d ' ' -f1)" = "$EXPECTED_AGENT"
           (cd "$payload" && sha256sum vmagent vmicro *.txt > SHA256SUMS)
           echo 'Static build only. Growth remains HOLD; no live or production qualification.' > "$logs/outcome.txt"
-      - name: Bind exact combined image, static and native receipts
+      - name: Bind exact native, static and retained image receipts
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git status --porcelain --untracked-files=all)"
           native="$RUNNER_TEMP/native-proof"
           static="$RUNNER_TEMP/static-engine-receipts"
           image="$RUNNER_TEMP/image-receipts"
-          agent_sha=$(cat "$image/agent-sha256.txt")
-          test "$(sha256sum "$RUNNER_TEMP/static-engine-success/vmagent" | cut -d ' ' -f1)" = "$agent_sha"
-          test "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["vmagent"])' "$image/image-digests.txt")" = "$agent_sha"
-          grep -Fx 'PASS exact binary match with independently verified same-run image agent' "$static/image-agent-comparison.txt"
-          printf 'source %s\nproduct-tree %s\nrun %s\nagent sha256 %s\n' "$GITHUB_SHA" "$PRODUCT_TREE" "$GITHUB_RUN_ID" "$agent_sha" > "$RUNNER_TEMP/combined-proof.txt"
+          payload="$RUNNER_TEMP/static-engine-success"
+          test "$(sha256sum "$payload/vmagent" | cut -d ' ' -f1)" = "$EXPECTED_AGENT"
+          grep -Fx 'PASS exact binary match with independently verified prior image agent' "$static/image-agent-comparison.txt"
+          printf 'source %s\nproduct-tree %s\nrun %s\nagent sha256 %s\nprior image run %s artifact %s archive sha256 %s\n' "$GITHUB_SHA" "$PRODUCT_TREE" "$GITHUB_RUN_ID" "$EXPECTED_AGENT" "$PRIOR_IMAGE_RUN" "$PRIOR_IMAGE_ARTIFACT" "$PRIOR_IMAGE_ZIP_SHA256" > "$RUNNER_TEMP/combined-proof.txt"
           sha256sum "$native/test.txt" "$native/lint-audit.txt" "$static/actual-digests.txt" "$image/image-digests.txt" >> "$RUNNER_TEMP/combined-proof.txt"
-          cp "$RUNNER_TEMP/combined-proof.txt" "$native/combined-proof.txt"
-          cp "$RUNNER_TEMP/combined-proof.txt" "$static/combined-proof.txt"
-          cp "$RUNNER_TEMP/combined-proof.txt" "$image/combined-proof.txt"
-          cp "$RUNNER_TEMP/combined-proof.txt" "$RUNNER_TEMP/image-success/combined-proof.txt"
-          cp "$RUNNER_TEMP/combined-proof.txt" "$RUNNER_TEMP/static-engine-success/combined-proof.txt"
-          (cd "$RUNNER_TEMP/image-success" && sha256sum bundle/vmlinux bundle/rootfs.ext4 assembly-manifest *.txt > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
-          (cd "$RUNNER_TEMP/static-engine-success" && sha256sum vmagent vmicro *.txt > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
-          cmp "$RUNNER_TEMP/image-success/combined-proof.txt" "$RUNNER_TEMP/static-engine-success/combined-proof.txt"
+          for directory in "$native" "$static" "$image" "$payload"; do cp "$RUNNER_TEMP/combined-proof.txt" "$directory/combined-proof.txt"; done
+          cp "$image/image-digests.txt" "$image/prior-image-zip.txt" "$image/prior-agent-source.txt" "$image/prior-image-verified.txt" "$payload/"
+          (cd "$payload" && sha256sum vmagent vmicro *.txt > SHA256SUMS && sha256sum --check --strict SHA256SUMS)
       - name: Hash all bounded receipts
         if: always()
         run: |
@@ -776,19 +523,11 @@ jobs:
               (cd "$logs" && sha256sum *.txt > SHA256SUMS)
             fi
           done
-      - name: Upload verified ARM image only
-        if: success()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        with:
-          name: engine-arm64-image-r1
-          path: ${{ runner.temp }}/image-success
-          if-no-files-found: error
-          retention-days: 7
       - name: Upload verified ARM static binaries only
         if: success()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: engine-arm64-static-r1
+          name: engine-arm64-runtime-static-r2
           path: ${{ runner.temp }}/static-engine-success
           if-no-files-found: error
           retention-days: 7
@@ -796,7 +535,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: engine-arm64-receipts-r1
+          name: engine-arm64-runtime-receipts-r2
           path: |
             ${{ runner.temp }}/native-proof
             ${{ runner.temp }}/static-engine-receipts

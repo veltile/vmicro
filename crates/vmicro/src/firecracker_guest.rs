@@ -227,62 +227,45 @@ pub(super) fn stats(
     0
 }
 
-#[allow(clippy::print_stdout, clippy::print_stderr)]
 pub(super) fn logs(
-    name: &str,
-    owner: &str,
-    generation: &str,
-    attempt: &str,
+    target: crate::guest_journal::Target<'_>,
+    query: crate::guest_journal::Query,
     paths: &ResolvedPaths,
 ) -> u8 {
-    match logs_scoped(name, owner, generation, attempt, paths) {
-        Ok(page) => {
-            let events: Vec<_> = page.events.iter().map(|event| {
-                json!({"sequence":event.sequence,"millis":event.millis,"kind":event.kind.label()})
-            }).collect();
-            println!(
-                "{}",
-                json!({"schema_version":1,"name":name,"owner_run_id":owner,
-                "generation":generation,"attempt_id":attempt,"source":"live_agent",
-                "oldest":page.oldest,"next":page.next,"events":events})
-            );
-            0
-        }
-        Err(micro_rpc::guest_logs::LogError::Unsupported) => 131,
-        Err(_) => {
-            eprintln!("bound guest logs unavailable or unconfirmed");
-            2
-        }
-    }
+    crate::guest_journal::report(target, logs_scoped(target, query.cursor, paths), query)
 }
 
 fn logs_scoped(
-    name: &str,
-    owner: &str,
-    generation: &str,
-    attempt: &str,
+    target: crate::guest_journal::Target<'_>,
+    cursor: u64,
     paths: &ResolvedPaths,
 ) -> Result<micro_rpc::guest_logs::LogPage, micro_rpc::guest_logs::LogError> {
     use micro_rpc::{
         ByteStreamDialer as _,
         guest_logs::{LogError, read_logs},
     };
-    let held = lock_existing(&paths.state_dir, name).map_err(|_| LogError::Transport)?;
-    let scope = LaunchScope::from_held_guard(&paths.state_dir, name, &held)
+    let held = lock_existing(&paths.state_dir, target.name).map_err(|_| LogError::Transport)?;
+    let scope = LaunchScope::from_held_guard(&paths.state_dir, target.name, &held)
         .map_err(|_| LogError::Transport)?;
-    let binding = exact_binding(&scope, Some(owner), Some(attempt), Some(generation))
-        .map_err(|_| LogError::Transport)?;
+    let binding = exact_binding(
+        &scope,
+        Some(target.owner),
+        Some(target.attempt),
+        Some(target.generation),
+    )
+    .map_err(|_| LogError::Transport)?;
     let launch = scope
         .active(key(&binding))
         .map_err(|_| LogError::Transport)?;
-    let (provider, dialer) = attach(&launch, attempt, paths).map_err(|_| LogError::Transport)?;
+    let (provider, dialer) =
+        attach(&launch, target.attempt, paths).map_err(|_| LogError::Transport)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut stream = dialer.dial(deadline).map_err(|_| LogError::Transport)?;
     // Same committed provider, same stream: do not return even an
     // unsupported result before rechecking the held launch and peer.
-    // This CLI is a snapshot from cursor 0, not a tail subscription:
-    // oldest > 0 reports lost earlier events; next is exclusive.
-    let page = read_logs(&mut stream, 0, deadline);
+    // The snapshot cursor is not a tail subscription; the retained oldest
+    // sequence explicitly indicates an earlier gap.
+    let page = read_logs(&mut stream, cursor, deadline);
     stream
         .verify_owned_peer(launch.wire_provider())
         .map_err(|_| LogError::Transport)?;

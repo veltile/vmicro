@@ -208,6 +208,54 @@ impl ExistingExclusiveLifecycleGuard {
         Ok(held)
     }
 
+    /// Read-only admission of the exact named managed guest slot while the
+    /// existing lifecycle lock remains held. No reservation or purge may be
+    /// pending, including a symlink or unreadable marker.
+    pub(crate) fn open_guest_slot(&self, state_root: &Path, name: &str) -> io::Result<File> {
+        if self.machine.to_bytes() != name.as_bytes() {
+            return Err(invalid_journal(
+                "lifecycle lock does not bind the requested guest",
+            ));
+        }
+        let (root, _, _) = self.verify_named(state_root)?;
+        require_no_pending_in_locks(&self.locks, name)?;
+        let reservations = open_directory_at(&self.root, c"reservations")?;
+        let reservations_id = owned_lock_directory(&reservations)?;
+        if reservations_id.device != root.device {
+            return Err(invalid_journal(
+                "reservation directory crosses state filesystem",
+            ));
+        }
+        let leaf = CString::new(format!("{name}.json")).map_err(io::Error::other)?;
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: fixed held directory, NUL-terminated leaf and writable stat.
+        if unsafe {
+            libc::fstatat(
+                reservations.as_raw_fd(),
+                leaf.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+        {
+            return Err(invalid_journal("guest reservation handoff is incomplete"));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(error);
+        }
+        let named_reservations = open_directory_at(&self.root, c"reservations")?;
+        if owned_lock_directory(&named_reservations)? != reservations_id {
+            return Err(invalid_journal("reservation directory changed"));
+        }
+        let slot = open_directory_at(&self.root, &self.machine)?;
+        if owned_lock_directory(&slot)?.device != root.device {
+            return Err(invalid_journal("guest directory crosses state filesystem"));
+        }
+        self.verify_named(state_root)?;
+        Ok(slot)
+    }
+
     fn verify_named(
         &self,
         state_root: &Path,

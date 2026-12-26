@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 const CHILD_SOCKET: &str = "VMICRO_VZ_PEER_TEST_SOCKET";
 const CHILD_FLUSH: &str = "VMICRO_VZ_PEER_TEST_FLUSH";
+const CHILD_LOGS: &str = "VMICRO_VZ_PEER_TEST_LOGS";
 
 const BUDGET: Duration = Duration::from_secs(3);
 
@@ -166,11 +167,21 @@ fn kernel_peer_fixture_child() {
     if std::env::var_os(CHILD_FLUSH).is_some() {
         fixture_exchange(&mut stream, deadline, true);
     }
+    if std::env::var_os(CHILD_LOGS).is_some() {
+        serve_fixture_logs(&mut stream, deadline);
+    }
     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
 }
 
 fn with_owned_peer(
     flush: bool,
+    check: impl FnOnce(&mut UnixStream, HelperIdentity, Instant) + std::panic::UnwindSafe,
+) {
+    with_owned_peer_mode(flush, false, check);
+}
+fn with_owned_peer_mode(
+    flush: bool,
+    logs: bool,
     check: impl FnOnce(&mut UnixStream, HelperIdentity, Instant) + std::panic::UnwindSafe,
 ) {
     let fixture = Fixture::new();
@@ -188,6 +199,9 @@ fn with_owned_peer(
         .stdout(Stdio::null());
     if flush {
         command.env(CHILD_FLUSH, "1");
+    }
+    if logs {
+        command.env(CHILD_LOGS, "1");
     }
     let mut child = command.spawn().unwrap();
     let pid = child.id();
@@ -349,4 +363,87 @@ fn deadline_and_ordinary_protocol_failure_never_return_a_peer_flush_proof() {
     ));
     drop(owner);
     worker.join().unwrap();
+}
+
+fn serve_fixture_logs(stream: &mut UnixStream, deadline: Instant) {
+    use micro_rpc::ByteStream as _;
+    use micro_rpc::guest_logs::{CAPABILITY, EventKind, LogEvent, LogPage, serve_logs};
+    stream.set_deadline(deadline).unwrap();
+    let mut capability = [0_u8; 6];
+    stream.read_exact(&mut capability).unwrap();
+    assert_eq!(&capability[..4], &[0, 0, 0, 2]);
+    assert_eq!(&capability[4..], &CAPABILITY);
+    serve_logs(stream, deadline, |cursor| {
+        assert_eq!(cursor, 4);
+        Some(LogPage {
+            oldest: 3,
+            next: 5,
+            events: vec![LogEvent {
+                sequence: 4,
+                millis: 7,
+                kind: EventKind::ExecReplied,
+            }],
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+fn kernel_peer_journal_requires_exact_birth_before_bytes_and_reads_same_stream() {
+    use micro_rpc::guest_logs::{EventKind, LogError};
+    with_owned_peer_mode(false, true, |stream, expected, deadline| {
+        let pid = u32::try_from(expected.pid).unwrap();
+        assert!(matches!(
+            read_logs_exact(stream, pid, expected.birth + 1, 4, deadline),
+            Err(LogError::Transport)
+        ));
+        // A refused birth check sent no capability: the inert server sees
+        // exactly one valid request when the same actual peer is admitted.
+        let page = read_logs_exact(stream, pid, expected.birth, 4, deadline).unwrap();
+        assert_eq!((page.oldest, page.next), (3, 5));
+        assert_eq!(page.events[0].kind, EventKind::ExecReplied);
+    });
+}
+
+#[test]
+fn journal_page_and_unsupported_require_post_exchange_peer_observation() {
+    use micro_rpc::guest_logs::{CAPABILITY, LogError};
+    let expected = HelperIdentity {
+        pid: 4321,
+        birth: 123,
+        euid: 501,
+    };
+    for supported in [false, true] {
+        let (mut caller, mut server) = UnixStream::pair().unwrap();
+        let deadline = Instant::now() + BUDGET;
+        let worker = std::thread::spawn(move || {
+            if supported {
+                serve_fixture_logs(&mut server, deadline);
+            } else {
+                use micro_rpc::ByteStream as _;
+                server.set_deadline(deadline).unwrap();
+                let mut capability = [0_u8; 6];
+                server.read_exact(&mut capability).unwrap();
+                assert_eq!(&capability[4..], &CAPABILITY);
+                micro_rpc::framing::write_frame(
+                    &mut server,
+                    b"!\x00\x00\x00\x13unknown opcode 0x6C",
+                    deadline,
+                )
+                .unwrap();
+            }
+        });
+        let mut checkpoints = 0;
+        let result = read_logs_exact_with(&mut caller, expected, 4, deadline, |_, _| {
+            checkpoints += 1;
+            if checkpoints == 2 {
+                Err(denied("peer changed"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(checkpoints, 2);
+        assert!(matches!(result, Err(LogError::Transport)));
+        worker.join().unwrap();
+    }
 }
