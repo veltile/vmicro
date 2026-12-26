@@ -586,9 +586,8 @@ fn a_holder_that_never_releases_exhausts_the_budget() {
     let worst_case = SCOPE_FLOCK_RETRY_BACKOFF * (SCOPE_FLOCK_ATTEMPTS - 1);
     reset_scope_flock_attempts();
     let started = Instant::now();
-    let error = match LockedPurgeJournal::lock(&fixture.root, NAME) {
-        Ok(_) => panic!("a holder that never releases must not be acquired"),
-        Err(error) => error,
+    let Err(error) = LockedPurgeJournal::lock(&fixture.root, NAME) else {
+        panic!("a holder that never releases must not be acquired");
     };
     let elapsed = started.elapsed();
     drop(holder);
