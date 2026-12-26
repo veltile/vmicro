@@ -11,7 +11,10 @@
 # and workspace-flush chain, rc tip a99e7ef; re-measured 2026-12-23 after
 # the R4 rv2-fixups: the owner-less create admission fixture joined the
 # Firecracker retirement unit tests and the __hyperv-bridge protected-state
-# refusal joined the Windows CLI fixtures), 20 targets, 446 passed, exit 0.
+# refusal joined the Windows CLI fixtures; re-measured 2026-12-26 after
+# the probe warm-up/retry allowance: the four injected-timing helper-probe
+# tests joined the bin:vmicro main tests, rc tip dea0b47), 20 targets,
+# 450 passed, exit 0.
 # No crate has doc-tests (cargo printed no `Doc-tests` block).
 #
 # Minimums are per-host floors: an untagged entry must hold on EVERY host
