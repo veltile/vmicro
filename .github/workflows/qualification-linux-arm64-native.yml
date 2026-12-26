@@ -1,0 +1,287 @@
+name: Linux ARM64 native qualification
+
+on:
+  push:
+    branches: [ci/qualification-linux-arm64-native]
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    if: >-
+      github.repository == 'veltile/vmicro' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-native' &&
+      github.event.created == true &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [native-app, native-engine, static-pair]
+    env:
+      APP_SHA: 47dd9e26fe538f728116ce7075715b5fdef75f4a
+      APP_TREE: c07bcf7433b8d653e05b3abad5c65171abeb467d
+      ENGINE_SHA: 96bcba9152cb58c3f73c706a089a989449138ee1
+      ENGINE_TREE: 6ab0229fda1ce748a7da55effcb8e8859f22d637
+      TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
+      RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+      TARGET: aarch64-unknown-linux-musl
+      LC_ALL: C
+    steps:
+      - name: Read proof revision
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          path: proof
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Read exact vmcrate source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: veltile/vmcrate
+          ref: ${{ env.APP_SHA }}
+          path: app
+          persist-credentials: false
+      - name: Read exact vmicro source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ env.ENGINE_SHA }}
+          path: engine
+          persist-credentials: false
+      - name: Verify entry point and source pins
+        shell: bash
+        run: |
+          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = \
+            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-native:1"
+          test "$(uname -s):$(uname -m)" = Linux:aarch64
+          test "$(id -u)" -ne 0
+          test "$(git -C proof rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C proof show -s --format=%P HEAD)" = "$ENGINE_SHA"
+          test "$(git -C proof diff --name-status HEAD^ HEAD)" = \
+            "$(printf 'A\t.github/workflows/qualification-linux-arm64-native.yml')"
+          test "$(git -C app rev-parse HEAD)" = "$APP_SHA"
+          test "$(git -C app rev-parse 'HEAD^{tree}')" = "$APP_TREE"
+          test "$(git -C engine rev-parse HEAD)" = "$ENGINE_SHA"
+          test "$(git -C engine rev-parse 'HEAD^{tree}')" = "$ENGINE_TREE"
+          for d in proof app engine; do
+            test -z "$(git -C "$d" status --porcelain --untracked-files=all)"
+          done
+      - name: Nonprovider ARM64 capability preflight
+        shell: bash
+        run: |
+          test "$(id -u)" -ne 0
+          grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+          for b in firecracker jailer; do
+            if command -v "$b" >/dev/null 2>&1; then
+              echo "Refusing unexpected installed VM provider: $b" >&2
+              exit 1
+            fi
+          done
+          for k in /etc/veltile /etc/veltile-host-authority /var/lib/veltile; do
+            test ! -e "$k" && test ! -L "$k"
+          done
+          {
+            uname -srm
+            id -u
+            if test -c /dev/kvm; then
+              stat -c 'kvm character-device %a %u:%g' /dev/kvm
+              if test -r /dev/kvm && test -w /dev/kvm; then
+                echo 'kvm mode permits read/write; no open, ioctl or VM attempted'
+              else
+                echo 'kvm read/write mode unavailable; no VM attempted'
+              fi
+            elif test -e /dev/kvm || test -L /dev/kvm; then
+              echo 'kvm present but not a character device; no VM attempted'
+            else
+              echo 'kvm absent; no VM attempted'
+            fi
+          } | tee "$RUNNER_TEMP/qualification-preflight.txt"
+      - name: Prepare pinned Rust and native tools
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          if test "$LANE" = static-pair; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools
+            command -v musl-gcc
+            command -v readelf
+          fi
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+          if test "$LANE" = static-pair; then rustup target add --toolchain "$TOOLCHAIN" "$TARGET"; fi
+          rustc "+$TOOLCHAIN" -vV | tee "$RUNNER_TEMP/qualification-rustc.txt"
+          grep -Fx "commit-hash: $RUST_COMMIT" "$RUNNER_TEMP/qualification-rustc.txt"
+          grep -Fx "host: ${TOOLCHAIN#1.100.1-}" "$RUNNER_TEMP/qualification-rustc.txt"
+      - name: Fetch the locked dependencies
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/qualification-cargo
+          LANE: ${{ matrix.lane }}
+        run: |
+          test ! -e "$CARGO_HOME"
+          case "$LANE" in
+            native-app) (cd app && cargo "+$TOOLCHAIN" fetch --locked) ;;
+            native-engine) (cd engine && cargo "+$TOOLCHAIN" fetch --locked) ;;
+            static-pair)
+              for d in app engine; do
+                (cd "$d" && cargo "+$TOOLCHAIN" fetch --locked --target "$TARGET")
+              done ;;
+            *) exit 1 ;;
+          esac
+      - name: Native workspace checks and strict lints offline
+        if: matrix.lane != 'static-pair'
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+          CARGO_HOME: ${{ runner.temp }}/qualification-cargo
+          CARGO_NET_OFFLINE: 'true'
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          RUSTUP_TOOLCHAIN: ${{ env.TOOLCHAIN }}
+        run: |
+          logs="$RUNNER_TEMP/native-proof"
+          test ! -e "$logs"
+          mkdir -m 700 "$logs"
+          cp "$RUNNER_TEMP/qualification-rustc.txt" "$RUNNER_TEMP/qualification-preflight.txt" "$logs/"
+          case "$LANE" in
+            native-app) d=app; sha="$APP_SHA"; tree="$APP_TREE" ;;
+            native-engine) d=engine; sha="$ENGINE_SHA"; tree="$ENGINE_TREE" ;;
+            *) exit 1 ;;
+          esac
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/native-target"
+          test ! -e "$CARGO_TARGET_DIR"
+          cd "$d"
+          printf 'source %s\ncommit %s\ntree %s\nrunner %s\nrun %s\nattempt %s\n' \
+            "$d" "$sha" "$tree" "$(uname -s -m)" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$logs/source.txt"
+          cp tests/inventory.txt "$logs/inventory.txt"
+          failed=0
+          for mode in fmt test lint-audit; do
+            set +e
+            timeout 16m bash scripts/check.sh "--$mode" 2>&1 | tee "$logs/$mode.txt"
+            rc=( "${PIPESTATUS[@]}" )
+            set -e
+            printf '%s %s %s\n' "$mode" "${rc[0]}" "${rc[1]}" | tee -a "$logs/status.txt"
+            if test "${rc[0]}" -ne 0 || test "${rc[1]}" -ne 0; then failed=1; fi
+          done
+          test "$(git rev-parse HEAD):$(git rev-parse 'HEAD^{tree}')" = "$sha:$tree"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          (cd "$logs" && sha256sum *.txt > SHA256SUMS)
+          test "$failed" -eq 0
+      - name: Preserve native test and lint logs, including failures
+        if: always() && matrix.lane != 'static-pair'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: linux-arm64-${{ matrix.lane }}-47dd9e2-96bcba9
+          path: ${{ runner.temp }}/native-proof
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Build actual CLI binaries offline
+        if: matrix.lane == 'static-pair'
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/qualification-cargo
+          CARGO_NET_OFFLINE: 'true'
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C relocation-model=static -C target-feature=+crt-static
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          for b in vmcrate vmicro; do
+            case "$b" in vmcrate) d=app ;; vmicro) d=engine ;; esac
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/qualification-target-$b"
+            test ! -e "$CARGO_TARGET_DIR"
+            (
+              cd "$d"
+              cargo "+$TOOLCHAIN" build --locked --offline --release --target "$TARGET" \
+                --package "$b" --bin "$b"
+            )
+          done
+      - name: Verify static ELF and seal source and build receipts
+        if: matrix.lane == 'static-pair'
+        shell: bash
+        run: |
+          out="$RUNNER_TEMP/linux-arm64-cli-proof"
+          test ! -e "$out"
+          mkdir -m 700 "$out"
+          for b in vmcrate vmicro; do
+            src="$RUNNER_TEMP/qualification-target-$b/$TARGET/release/$b"
+            test -f "$src" && test ! -L "$src" && test -x "$src"
+            install -m 0755 "$src" "$out/$b"
+            readelf -h -lW -d "$out/$b" > "$out/$b.elf.txt"
+            grep -Eq 'Class:[[:space:]]+ELF64' "$out/$b.elf.txt"
+            grep -Eq 'Data:[[:space:]]+2.s complement, little endian' "$out/$b.elf.txt"
+            grep -Eq 'Machine:[[:space:]]+AArch64' "$out/$b.elf.txt"
+            grep -Eq 'Type:[[:space:]]+EXEC ' "$out/$b.elf.txt"
+            if grep -Eq '^[[:space:]]*(INTERP|DYNAMIC)[[:space:]]|\(NEEDED\)' "$out/$b.elf.txt"; then
+              echo "Refusing dynamically linked or interpreted ELF: $b" >&2
+              exit 1
+            fi
+          done
+          cp "$RUNNER_TEMP/qualification-rustc.txt" "$out/rustc.txt"
+          cp "$RUNNER_TEMP/qualification-preflight.txt" "$out/preflight.txt"
+          {
+            musl-gcc --version
+            dpkg-query -W musl musl-dev musl-tools
+            readelf --version
+            cargo "+$TOOLCHAIN" -V
+          } > "$out/tools.txt"
+          for d in proof app engine; do
+            test -z "$(git -C "$d" status --porcelain --untracked-files=all)"
+          done
+          test "$(git -C proof rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C app rev-parse HEAD):$(git -C app rev-parse 'HEAD^{tree}')" = "$APP_SHA:$APP_TREE"
+          test "$(git -C engine rev-parse HEAD):$(git -C engine rev-parse 'HEAD^{tree}')" = "$ENGINE_SHA:$ENGINE_TREE"
+          python3 - "$out" <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import sys
+
+          out = pathlib.Path(sys.argv[1])
+          env = os.environ
+          receipt = {
+              "schema": "veltile.cli-build-proof.v1",
+              "scope": "build-only; no VM or runtime execution",
+              "runner": "ubuntu-24.04-arm aarch64",
+              "target": env["TARGET"],
+              "rust_toolchain": env["TOOLCHAIN"],
+              "rust_commit": env["RUST_COMMIT"],
+              "rustflags": "-C relocation-model=static -C target-feature=+crt-static",
+              "proof": {
+                  "repository": env["GITHUB_REPOSITORY"],
+                  "commit": env["GITHUB_SHA"],
+                  "run_id": env["GITHUB_RUN_ID"],
+                  "run_attempt": env["GITHUB_RUN_ATTEMPT"],
+              },
+              "sources": {
+                  "vmcrate": {"commit": env["APP_SHA"], "tree": env["APP_TREE"]},
+                  "vmicro": {"commit": env["ENGINE_SHA"], "tree": env["ENGINE_TREE"]},
+              },
+              "binaries": {
+                  name: {
+                      "sha256": hashlib.sha256((out / name).read_bytes()).hexdigest(),
+                      "bytes": (out / name).stat().st_size,
+                  }
+                  for name in ("vmcrate", "vmicro")
+              },
+          }
+          (out / "BUILD-PROOF.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          PY
+          (
+            cd "$out"
+            sha256sum BUILD-PROOF.json rustc.txt preflight.txt tools.txt vmcrate vmcrate.elf.txt vmicro vmicro.elf.txt > SHA256SUMS
+            sha256sum --check --strict SHA256SUMS
+          )
+      - name: Upload build proof
+        if: matrix.lane == 'static-pair'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: linux-arm64-cli-proof-47dd9e2-96bcba9
+          path: ${{ runner.temp }}/linux-arm64-cli-proof
+          if-no-files-found: error
+          retention-days: 7
