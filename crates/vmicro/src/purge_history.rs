@@ -429,6 +429,7 @@ pub(super) fn has_retained_retirement(
 /// Read-only preflight before spawn or purge effects. Callers must
 /// recheck the final marker under the lifecycle lock before committing.
 /// This snapshot is not authority to launch or clean up.
+#[cfg(any(not(target_os = "linux"), test))]
 pub(super) fn require_no_pending_purge(
     state_root: &Path,
     name: &str,
