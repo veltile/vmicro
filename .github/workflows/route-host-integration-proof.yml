@@ -36,7 +36,7 @@ jobs:
           git update-index --force-remove .github/workflows/route-host-integration-proof.yml
           reviewed_tree=$(git write-tree)
           printf 'Reviewed product tree: %s\n' "$reviewed_tree" | tee -a proof/source.log
-          test "$reviewed_tree" = cb92527efa5e813ac8ab8409638157ec9dacbc0b
+          test "$reviewed_tree" = 6ab8dc33c3eca9e65a211ed75c23e9f0116b5c40
           unset GIT_INDEX_FILE
           cargo --version | tee proof/toolchain.log
           rustup show active-toolchain | tee -a proof/toolchain.log
@@ -129,7 +129,7 @@ jobs:
           git update-index --force-remove .github/workflows/route-host-integration-proof.yml
           reviewed_tree=$(git write-tree)
           printf 'Reviewed product tree: %s\n' "$reviewed_tree" | tee -a proof/source.log
-          test "$reviewed_tree" = cb92527efa5e813ac8ab8409638157ec9dacbc0b
+          test "$reviewed_tree" = 6ab8dc33c3eca9e65a211ed75c23e9f0116b5c40
           unset GIT_INDEX_FILE
           cargo --version | tee proof/toolchain.log
           rustup show active-toolchain | tee -a proof/toolchain.log
@@ -184,7 +184,7 @@ jobs:
           git update-index --force-remove .github/workflows/route-host-integration-proof.yml
           reviewed_tree=$(git write-tree)
           printf 'Reviewed product tree: %s\n' "$reviewed_tree" | tee -a proof/source.log
-          test "$reviewed_tree" = cb92527efa5e813ac8ab8409638157ec9dacbc0b
+          test "$reviewed_tree" = 6ab8dc33c3eca9e65a211ed75c23e9f0116b5c40
           unset GIT_INDEX_FILE
           cargo --version | tee proof/toolchain.log
           rustup show active-toolchain | tee -a proof/toolchain.log
@@ -241,7 +241,7 @@ jobs:
           git update-index --force-remove .github/workflows/route-host-integration-proof.yml
           reviewed_tree=$(git write-tree)
           printf 'Reviewed product tree: %s\n' "$reviewed_tree" | tee -a proof/source.log
-          test "$reviewed_tree" = cb92527efa5e813ac8ab8409638157ec9dacbc0b
+          test "$reviewed_tree" = 6ab8dc33c3eca9e65a211ed75c23e9f0116b5c40
           unset GIT_INDEX_FILE
           cargo --version | tee proof/toolchain.log
           rustup show active-toolchain | tee -a proof/toolchain.log

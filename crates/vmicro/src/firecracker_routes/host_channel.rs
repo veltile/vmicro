@@ -817,10 +817,55 @@ mod tests {
         fs::remove_dir_all(path)?;
         Ok(())
     }
+    const CHILD_LOG_LIMIT: u64 = 64 * 1024;
+
+    fn read_child_output(pipe: impl io::Read) -> io::Result<Vec<u8>> {
+        use std::io::Read as _;
+        let mut output = Vec::new();
+        pipe.take(CHILD_LOG_LIMIT + 1).read_to_end(&mut output)?;
+        Ok(output)
+    }
+
+    fn finish_fixture_child(
+        child: &mut std::process::Child,
+        exchange: io::Result<()>,
+    ) -> io::Result<()> {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| hold("missing child stdout pipe"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| hold("missing child stderr pipe"))?;
+        // The exact child can finish writing while the parent waits; do not
+        // let its nested harness counters escape into the workspace inventory.
+        let out = std::thread::spawn(move || read_child_output(stdout));
+        let err = std::thread::spawn(move || read_child_output(stderr));
+        let status = child.wait();
+        let out = out
+            .join()
+            .map_err(|_| hold("child stdout reader failed"))??;
+        let err = err
+            .join()
+            .map_err(|_| hold("child stderr reader failed"))??;
+        let status = status?;
+        let bounded = u64::try_from(out.len()).map_err(io::Error::other)? <= CHILD_LOG_LIMIT
+            && u64::try_from(err.len()).map_err(io::Error::other)? <= CHILD_LOG_LIMIT;
+        if !bounded || !status.success() || exchange.is_err() {
+            return Err(io::Error::other(format!(
+                "rights fixture child status={status} bounded={bounded} exchange={exchange:?} stdout={:?} stderr={:?}",
+                String::from_utf8_lossy(&out),
+                String::from_utf8_lossy(&err),
+            )));
+        }
+        Ok(())
+    }
+
     #[test]
     fn socketpair_child_rights_transport_is_not_child_authentication() -> io::Result<()> {
         use std::os::unix::process::CommandExt as _;
-        use std::process::Command;
+        use std::process::{Command, Stdio};
         let (path, records) = fixture("child")?;
         let (parent, child_end) = UnixStream::pair()?;
         let executable = std::env::current_exe()?;
@@ -834,6 +879,8 @@ mod tests {
                 "firecracker_routes::host_channel::tests::child_fixture_receive_rights",
                 "--nocapture",
             ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .env("VELTILE_TEST_HOST_FD", fd.to_string())
             .env(
                 "VELTILE_TEST_RECORD_EXPECTATION",
@@ -851,16 +898,26 @@ mod tests {
         }
         let mut child = command.spawn()?;
         drop(child_end);
-        // Digest here is a fixture-only local self-image pin, not app authority.
-        let captured =
-            crate::firecracker::PinnedHostChild::capture(&child, &image, &pin, hash_executable)?;
-        assert!(captured.verify_stream(&parent).is_err());
-        drop(captured);
-        send(&parent, frame(Stage::Records), Some(&records), deadline())?;
-        assert!(receive(&parent, frame(Stage::Receipt), deadline())?.is_none());
-        if !child.wait()?.success() {
-            return Err(hold("rights fixture child failed"));
-        }
+        let exchange = (|| -> io::Result<()> {
+            // Local self-image pin is fixture-only, not app authority.
+            let captured = crate::firecracker::PinnedHostChild::capture(
+                &child,
+                &image,
+                &pin,
+                hash_executable,
+            )?;
+            if captured.verify_stream(&parent).is_ok() {
+                return Err(hold("socketpair incorrectly authenticated direct child"));
+            }
+            drop(captured);
+            send(&parent, frame(Stage::Records), Some(&records), deadline())?;
+            if receive(&parent, frame(Stage::Receipt), deadline())?.is_some() {
+                return Err(hold("rights fixture receipt carried descriptors"));
+            }
+            Ok(())
+        })();
+        drop(parent);
+        finish_fixture_child(&mut child, exchange)?;
         drop(records);
         fs::remove_dir_all(path)?;
         Ok(())
