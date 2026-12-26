@@ -2,7 +2,7 @@ name: Linux ARM64 L1 host kernel qualification
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-l1-kernel-r3]
+    branches: [ci/qualification-linux-arm64-l1-kernel-r4]
 
 permissions:
   actions: read
@@ -13,7 +13,7 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-l1-kernel-r3' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-l1-kernel-r4' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
@@ -22,8 +22,8 @@ jobs:
       run:
         shell: bash
     env:
-      BASE_SHA: 3e0849a62a67175928951227278075efb29536da
-      BASE_TREE: 35137483773dc98e419c8bb96660b130b815848b
+      BASE_SHA: 440ddcf1defc9a84392498edbb863b2bc690802c
+      BASE_TREE: 37e68cf9b76b9c67a40d4fb09c192e98289987b4
       BASE_KERNEL_ARTIFACT: '16642989952'
       BASE_KERNEL_RUN: '49032605921'
       BASE_KERNEL_HEAD: ee189462195dde5894f83731371775737379378b
@@ -47,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-l1-kernel-r3:1"
+          test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-l1-kernel-r4:1"
           python3 -I -c 'import json,os; e=json.load(open(os.environ["GITHUB_EVENT_PATH"])); assert e["created"] is True and e["deleted"] is False and e["forced"] is False; assert e["before"]=="0"*40 and e["after"]==os.environ["GITHUB_SHA"] and e["ref"]==os.environ["GITHUB_REF"] and e["repository"]["id"]==1494298072 and e["repository"]["full_name"]=="veltile/vmicro"'
           test "$(uname -s):$(uname -m)" = Linux:aarch64
           test "$(id -u)" -ne 0
@@ -69,7 +69,7 @@ jobs:
           [[ ! -e "$receipts" && ! -e "$scratch" ]]
           mkdir -m 700 "$receipts" "$scratch"
           printf 'commit %s\nparent %s\nproduct-tree %s\nrun %s\narchitecture %s\n' "$GITHUB_SHA" "$BASE_SHA" "$BASE_TREE" "$GITHUB_RUN_ID" "$(uname -s -m)" > "$receipts/source.txt"
-          printf 'prior failed run 52021639812\nprior receipt 17940548302 SHA256 f9e2677f19c84b8ff229ef25997c2fe23266b0d8d2e99a484b09a473cc27d244\nprior failed run 52022761721\nprior receipt 17940824274 SHA256 ca6ebf686bbab0c036aa73b02312ef86ac800ec7f530d3a98a66a55866b736f1\n' > "$receipts/prior-failed-run.txt"
+          printf 'prior failed run 52021639812\nprior receipt 17940548302 SHA256 f9e2677f19c84b8ff229ef25997c2fe23266b0d8d2e99a484b09a473cc27d244\nprior failed run 52022761721\nprior receipt 17940824274 SHA256 ca6ebf686bbab0c036aa73b02312ef86ac800ec7f530d3a98a66a55866b736f1\nprior failed run 52023280392\nprior receipt 17941203692 SHA256 38e2e17bf61bf5eabc0b74569aab73a2c1f51360e5664098dfe4b8fed363d3d6\n' > "$receipts/prior-failed-run.txt"
           {
             uname -srm
             id -u
@@ -369,17 +369,34 @@ jobs:
           cd linux-7.3.8
           cp ../baseline.config .config
           grep -Fx '# CONFIG_CFS_BANDWIDTH is not set' .config
+          # The exact upstream Kconfig selects the hidden bandwidth symbol.
+          # Record the verified source proof before accepting that sole
+          # generated dependency. The absence of pahole must match baseline.
+          printf '%s  %s\n' d37de2a11baf81cbe6fb3c9ae271e5808a2c6be17f8980fe0375f6e67e677e0d init/Kconfig 0ee538e0de315a9d7ec5b3e449f697edf3cdecbf79638f9b5eb0f4186e71ee01 lib/Kconfig.debug 7640978c9f22186f8305f7574c5713a731ce5ad9dca6dc2e762f214208208ecc scripts/pahole-version.sh | sha256sum --check --strict | tee "$receipts/config-source-pins.txt"
+          python3 -I - <<'PYCONFIG'
+          import pathlib,re
+          text=pathlib.Path("init/Kconfig").read_text()
+          m=re.search(r"^config CFS_BANDWIDTH\n(.*?)(?=^config )",text,re.M|re.S)
+          assert m and "\tdepends on FAIR_GROUP_SCHED\n" in m[1] and "\tselect GROUP_SCHED_BANDWIDTH\n" in m[1]
+          assert "config GROUP_SCHED_BANDWIDTH\n\tdef_bool n\n" in text
+          print("CFS_BANDWIDTH selects formerly absent GROUP_SCHED_BANDWIDTH")
+          PYCONFIG
+          pahole="$scratch/absent-pahole"
+          [[ ! -e "$pahole" && ! -L "$pahole" ]]
+          if result=$(scripts/pahole-version.sh "$pahole" 2>&1); then rc=0; else rc=$?; fi
+          printf 'missing pahole version %s exit %s\n' "$result" "$rc" | tee "$receipts/pahole-absence.txt"
+          test "$result:$rc" = 0:1
           scripts/config --file .config --enable CFS_BANDWIDTH
-          timeout 5m make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- PAHOLE=/bin/false olddefconfig 2>&1 | tee "$receipts/olddefconfig.txt"
+          timeout 5m make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- PAHOLE="$pahole" olddefconfig 2>&1 | tee "$receipts/olddefconfig.txt"
           cp .config "$receipts/final.config"
           cp ../baseline.config "$receipts/baseline.config"
           # Compare the whole semantic configuration, not a selected subset.
-          # Only CFS_BANDWIDTH may change. The compiler description is a
+          # Only CFS_BANDWIDTH and its selected hidden dependency may change. The compiler description is a
           # provenance string; the exact GCC/AS/LD/Rust numeric pins and
           # all generated capability symbols remain unchanged.
           cat > "$scratch/verify-config.py" <<'PY'
           import hashlib,re,sys,pathlib
-          REQUIRED=("CFS_BANDWIDTH","CGROUPS","CGROUP_SCHED","FAIR_GROUP_SCHED","MEMCG","CGROUP_PIDS","CPUSETS","SWAP","EXT4_FS","EXT4_FS_POSIX_ACL","FS_POSIX_ACL","VIRTIO_BLK","VIRTIO_PCI","VIRTIO_CONSOLE","VIRTIO_VSOCKETS","VSOCKETS","DEVTMPFS","DEVTMPFS_MOUNT","BLK_DEV_INITRD","KVM","IKCONFIG","IKCONFIG_PROC","SECCOMP","SECCOMP_FILTER","PROC_FS","TMPFS")
+          REQUIRED=("CFS_BANDWIDTH","GROUP_SCHED_BANDWIDTH","CGROUPS","CGROUP_SCHED","FAIR_GROUP_SCHED","MEMCG","CGROUP_PIDS","CPUSETS","SWAP","EXT4_FS","EXT4_FS_POSIX_ACL","FS_POSIX_ACL","VIRTIO_BLK","VIRTIO_PCI","VIRTIO_CONSOLE","VIRTIO_VSOCKETS","VSOCKETS","DEVTMPFS","DEVTMPFS_MOUNT","BLK_DEV_INITRD","KVM","IKCONFIG","IKCONFIG_PROC","SECCOMP","SECCOMP_FILTER","PROC_FS","TMPFS")
           def parse(raw):
               cfg={}
               for line in raw.decode("utf-8").splitlines():
@@ -399,7 +416,9 @@ jobs:
               for k,(a,b) in delta.items():
                   print(k,repr(a),"=>",repr(b))
               if delta.get("CONFIG_CFS_BANDWIDTH")!=("n","y"):raise ValueError("exact CFS delta absent")
-              if set(delta)-{"CONFIG_CFS_BANDWIDTH","CONFIG_CC_VERSION_TEXT"}:raise ValueError("unreviewed config delta")
+              if delta.get("CONFIG_GROUP_SCHED_BANDWIDTH")!=(None,"y"):raise ValueError("exact selected bandwidth dependency absent")
+              if new.get("CONFIG_PAHOLE_VERSION")!="0" or "CONFIG_PAHOLE_HAS_LANG_EXCLUDE" in new:raise ValueError("pahole baseline differs")
+              if set(delta)-{"CONFIG_CFS_BANDWIDTH","CONFIG_GROUP_SCHED_BANDWIDTH","CONFIG_CC_VERSION_TEXT"}:raise ValueError("unreviewed config delta")
               if any(new.get("CONFIG_"+k)!="y" for k in REQUIRED):raise ValueError("required L1 host builtin absent")
               if new.get("CONFIG_VIRTIO_NET","n")=="y":raise ValueError("unexpected builtin network")
               for k,v in {"GCC_VERSION":"130300","AS_VERSION":"24200","LD_VERSION":"24200","RUSTC_VERSION":"110001","RUSTC_LLVM_VERSION":"230105"}.items():
@@ -421,7 +440,11 @@ jobs:
           # labels, not a claim about the source publication timestamp.
           export KBUILD_BUILD_USER=veltile KBUILD_BUILD_HOST=l1-qualification
           export KBUILD_BUILD_TIMESTAMP='2026-12-26 00:00:00 UTC'
-          timeout 50m make -j"$jobs" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- PAHOLE=/bin/false Image 2>&1 | tee "$receipts/build.txt"
+          pahole="$scratch/absent-pahole"
+          [[ ! -e "$pahole" && ! -L "$pahole" ]]
+          if result=$(scripts/pahole-version.sh "$pahole" 2>&1); then rc=0; else rc=$?; fi
+          test "$result:$rc" = 0:1
+          timeout 50m make -j"$jobs" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- PAHOLE="$pahole" Image 2>&1 | tee "$receipts/build.txt"
           cmp .config "$receipts/final.config"
           test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$GITHUB_SHA"
           test -z "$(git -C "$GITHUB_WORKSPACE" status --porcelain --untracked-files=all)"
@@ -470,7 +493,7 @@ jobs:
                   f.write(data);f.flush();os.fsync(f.fileno())
               assert hashlib.sha256(dst.read_bytes()).digest()==hashlib.sha256(data).digest()
           write_once("Image",image);write_once(".config",config)
-          provenance={"schema":"veltile.dev/l1-kernel-proof/v1","architecture":"aarch64","role":"l1-host-only","source_url":os.environ["KERNEL_SOURCE_URL"],"source_tar_sha256":os.environ["KERNEL_TARBALL_SHA256"],"baseline_kernel_artifact":int(os.environ["BASE_KERNEL_ARTIFACT"]),"baseline_archive_sha256":os.environ["BASE_KERNEL_ARCHIVE_SHA256"],"baseline_config_sha256":os.environ["BASE_KERNEL_CONFIG_SHA256"],"baseline_image_sha256":os.environ["BASE_KERNEL_IMAGE_SHA256"],"commit":os.environ["GITHUB_SHA"],"run_id":int(os.environ["GITHUB_RUN_ID"]),"image_sha256":image_hash,"image_bytes":len(image),"config_sha256":config_hash,"config_bytes":len(config),"functional_config_delta":{"CONFIG_CFS_BANDWIDTH":["n","y"]},"embedded_config_matches":True,"runtime_preflight":"NOT_RUN","l2_replacement":False}
+          provenance={"schema":"veltile.dev/l1-kernel-proof/v1","architecture":"aarch64","role":"l1-host-only","source_url":os.environ["KERNEL_SOURCE_URL"],"source_tar_sha256":os.environ["KERNEL_TARBALL_SHA256"],"baseline_kernel_artifact":int(os.environ["BASE_KERNEL_ARTIFACT"]),"baseline_archive_sha256":os.environ["BASE_KERNEL_ARCHIVE_SHA256"],"baseline_config_sha256":os.environ["BASE_KERNEL_CONFIG_SHA256"],"baseline_image_sha256":os.environ["BASE_KERNEL_IMAGE_SHA256"],"commit":os.environ["GITHUB_SHA"],"run_id":int(os.environ["GITHUB_RUN_ID"]),"image_sha256":image_hash,"image_bytes":len(image),"config_sha256":config_hash,"config_bytes":len(config),"functional_config_delta":{"CONFIG_CFS_BANDWIDTH":["n","y"],"CONFIG_GROUP_SCHED_BANDWIDTH":[None,"y"]},"embedded_config_matches":True,"runtime_preflight":"NOT_RUN","l2_replacement":False}
           raw=(json.dumps(provenance,sort_keys=True,separators=(",",":"))+"\n").encode()
           write_once("provenance.json",raw)
           (receipts/"provenance.json").write_bytes(raw)
@@ -491,7 +514,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-l1-kernel-r3
+          name: linux-arm64-l1-kernel-r4
           path: ${{ runner.temp }}/l1-kernel-artifact/
           include-hidden-files: true
           if-no-files-found: error
@@ -500,7 +523,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-l1-kernel-r3-receipts
+          name: linux-arm64-l1-kernel-r4-receipts
           path: ${{ runner.temp }}/l1-kernel-receipts/
           if-no-files-found: warn
           retention-days: 7
