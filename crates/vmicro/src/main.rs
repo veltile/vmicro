@@ -6723,14 +6723,15 @@ mod tests {
     fn probe_timeout_once_then_succeed_is_accepted() {
         let helper = fake_probe_helper(
             "timeout-once",
-            "c=\"$(dirname \"$0\")/warmup.count\"\nif [ -f \"$c\" ]; then\n  printf '%s\\n' '{\"schema_version\":1,\"owner_generation\":true,\"process_identity\":true,\"disk_id\":true,\"intent\":true}'\nelse\n  : > \"$c\"\n  sleep 30\nfi",
+            "c=\"${0%/*}/warmup.count\"\nif [ -f \"$c\" ]; then\n  printf '%s\\n' '{\"schema_version\":1,\"owner_generation\":true,\"process_identity\":true,\"disk_id\":true,\"intent\":true}'\nelse\n  : > \"$c\"\n  exec sleep 30\nfi",
         );
         let outcome = probe_helper_capabilities_bounded(
             &helper,
-            3,
-            std::time::Duration::from_millis(250),
+            HELPER_PROBE_ATTEMPTS,
+            HELPER_PROBE_DEADLINE,
             std::time::Duration::from_millis(20),
         );
+        assert!(helper.parent().unwrap().join("warmup.count").is_file());
         assert_eq!(
             outcome.capabilities,
             serde_json::json!({
