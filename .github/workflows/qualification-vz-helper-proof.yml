@@ -1,0 +1,329 @@
+name: Qualification VZ helper build proof
+
+on:
+  push:
+    branches: [ci/qualification-vz-helper-proof]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  helper-build:
+    name: Native arm64 helper build and local signature only
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      VMICRO_SHA: d59865d5d9645cf78f8bbb7bec225066a8b408f6
+      VMICRO_TREE: 90319e409ab89005760c2b52b3f3e9535ac08da1
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      GUEST_RUN: '51858536192'
+      GUEST_JOB: '160327820680'
+      GUEST_ARTIFACT: '17876093557'
+      GUEST_ZIP_SHA256: 89bd2c5016e5fbb56e82e78ff4d9aa8796e91a4b29db92cc7b40a000f35c723a
+      GUEST_MANIFEST_SHA256: 52261b594a74ba7922ac99352683c65cbeac8fa5364dec9e3342807c47b1446b
+      GUEST_KERNEL_SHA256: 53a3e6a71ed2d5f8d8b76b0d293524ee3c22828d9afdbe0651fabb9e221b0b8f
+      GUEST_ROOTFS_SHA256: 5f348976b75c7432614c7ec12632081599c23328039ff2460f3191461a71726d
+      GUEST_BUNDLE_SHA256: 97787fd0e4535776c5fe9785c4c56f77af02eeb64744f9aa0602ed24bb9770ed
+    steps:
+      - name: Require exact branch and native host
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = veltile/vmicro
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/ci/qualification-vz-helper-proof
+          test "$GITHUB_REF_TYPE" = branch
+          test "$GITHUB_WORKFLOW_REF" = 'veltile/vmicro/.github/workflows/qualification-vz-helper-proof.yml@refs/heads/ci/qualification-vz-helper-proof'
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -s):$(uname -m)" = Darwin:arm64
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-source
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require workflow-only child of reviewed engine
+        run: |
+          set -euo pipefail
+          cd workflow-source
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $VMICRO_SHA"
+          test "$(git rev-parse 'HEAD^1^{tree}')" = "$VMICRO_TREE"
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qualification-vz-helper-proof.yml')"
+          test -z "$(git status --porcelain --untracked-files=all --ignored=matching)"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: veltile/vmicro
+          ref: ${{ env.VMICRO_SHA }}
+          path: reviewed/vmicro
+          persist-credentials: false
+      - name: Verify source and selected installed Xcode
+        run: |
+          set -euo pipefail
+          test "$(git -C reviewed/vmicro rev-parse HEAD)" = "$VMICRO_SHA"
+          test "$(git -C reviewed/vmicro rev-parse 'HEAD^{tree}')" = "$VMICRO_TREE"
+          test -z "$(git -C reviewed/vmicro status --porcelain --untracked-files=all --ignored=matching)"
+          mkdir -m 700 "$RUNNER_TEMP/vz-helper-proof"
+          out="$RUNNER_TEMP/vz-helper-proof"
+          (
+            cd reviewed/vmicro
+            printf '%s\n' \
+              '6ab92a3bfed38f1fdedfbccc496ecef0f206a1378b7812828b009f06cc7a4ca5  scripts/prepare-vz-helper.sh' \
+              'e4890a8abdc994dade8d0ce53e1aa329c18f439b83fa5ed5af8053c6e7e0066f  scripts/check-vz-helper.sh' \
+              '99ca979cbc62cd402743996155c5dfb8bf2b6c563dd429ee55a2fe5b9bb144d6  helpers/vz-micro/Package.swift' \
+              'd1c62865c0c3f5ffb388889d76ad2077ac88bb48bf9a48c4b91b1469acd47fa9  helpers/vz-micro/vz-micro.entitlements' \
+              '1e516423f8352f8005ca2dda412938901fbd5e991caea1867aebfb6c73c33202  guest/micro/kernel-inputs.json' \
+              | tee "$out/source-pins.sha256" | shasum -a 256 -c --strict
+          )
+          test -d "$DEVELOPER_DIR"
+          /usr/bin/xcodebuild -version | tee "$out/xcode.txt"
+          grep -Fx 'Xcode 16.4' "$out/xcode.txt"
+          grep -Fx 'Build version 16F6' "$out/xcode.txt"
+          /usr/bin/xcrun --sdk macosx --show-sdk-version | tee "$out/sdk.txt"
+          grep -Fx '15.5' "$out/sdk.txt"
+          /usr/bin/xcrun swift --version | tee "$out/swift.txt"
+      - name: Verify exact existing official guest artifact without extracting an image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/vz-helper-proof"
+          guest="$RUNNER_TEMP/vz-helper-reviewed-guest.zip"
+          test ! -e "$guest"
+          test ! -L "$guest"
+          gh api "repos/veltile/vmicro/actions/runs/$GUEST_RUN" > "$out/guest-run.json"
+          gh api "repos/veltile/vmicro/actions/jobs/$GUEST_JOB" > "$out/guest-job.json"
+          gh api "repos/veltile/vmicro/actions/artifacts/$GUEST_ARTIFACT" > "$out/guest-artifact.json"
+          gh api "repos/veltile/vmicro/actions/artifacts/$GUEST_ARTIFACT/zip" > "$guest"
+          chmod 400 "$guest"
+          python3 -I -B - "$out" "$guest" <<'PY'
+          import hashlib, json, os, pathlib, stat, struct, sys, zipfile
+          out, guest = map(pathlib.Path, sys.argv[1:])
+          e = os.environ
+          def require(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+          def doc(path):
+              def unique(rows):
+                  result = {}
+                  for k, v in rows:
+                      require(k not in result, "duplicate metadata field")
+                      result[k] = v
+                  return result
+              require(path.stat().st_size < 4 << 20, "metadata too large")
+              return json.loads(path.read_bytes(), object_pairs_hook=unique)
+          def matches(obj, values, reason):
+              require(all(type(obj.get(k)) is type(v) and obj.get(k) == v for k, v in values.items()), reason)
+          run, job, artifact = (doc(out / name) for name in ("guest-run.json", "guest-job.json", "guest-artifact.json"))
+          run_id, job_id, artifact_id = (int(e[k]) for k in ("GUEST_RUN", "GUEST_JOB", "GUEST_ARTIFACT"))
+          matches(run, {"id": run_id, "workflow_id": 451468169, "name": "guest-image", "status": "completed",
+                        "conclusion": "success", "event": "workflow_dispatch", "head_branch": "qualification/20261225",
+                        "head_sha": e["VMICRO_SHA"]}, "official guest workflow provenance")
+          for k in ("repository", "head_repository"):
+              matches(run[k], {"id": 1494298072, "full_name": "veltile/vmicro"}, "official repository")
+          matches(job, {"id": job_id, "run_id": run_id, "status": "completed", "conclusion": "success"}, "official guest job")
+          steps = {s["name"]: s for s in job["steps"]}
+          for name in ("Require exact reviewed workflow source", "Build static vmagent (both arches)",
+                       "Download and verify exact reviewed kernel artifacts", "Build guest images",
+                       "Run actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f"):
+              matches(steps[name], {"status": "completed", "conclusion": "success"}, "official guest step")
+          matches(artifact, {"id": artifact_id, "name": "micro-guest-images-qualification", "expired": False,
+                             "size_in_bytes": 40923786, "digest": "sha256:" + e["GUEST_ZIP_SHA256"]}, "official artifact pin")
+          matches(artifact["workflow_run"], {"id": run_id, "repository_id": 1494298072, "head_repository_id": 1494298072,
+                                             "head_branch": "qualification/20261225", "head_sha": e["VMICRO_SHA"]}, "artifact producer")
+          def digest(path):
+              h = hashlib.sha256()
+              with path.open("rb") as stream:
+                  while block := stream.read(1 << 20):
+                      h.update(block)
+              return h.hexdigest()
+          require(stat.S_ISREG(guest.lstat().st_mode) and guest.stat().st_nlink == 1
+                  and guest.stat().st_size == 40923786 and digest(guest) == e["GUEST_ZIP_SHA256"], "official raw ZIP")
+          pins = doc(pathlib.Path("reviewed/vmicro/guest/micro/kernel-inputs.json"))["artifacts"]
+          expected = {f"out-{arch}/{name}" for arch in ("arm64", "x86_64") for name in ("manifest", "vmlinux", "rootfs.ext4")}
+          with zipfile.ZipFile(guest) as archive:
+              rows = archive.infolist()
+              require(len(rows) == 6 and set(archive.namelist()) == expected, "official ZIP member inventory")
+              for row in rows:
+                  require(row.filename == row.orig_filename and row.create_system == 3 and
+                          stat.S_ISREG(row.external_attr >> 16) and not row.flag_bits & 1, "official ordinary member")
+                  arch, name = row.filename.split("/")
+                  size = {"vmlinux": pins[arch.removeprefix("out-")]["image_size"], "rootfs.ext4": 512 << 20}.get(name)
+                  require(row.file_size == size if size is not None else 0 < row.file_size <= 8192, "official member size")
+              raw = archive.read("out-arm64/manifest")
+              require(hashlib.sha256(raw).hexdigest() == e["GUEST_MANIFEST_SHA256"], "exact official manifest")
+              base = "/home/runner/work/vmicro/vmicro/out-arm64/"
+              fields = [line.split("=", 1) for line in raw.decode("ascii").splitlines()]
+              require(len(fields) == 6 and dict(fields) == {
+                  "KERNEL": base + "vmlinux", "ROOTFS": base + "rootfs.ext4",
+                  "CMDLINE": "console=ttyS0 quiet ip=off init=/vmagent", "ARCH": "arm64",
+                  "SHA256_KERNEL": e["GUEST_KERNEL_SHA256"], "SHA256_ROOTFS": e["GUEST_ROOTFS_SHA256"],
+              }, "official manifest binding")
+              require(pins["arm64"]["image_sha256"] == e["GUEST_KERNEL_SHA256"], "source kernel pin")
+              bundle = hashlib.sha256(b"vmicro-image-v1")
+              for name, key in (("vmlinux", "GUEST_KERNEL_SHA256"), ("rootfs.ext4", "GUEST_ROOTFS_SHA256")):
+                  info = archive.getinfo("out-arm64/" + name)
+                  bundle.update(struct.pack("<Q", info.file_size))
+                  h, count = hashlib.sha256(), 0
+                  with archive.open(info) as stream:
+                      while block := stream.read(1 << 20):
+                          count += len(block)
+                          require(count <= info.file_size, "official expansion bound")
+                          h.update(block)
+                          bundle.update(block)
+                  require(count == info.file_size and h.hexdigest() == e[key], "official raw ARM64 member")
+              require(bundle.hexdigest() == e["GUEST_BUNDLE_SHA256"], "official ARM64 bundle")
+          require(digest(guest) == e["GUEST_ZIP_SHA256"], "official ZIP changed")
+          (out / "manifest-arm64").write_bytes(raw)
+          (out / "guest-image-proof.json").write_text(json.dumps({
+              "run": run_id, "job": job_id, "artifact": artifact_id, "source": e["VMICRO_SHA"],
+              "archive_sha256": e["GUEST_ZIP_SHA256"], "manifest_sha256": e["GUEST_MANIFEST_SHA256"],
+              "kernel_sha256": e["GUEST_KERNEL_SHA256"], "rootfs_sha256": e["GUEST_ROOTFS_SHA256"],
+              "image_digest": "sha256:" + e["GUEST_BUNDLE_SHA256"], "artifact_qualification_only": True,
+              "runtime_binding": "NOT_RUN", "raw_members_streamed": True
+          }, indent=2, sort_keys=True) + "\n")
+          PY
+      - name: Build exact native Swift helper without external packages
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/vz-helper-proof"
+          pkg="$GITHUB_WORKSPACE/reviewed/vmicro/helpers/vz-micro"
+          scratch="$RUNNER_TEMP/vz-helper-swift-build"
+          stage="$RUNNER_TEMP/vz-helper-strip-stage"
+          mkdir -m 700 "$stage"
+          /usr/bin/xcrun swift package --package-path "$pkg" --scratch-path "$scratch" dump-package > "$out/package.json"
+          python3 -I -B - "$out/package.json" <<'PY'
+          import json, sys
+          package = json.load(open(sys.argv[1]))
+          if package.get("name") != "vz-micro" or package.get("dependencies") != []:
+              raise SystemExit("unexpected external Swift package input")
+          PY
+          (
+            set -x
+            /usr/bin/xcrun swift build --package-path "$pkg" --scratch-path "$scratch" --configuration release --product vz-micro --disable-automatic-resolution
+          ) 2>&1 | tee "$out/swift-build.log"
+          bin_dir=$(/usr/bin/xcrun swift build --package-path "$pkg" --scratch-path "$scratch" --configuration release --product vz-micro --disable-automatic-resolution --show-bin-path)
+          built="$bin_dir/vz-micro"
+          test -f "$built"
+          test ! -L "$built"
+          test -x "$built"
+          case "$(cd -P "$bin_dir" && pwd -P)" in
+            "$(cd -P "$scratch" && pwd -P)"/*) ;;
+            *) exit 2 ;;
+          esac
+          cp "$built" "$stage/vz-micro-input"
+          shasum -a 256 "$built" "$stage/vz-micro-input" > "$out/pre-strip.sha256"
+          test "$(shasum -a 256 "$built" | awk '{print $1}')" = "$(shasum -a 256 "$stage/vz-micro-input" | awk '{print $1}')"
+          (
+            set -x
+            /usr/bin/strip -x "$stage/vz-micro-input"
+          ) 2>&1 | tee "$out/strip.log"
+          shasum -a 256 "$stage/vz-micro-input" > "$out/post-strip.sha256"
+          (
+            set -x
+            reviewed/vmicro/scripts/prepare-vz-helper.sh "$stage/vz-micro-input" "$out/vz-micro"
+            reviewed/vmicro/scripts/check-vz-helper.sh "$out/vz-micro"
+          ) 2>&1 | tee "$out/signing.log"
+          shasum -a 256 "$stage/vz-micro-input" | cmp - "$out/post-strip.sha256"
+          /usr/bin/codesign --verify --strict --verbose=2 -- "$out/vz-micro" > "$out/codesign-verify.log" 2>&1
+          /usr/bin/codesign -d --verbose=4 -- "$out/vz-micro" > "$out/codesign-details.log" 2>&1
+          /usr/bin/codesign -d --entitlements :- -- "$out/vz-micro" > "$out/embedded-entitlements.plist" 2> "$out/entitlements.log"
+          /usr/bin/file "$out/vz-micro" > "$out/mach-o.log"
+          /usr/bin/otool -hv "$out/vz-micro" >> "$out/mach-o.log"
+      - name: Verify signature scope, source, and exact proof inventory
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/vz-helper-proof"
+          test "$(git -C reviewed/vmicro rev-parse HEAD)" = "$VMICRO_SHA"
+          test "$(git -C reviewed/vmicro rev-parse 'HEAD^{tree}')" = "$VMICRO_TREE"
+          test -z "$(git -C reviewed/vmicro status --porcelain --untracked-files=all --ignored=matching)"
+          git -C reviewed/vmicro archive --format=tar.gz HEAD > "$out/vmicro-source.tar.gz"
+          python3 -I -B - "$out" <<'PY'
+          import hashlib, json, os, pathlib, plistlib, stat, struct, sys, tarfile
+          out = pathlib.Path(sys.argv[1])
+          e = os.environ
+          def require(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+          def sha(path):
+              h = hashlib.sha256()
+              with path.open("rb") as stream:
+                  while block := stream.read(1 << 20):
+                      h.update(block)
+              return h.hexdigest()
+          binary = out / "vz-micro"
+          st = binary.lstat()
+          require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o700
+                  and 0 < st.st_size < 128 << 20, "helper must be a private ordinary executable")
+          raw = binary.read_bytes()
+          require(raw[:8] == b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
+                  and struct.unpack_from("<I", raw, 12)[0] == 2, "helper is not thin ARM64 Mach-O MH_EXECUTE")
+          ncmds, cmd_size = struct.unpack_from("<II", raw, 16)
+          require(0 < ncmds < 2048 and 32 + cmd_size <= len(raw), "Mach-O load command bound")
+          offset, signatures = 32, []
+          for _ in range(ncmds):
+              require(offset + 8 <= 32 + cmd_size, "truncated Mach-O load command")
+              cmd, size = struct.unpack_from("<II", raw, offset)
+              require(size >= 8 and offset + size <= 32 + cmd_size, "Mach-O load command size")
+              if cmd == 0x1d:
+                  require(size == 16, "Mach-O code signature command")
+                  signatures.append(struct.unpack_from("<II", raw, offset + 8))
+              offset += size
+          require(offset == 32 + cmd_size and len(signatures) == 1, "Mach-O signature command inventory")
+          sig_off, sig_size = signatures[0]
+          require(sig_off >= offset and sig_size > 0 and sig_off + sig_size <= len(raw), "Mach-O code signature bounds")
+          required = {"com.apple.security.virtualization": True}
+          plist = plistlib.loads((out / "embedded-entitlements.plist").read_bytes())
+          source_plist = plistlib.loads(pathlib.Path("reviewed/vmicro/helpers/vz-micro/vz-micro.entitlements").read_bytes())
+          require(plist == required and source_plist == required and type(plist["com.apple.security.virtualization"]) is bool,
+                  "embedded entitlement must be exact singleton boolean virtualization=true")
+          details = (out / "codesign-details.log").read_text().splitlines()
+          require("Signature=adhoc" in details and not any(x.startswith("Authority=") for x in details),
+                  "helper is not an ad hoc development signature")
+          with tarfile.open(out / "vmicro-source.tar.gz", "r:gz") as source:
+              source.getmembers()
+              require(source.pax_headers.get("comment") == e["VMICRO_SHA"], "exact Git source archive")
+          pre = (out / "pre-strip.sha256").read_text().splitlines()
+          post = (out / "post-strip.sha256").read_text().splitlines()
+          require(len(pre) == 2 and pre[0].split()[0] == pre[1].split()[0] and len(post) == 1, "strip source byte proof")
+          proof = {
+              "schema": "veltile.dev/vz-helper-build-proof/v1", "qualification_only": True,
+              "native_host": "macOS arm64", "helper_target": "aarch64-apple-darwin", "source_commit": e["VMICRO_SHA"],
+              "source_tree": e["VMICRO_TREE"], "source_archive_sha256": sha(out / "vmicro-source.tar.gz"),
+              "workflow_commit": e["GITHUB_SHA"], "workflow_run_id": e["GITHUB_RUN_ID"],
+              "workflow_run_attempt": e["GITHUB_RUN_ATTEMPT"], "workflow_ref": e["GITHUB_WORKFLOW_REF"],
+              "workflow_sha256": sha(pathlib.Path("workflow-source/.github/workflows/qualification-vz-helper-proof.yml")),
+              "xcode": (out / "xcode.txt").read_text(), "sdk": (out / "sdk.txt").read_text(), "swift": (out / "swift.txt").read_text(),
+              "pre_strip_sha256": pre[0].split()[0], "post_strip_sha256": post[0].split()[0],
+              "helper_sha256": sha(binary), "local_signature": "strictly-verified-ad-hoc",
+              "entitlements": plist, "guest_image_proof_sha256": sha(out / "guest-image-proof.json"),
+              "guest_manifest_sha256": e["GUEST_MANIFEST_SHA256"], "guest_image_runtime_binding": "NOT_RUN",
+              "provider_execution": "NOT_RUN", "distribution_signed": False, "notarized": False, "installed": False,
+          }
+          (out / "BUILD-PROOF.json").write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n")
+          expected = {"BUILD-PROOF.json", "vz-micro", "vmicro-source.tar.gz", "source-pins.sha256",
+                      "xcode.txt", "sdk.txt", "swift.txt", "guest-run.json", "guest-job.json", "guest-artifact.json",
+                      "manifest-arm64", "guest-image-proof.json", "package.json", "swift-build.log",
+                      "pre-strip.sha256", "post-strip.sha256", "strip.log", "signing.log",
+                      "codesign-verify.log", "codesign-details.log", "embedded-entitlements.plist", "entitlements.log", "mach-o.log"}
+          require({p.name for p in out.iterdir()} == expected, "unexpected proof payload")
+          members = sorted(out.iterdir())
+          require(all(stat.S_ISREG(p.lstat().st_mode) and p.lstat().st_nlink == 1 for p in members), "nonordinary proof payload")
+          (out / "SHA256SUMS").write_text("".join(sha(p) + "  " + p.name + "\n" for p in members))
+          PY
+          (cd "$out" && shasum -a 256 -c --strict SHA256SUMS)
+      - name: Upload build-only local signature proof
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: veltile-vz-helper-proof-d59865d5
+          path: ${{ runner.temp }}/vz-helper-proof/
+          if-no-files-found: error
+          retention-days: 14
