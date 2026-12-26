@@ -17,7 +17,7 @@ const WAIT_SCHEMA: &str = "veltile.dev/firecracker-uncertain-child-wait/v1";
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum UncertainReason {
+pub enum UncertainReason {
     CommitPublication,
     ReadyObservation,
 }
@@ -45,7 +45,7 @@ struct WaitRecord<'a> {
 /// Only an already held launch intent and directly owned child can form this
 /// diagnostic expectation. It grants no positive lifecycle transition.
 #[derive(Debug)]
-pub(crate) struct UncertainLaunch {
+pub struct UncertainLaunch {
     record: Record,
 }
 impl PublishedIntent<'_> {

@@ -58,7 +58,7 @@ use spawn_lock::CidGuard;
     reason = "Private Linux Spawn guard at the binary entry point"
 )]
 pub(super) use spawn_lock::LifecycleGuard;
-pub(super) use uncertain::{UncertainLaunch, UncertainReason};
+pub use uncertain::{UncertainLaunch, UncertainReason};
 
 const INTENT_SCHEMA: &str = "veltile.dev/firecracker-launch-intent/v1";
 const COMMIT_SCHEMA: &str = "veltile.dev/firecracker-launch-commit/v1";

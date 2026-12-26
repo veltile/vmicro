@@ -47,7 +47,7 @@ pub(super) struct FileSeal {
     pub(super) birth_nanos: u32,
 }
 impl FileSeal {
-    fn valid(self) -> bool {
+    const fn valid(self) -> bool {
         self.device != 0
             && self.inode != 0
             && self.mount != 0
@@ -64,7 +64,7 @@ struct ProcessSeal {
     pidfd_inode: u64,
 }
 impl ProcessSeal {
-    fn valid(self) -> bool {
+    const fn valid(self) -> bool {
         self.pid >= 2 && self.birth > 0 && self.pidfd_device > 0 && self.pidfd_inode > 0
     }
 }
@@ -323,10 +323,10 @@ impl Record {
             })
     }
 
-    pub(super) fn manifest_sha256(&self) -> Digest {
+    pub(super) const fn manifest_sha256(&self) -> Digest {
         self.target.binding.manifest_sha256
     }
-    pub(super) fn ready_identity(&self) -> (Digest, Digest, Digest) {
+    pub(super) const fn ready_identity(&self) -> (Digest, Digest, Digest) {
         (self.dispatch_id, self.event_sha256, self.challenge)
     }
 
@@ -358,8 +358,10 @@ impl Record {
         journal: &[u8],
         tip: &anchor::Tip,
     ) -> io::Result<()> {
-        if tip.index != self.journal_index
-            || tip.journal_sha256 != self.journal_sha256
+        if tip.index != self.journal_index {
+            return Err(refused());
+        }
+        if tip.journal_sha256 != self.journal_sha256
             || tip.frame_sha256 != self.ledger_tip_sha256
             || tip.anchor_sha256 != self.anchor_sha256
         {

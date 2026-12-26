@@ -130,6 +130,17 @@ fn config_path_from_env() -> PathBuf {
     )
 }
 
+/// Private Linux entry dispatch precedes generic CLI parsing and version
+/// output. No path or operand can authorize either entry.
+#[cfg(target_os = "linux")]
+fn internal_linux_entry() -> Option<Result<u8, String>> {
+    match std::env::args_os().nth(1)?.to_str()? {
+        firecracker_supervisor::INTERNAL => Some(Ok(firecracker_supervisor::worker_entry())),
+        host_worker::INTERNAL => Some(host_worker::entry()),
+        _ => None,
+    }
+}
+
 // CLI console contract: this function writes the pinned stderr protocol lines.
 #[allow(clippy::print_stderr)]
 fn resolve_paths(write_log: bool) -> Result<ResolvedPaths, String> {
@@ -463,18 +474,8 @@ fn main() -> ExitCode {
         }
     }
     #[cfg(target_os = "linux")]
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == firecracker_supervisor::INTERNAL)
-    {
-        return ExitCode::from(firecracker_supervisor::worker_entry());
-    }
-    #[cfg(target_os = "linux")]
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == host_worker::INTERNAL)
-    {
-        return ExitCode::from(match host_worker::entry() {
+    if let Some(result) = internal_linux_entry() {
+        return ExitCode::from(match result {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("{error}");

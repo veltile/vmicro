@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn worker_parent_rejects_same_process_socketpair() -> io::Result<()> {
         let (receiver, _sender) = UnixStream::pair()?;
-        assert!(super::super::WorkerParentProof::observe(&receiver).is_err());
+        assert!(WorkerParentProof::observe(&receiver).is_err());
         Ok(())
     }
 

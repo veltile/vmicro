@@ -104,7 +104,7 @@ impl CanonicalWorkerSpec {
         .map(drop)
     }
 
-    pub(super) fn binding(&self) -> &Binding {
+    pub(super) const fn binding(&self) -> &Binding {
         &self.binding
     }
     pub(super) fn scope(&self) -> &Path {

@@ -17,7 +17,7 @@ use spec::CanonicalWorkerSpec;
 use std::path::Path;
 use std::{fs::File, io};
 
-pub(super) const INTERNAL: &str = "__host-worker-v3";
+pub const INTERNAL: &str = "__host-worker-v3";
 
 #[derive(Debug)]
 struct EnrolledTools {
@@ -34,7 +34,7 @@ struct EnrolledTools {
 /// native authorization module may construct it; the current v3 semantic
 /// replay/consume adapter does not yet exist, so there is no constructor.
 #[derive(Debug)]
-pub(super) struct VerifiedDispatch {
+pub struct VerifiedDispatch {
     spec: CanonicalWorkerSpec,
     paths: ResolvedPaths,
     tools: EnrolledTools,
@@ -44,7 +44,7 @@ pub(super) struct VerifiedDispatch {
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct ReadyIdentity {
+pub struct ReadyIdentity {
     dispatch_id: [u8; 32],
     event_sha256: [u8; 32],
     challenge: [u8; 32],
@@ -84,7 +84,7 @@ impl VerifiedDispatch {
         self.spec.check_layout()
     }
 
-    pub(super) fn paths(&self) -> &ResolvedPaths {
+    pub(super) const fn paths(&self) -> &ResolvedPaths {
         &self.paths
     }
     pub(super) fn binding(&self) -> &Binding {
@@ -102,14 +102,14 @@ impl VerifiedDispatch {
     pub(super) fn rootfs(&self) -> &File {
         self.authority.rootfs()
     }
-    pub(super) fn take_ready(&mut self) -> Option<File> {
+    pub(super) const fn take_ready(&mut self) -> Option<File> {
         self.ready.take()
     }
-    pub(super) fn ready_identity(&self) -> &ReadyIdentity {
+    pub(super) const fn ready_identity(&self) -> &ReadyIdentity {
         &self.ready_identity
     }
 
-    pub(super) fn launch_guard<'a, 'b>(
+    pub(super) const fn launch_guard<'a, 'b>(
         &'a self,
         intent: &'a PublishedIntent<'b>,
     ) -> WorkerLaunchGuard<'a, 'b> {
@@ -158,7 +158,7 @@ impl VerifiedDispatch {
 
 /// A launch guard pairs the held immutable intent with the non-clone verified
 /// worker dispatch. There is no positive constructor independent of the worker.
-pub(super) struct WorkerLaunchGuard<'a, 'b> {
+pub struct WorkerLaunchGuard<'a, 'b> {
     dispatch: &'a VerifiedDispatch,
     intent: &'a PublishedIntent<'b>,
 }
@@ -196,6 +196,7 @@ impl DirectLaunchGuard for WorkerLaunchGuard<'_, '_> {
 
 fn authorize(entrance: Entrance) -> Result<VerifiedDispatch, String> {
     entrance.verify().map_err(|error| error.to_string())?;
+    drop(entrance);
     // Keep the positive constructor unavailable until exact independent read-
     // only v3 state replay, durable event/dispatch record reconstruction,
     // installed broker/worker/tool enrollment and challenge/PIDFD-bound
@@ -203,7 +204,7 @@ fn authorize(entrance: Entrance) -> Result<VerifiedDispatch, String> {
     Err("HOLD: native independently anchored dispatch authorization unavailable".into())
 }
 
-pub(super) fn entry() -> Result<u8, String> {
+pub fn entry() -> Result<u8, String> {
     if !cfg!(target_arch = "aarch64")
         || std::env::args_os().count() != 2
         || std::env::vars_os().next().is_some()

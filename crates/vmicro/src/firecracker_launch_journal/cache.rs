@@ -55,7 +55,7 @@ fn output_asset(parent: &File, leaf: &CStr) -> io::Result<File> {
 
 fn hash_asset(
     hash: &mut crate::Sha256State,
-    input: File,
+    input: &File,
     mut output: Option<File>,
 ) -> io::Result<()> {
     let declared = input.metadata()?.len();
@@ -103,15 +103,15 @@ fn digest_assets(directory: &File) -> io::Result<String> {
     let mut hash = crate::Sha256State::new();
     hash.update(b"vmicro-image-v1");
     for name in ASSETS {
-        hash_asset(&mut hash, open_cache_file(directory, name)?, None)?;
+        hash_asset(&mut hash, &open_cache_file(directory, name)?, None)?;
     }
     Ok(format!("sha256:{}", hash.finish_hex()))
 }
 
-fn copy_held_object(inputs: [File; 2], staging: &File, expected: &str) -> io::Result<()> {
+fn copy_held_object(inputs: &[File; 2], staging: &File, expected: &str) -> io::Result<()> {
     let mut hash = crate::Sha256State::new();
     hash.update(b"vmicro-image-v1");
-    for (input, name) in inputs.into_iter().zip(ASSETS) {
+    for (input, name) in inputs.iter().zip(ASSETS) {
         hash_asset(&mut hash, input, Some(output_asset(staging, name)?))?;
     }
     if format!("sha256:{}", hash.finish_hex()) != expected || digest_object(staging)? != expected {
@@ -268,7 +268,7 @@ impl LaunchScope<'_> {
                 let inputs = open_inputs()?;
                 let stage_name = component(&format!("staging-{attempt}"))?;
                 let staged = make_runtime_child(&objects, &stage_name, 0o700)?;
-                copy_held_object(inputs, &staged, expected)?;
+                copy_held_object(&inputs, &staged, expected)?;
                 self.verify_scope()?;
                 verify_runtime_child(&self.root, c"images", &images)?;
                 verify_runtime_child(&images, c"objects", &objects)?;

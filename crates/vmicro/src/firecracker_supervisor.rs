@@ -143,7 +143,12 @@ fn write_input(mut pipe: impl Write + AsRawFd, input: &[u8], deadline: Instant) 
 pub(super) fn worker_entry() -> u8 {
     // The historical argv/stdin supervisor cannot become a privileged
     // dispatch. Only the new fixed inherited broker worker may receive one.
-    eprintln!("HOLD: legacy Firecracker supervisor entry is disabled");
+    let detail = crate::require_reviewed_linux_growth_architecture()
+        .err()
+        .unwrap_or_else(|| "public growth qualification cannot authorize the legacy worker".into());
+    eprintln!(
+        "firecracker_runtime_refused: {detail}; HOLD: legacy Firecracker supervisor entry is disabled"
+    );
     2
 }
 

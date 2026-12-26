@@ -2,7 +2,7 @@ name: Engine Linux ARM64 host worker qualification
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-host-worker-r1]
+    branches: [ci/qualification-linux-arm64-host-worker-r2]
 
 permissions:
   contents: read
@@ -12,14 +12,14 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-host-worker-r1' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-host-worker-r2' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 70
     env:
-      BASE_SHA: a90104d897e0f16ff545f0d97e901924a4b9b1e1
-      PRODUCT_TREE: 412906293c93d3618a9803234ad9ac0a2cafdb7e
+      BASE_SHA: 41a9db84f2237e4b962dabbd9a5e62cec815c9f3
+      PRODUCT_TREE: 7e9b8137b8f8862250c6b610b5cd34442d540698
       TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
       RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
       LC_ALL: C
@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: |
           test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = \
-            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-host-worker-r1:1"
+            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-host-worker-r2:1"
           python3 -I -c 'import json, os; event=json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")); assert event["created"] is True and event["deleted"] is False and event["forced"] is False; assert event["before"] == "0"*40 and event["after"] == os.environ["GITHUB_SHA"] and event["ref"] == os.environ["GITHUB_REF"] and event["repository"]["id"] == 1494298072 and event["repository"]["full_name"] == "veltile/vmicro"'
           test "$(uname -s):$(uname -m)" = Linux:aarch64
           test "$(id -u)" -ne 0
@@ -125,7 +125,8 @@ jobs:
           capture inventory 2m python3 -I scripts/check-test-inventory.py tests/inventory.txt < "$logs/test.txt"
           capture target-counts 2m python3 -I -c 'import json, pathlib, runpy, sys; p=runpy.run_path("scripts/check-test-inventory.py"); blocks, errors=p["parse_log"](pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")); print(json.dumps({"counts": blocks, "parse_errors":errors}, sort_keys=True, indent=2)); sys.exit(bool(errors))' "$logs/test.txt"
           # Exact prior native GNU R4 run 51995084554: 561 outcomes, 22 targets.
-          # Requalify all prior outcomes plus exact worker fixtures; no real provider or permit.
+          # R1 ran 578/580 including all 19 new outcomes; legacy refusal diagnostics and strict lint failed.
+          # Requalify every outcome; no real provider or permit.
           capture host-worker-regressions 2m python3 -I -c '
           import collections, hashlib, pathlib, re, runpy, sys
           p=runpy.run_path("scripts/check-test-inventory.py")
@@ -208,7 +209,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-host-worker-r1
+          name: linux-arm64-host-worker-r2
           path: ${{ runner.temp }}/native-proof
           if-no-files-found: warn
           retention-days: 7

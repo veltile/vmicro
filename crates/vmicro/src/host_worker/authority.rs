@@ -103,7 +103,7 @@ struct Seal {
     modified: (i64, i64),
 }
 impl Seal {
-    fn wire(&self) -> wire::FileSeal {
+    const fn wire(&self) -> wire::FileSeal {
         wire::FileSeal {
             device: self.device,
             inode: self.inode,
@@ -315,7 +315,7 @@ pub(super) struct HeldAuthority {
     anchor: NamedHold,
     dispatch: NamedHold,
     consumed: NamedHold,
-    boot: String,
+    boot_id: String,
     installation: [u8; 16],
     deadline_ms: u64,
     prefix: anchor::Tip,
@@ -331,7 +331,7 @@ impl HeldAuthority {
     // must never construct this value.
     fn verify_record(&self) -> io::Result<wire::Record> {
         self.parent.verify(&self.stream)?;
-        if boot_id()? != self.boot || boottime_ms()? >= self.deadline_ms {
+        if boot_id()? != self.boot_id || boottime_ms()? >= self.deadline_ms {
             return Err(hold());
         }
         for held in [
@@ -363,7 +363,7 @@ impl HeldAuthority {
         record.verify_anchored_last_event(&journal, &self.prefix)?;
         let source = record.worker_spec()?;
         if record.installation != self.installation
-            || record.boot_id != self.boot
+            || record.boot_id != self.boot_id
             || record.deadline_ms != self.deadline_ms
             || source.scope() != self.scope.path
             || source.engine() != self.engine.path
@@ -403,7 +403,7 @@ impl HeldAuthority {
             }
         }
         self.parent.verify(&self.stream)?;
-        if boot_id()? != self.boot || boottime_ms()? >= self.deadline_ms {
+        if boot_id()? != self.boot_id || boottime_ms()? >= self.deadline_ms {
             return Err(hold());
         }
         Ok(record)
@@ -430,10 +430,10 @@ impl HeldAuthority {
     pub(super) fn engine(&self) -> &Path {
         &self.engine.path
     }
-    pub(super) fn kernel(&self) -> &File {
+    pub(super) const fn kernel(&self) -> &File {
         &self.kernel.file
     }
-    pub(super) fn rootfs(&self) -> &File {
+    pub(super) const fn rootfs(&self) -> &File {
         &self.rootfs.file
     }
 }
