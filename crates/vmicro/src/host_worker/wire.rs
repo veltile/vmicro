@@ -252,6 +252,8 @@ struct ProviderPending<'a> {
     catalog_sha256: Digest,
     tool_sha256: [Digest; 3],
     tool_seals: [FileSeal; 3],
+    jailer_log_seal: FileSeal,
+    jailer_log_audit_seal: FileSeal,
 }
 
 pub(super) struct PendingProviderInput<'a> {
@@ -260,19 +262,14 @@ pub(super) struct PendingProviderInput<'a> {
     pub cid: u32,
     pub intent_sha256: &'a str,
     pub child: crate::firecracker::PendingChildSeal,
-    pub cgroup: crate::firecracker::CgroupSeal,
+    pub cgroup: CgroupSeal,
+    pub logs: [FileSeal; 2],
 }
 
 impl Record {
     pub(super) fn parse(bytes: &[u8], now_ms: u64) -> io::Result<Self> {
-        if bytes.is_empty() || bytes.len() > 64 * 1024 {
-            return Err(refused());
-        }
-        let record: Self = serde_json::from_slice(bytes).map_err(io::Error::other)?;
-        if canonical(&record)? != bytes {
-            return Err(refused());
-        }
-        record.validate(now_ms)?;
+        let record = Self::parse_original(bytes)?;
+        record.validate_envelope(Some(now_ms))?;
         Ok(record)
     }
 
@@ -283,6 +280,7 @@ impl Record {
         consumed_sha256: Digest,
     ) -> io::Result<Vec<u8>> {
         let canonical_spec = self.worker_spec()?;
+        self.validate_output_seals(input.logs)?;
         if input.binding != canonical_spec.binding()
             || input.boot != self.boot_id
             || input.cid < 3
@@ -306,7 +304,7 @@ impl Record {
             return Err(refused());
         }
         canonical(&ProviderPending {
-            schema: "veltile.dev/private-worker-provider-pending/v1",
+            schema: "veltile.dev/private-worker-provider-pending/v2",
             stage: "provider_pending",
             installation: self.installation,
             boot_id: &self.boot_id,
@@ -330,7 +328,30 @@ impl Record {
             catalog_sha256: self.catalog_sha256,
             tool_sha256: self.tool_sha256,
             tool_seals: self.tool_seals,
+            jailer_log_seal: input.logs[0],
+            jailer_log_audit_seal: input.logs[1],
         })
+    }
+
+    fn validate_output_seals(&self, pair: [FileSeal; 2]) -> io::Result<()> {
+        let original = [
+            self.engine_seal,
+            self.runtime_parent_seal,
+            self.dispatch_dir_seal,
+        ];
+        if pair[0] == pair[1]
+            || pair.iter().any(|seal| {
+                !seal.valid()
+                    || seal.device != self.engine_seal.device
+                    || seal.mount != self.engine_seal.mount
+                    || original.contains(seal)
+                    || self.seals.contains(seal)
+                    || self.tool_seals.contains(seal)
+            })
+        {
+            return Err(refused());
+        }
+        Ok(())
     }
 
     pub(super) fn require_handshake(&self, hello: &Handshake) -> io::Result<()> {
@@ -354,6 +375,7 @@ impl Record {
 
     pub(super) fn require_admin(&self, admin: &super::authority::admin::Admin) -> io::Result<()> {
         let catalog = &admin.catalog;
+        let expected_scope_key = &catalog.scope_key;
         let policy = &admin.document.policy;
         let key = &self.target.binding.key;
         let scope = &self.target.binding.scope;
@@ -373,7 +395,7 @@ impl Record {
         if key.uid != catalog.uid
             || key.owner != catalog.owner
             || key.machine != catalog.machine
-            || self.root_scope_key != catalog.scope_key
+            || &self.root_scope_key != expected_scope_key
             || self.runtime_id != catalog.runtime_id
             || self.target.binding.manifest_sha256 != catalog.manifest_sha256
             || self.target.binding.image_sha256 != catalog.image_sha256
@@ -449,9 +471,6 @@ impl Record {
         }
         record.validate_shape(None)?;
         Ok(record)
-    }
-    fn validate(&self, now_ms: u64) -> io::Result<()> {
-        self.validate_shape(Some(now_ms))
     }
     fn validate_shape(&self, now_ms: Option<u64>) -> io::Result<()> {
         self.validate_envelope(now_ms)?;
@@ -965,8 +984,8 @@ mod tests {
                 mount: 60,
             },
             provider_limits: super::ProviderLimits {
-                cpu_quota_micros: 200000,
-                cpu_period_micros: 100000,
+                cpu_quota_micros: 200_000,
+                cpu_period_micros: 100_000,
                 memory_max_bytes: 512 << 20,
                 memory_high_bytes: 512 << 20,
                 memory_swap_max_bytes: 0,
@@ -1000,6 +1019,57 @@ mod tests {
         };
         record.worker_target_sha256 = hash(&canonical(&record.worker_target).unwrap());
         (record, journal, anchor)
+    }
+
+    #[test]
+    fn provider_pending_v2_binds_distinct_original_log_and_audit_incarnations() {
+        let (record, _, _) = fixture();
+        let spec = record.worker_spec().unwrap();
+        let child = crate::firecracker::PendingChildSeal {
+            pid: 102,
+            birth: 3,
+            pidfs_device: 1,
+            pidfs_inode: 42,
+        };
+        let sha = "a".repeat(64);
+        let outputs = [seal(65), seal(66)];
+        let encode = |logs| {
+            record.pending_provider(
+                super::PendingProviderInput {
+                    binding: spec.binding(),
+                    boot: &record.boot_id,
+                    cid: 3,
+                    intent_sha256: &sha,
+                    child,
+                    cgroup: record.provider_cgroup_seal,
+                    logs,
+                },
+                [1; 32],
+                [2; 32],
+            )
+        };
+        let raw = encode(outputs).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            value["schema"],
+            "veltile.dev/private-worker-provider-pending/v2"
+        );
+        assert_eq!(
+            value["jailer_log_seal"],
+            serde_json::to_value(outputs[0]).unwrap()
+        );
+        assert_eq!(
+            value["jailer_log_audit_seal"],
+            serde_json::to_value(outputs[1]).unwrap()
+        );
+        assert!(encode([outputs[0], outputs[0]]).is_err());
+        assert!(encode([record.engine_seal, outputs[1]]).is_err());
+        let mut foreign = outputs[1];
+        foreign.mount += 1;
+        assert!(encode([outputs[0], foreign]).is_err());
+        let mut substitute = outputs[1];
+        substitute.birth_nanos += 1;
+        assert_ne!(encode([outputs[0], substitute]).unwrap(), raw);
     }
 
     #[test]

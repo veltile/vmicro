@@ -127,7 +127,7 @@ fn collect_rights(msg: &libc::msghdr, control: &Control) -> io::Result<Vec<Owned
         let pos = cmsg as usize;
         if pos < base
             || pos
-                .checked_add(std::mem::size_of::<libc::cmsghdr>())
+                .checked_add(size_of::<libc::cmsghdr>())
                 .ok_or_else(hold)?
                 > end
         {
@@ -143,19 +143,9 @@ fn collect_rights(msg: &libc::msghdr, control: &Control) -> io::Result<Vec<Owned
         if header.cmsg_level == libc::SOL_SOCKET && header.cmsg_type == libc::SCM_RIGHTS {
             groups += 1;
             let data_len = size - minimum;
-            let count = data_len / std::mem::size_of::<RawFd>();
-            invalid |= !data_len.is_multiple_of(std::mem::size_of::<RawFd>());
-            // SAFETY: CMSG_DATA points at exact validated descriptor payload.
-            let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<RawFd>();
-            for index in 0..count {
-                let raw = unsafe { std::ptr::read_unaligned(data.add(index)) };
-                if raw < 0 {
-                    invalid = true;
-                    continue;
-                }
-                // SAFETY: delivered SCM_RIGHTS owns a new process fd.
-                files.push(unsafe { OwnedFd::from_raw_fd(raw) });
-            }
+            let count = data_len / size_of::<RawFd>();
+            invalid |= !data_len.is_multiple_of(size_of::<RawFd>());
+            invalid |= !adopt_descriptors(cmsg, count, &mut files);
         } else {
             invalid = true;
         }
@@ -170,6 +160,21 @@ fn collect_rights(msg: &libc::msghdr, control: &Control) -> io::Result<Vec<Owned
     }
     verify_rights(&files)?;
     Ok(files)
+}
+// cmsg payload has already been bounded and is kernel-delivered SCM_RIGHTS.
+fn adopt_descriptors(cmsg: *mut libc::cmsghdr, count: usize, files: &mut Vec<OwnedFd>) -> bool {
+    let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<RawFd>();
+    let mut valid = true;
+    for index in 0..count {
+        let raw = unsafe { std::ptr::read_unaligned(data.add(index)) };
+        if raw < 0 {
+            valid = false;
+            continue;
+        }
+        // SAFETY: delivered SCM_RIGHTS owns a new process fd.
+        files.push(unsafe { OwnedFd::from_raw_fd(raw) });
+    }
+    valid
 }
 fn verify_rights(files: &[OwnedFd]) -> io::Result<()> {
     for file in files {
@@ -206,9 +211,7 @@ pub(in crate::host_worker) fn envelope(
     msg.msg_iovlen = 1;
     msg.msg_control = control.0.as_mut_ptr().cast();
     let space = unsafe {
-        libc::CMSG_SPACE(
-            u32::try_from(RIGHTS * std::mem::size_of::<RawFd>()).map_err(io::Error::other)?,
-        )
+        libc::CMSG_SPACE(u32::try_from(RIGHTS * size_of::<RawFd>()).map_err(io::Error::other)?)
     };
     msg.msg_controllen = abi(space)?;
     let got = unsafe { libc::recvmsg(stream.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
@@ -251,8 +254,7 @@ mod tests {
         msg.msg_iovlen = 1;
         if count > 0 {
             msg.msg_control = control.0.as_mut_ptr().cast();
-            let bytes =
-                u32::try_from(count * std::mem::size_of::<RawFd>()).map_err(io::Error::other)?;
+            let bytes = u32::try_from(count * size_of::<RawFd>()).map_err(io::Error::other)?;
             msg.msg_controllen = abi(unsafe { libc::CMSG_SPACE(bytes) })?;
             let cmsg = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
             assert!(!cmsg.is_null());

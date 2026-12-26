@@ -11,7 +11,7 @@ pub(in crate::host_worker) struct Budget {
     pub disk_bytes: u64,
 }
 impl Budget {
-    pub fn valid(self) -> bool {
+    pub(super) const fn valid(self) -> bool {
         self.vcpu > 0 && self.memory_mib > 0 && self.disk_bytes > 0
     }
     pub(super) fn add(self, other: Self) -> Decision<Self> {

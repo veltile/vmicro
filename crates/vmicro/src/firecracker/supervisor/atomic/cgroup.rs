@@ -1,8 +1,10 @@
 //! Descriptor-held, administrator-enrolled provider cgroup. This module
 //! observes only the fixed host layout and does not move or launch tasks.
 
+#[path = "cgroup/native.rs"]
 mod native;
 #[cfg(test)]
+#[path = "cgroup/tests.rs"]
 mod tests;
 
 use crate::Sha256State;

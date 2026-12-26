@@ -192,6 +192,7 @@ impl DirectLaunchGuard for WorkerLaunchGuard<'_, '_> {
         &self,
         child: PendingChildSeal,
         cgroup: CgroupSeal,
+        outputs: [&File; 2],
     ) -> io::Result<()> {
         self.dispatch.verify().map_err(io::Error::other)?;
         if cgroup != self.dispatch.provider_cgroup.seal() {
@@ -201,16 +202,18 @@ impl DirectLaunchGuard for WorkerLaunchGuard<'_, '_> {
         if binding != self.dispatch.binding() {
             return Err(io::Error::other("HOLD: pending provider intent differs"));
         }
-        self.dispatch
-            .authority
-            .persist_pending_provider(wire::PendingProviderInput {
+        self.dispatch.authority.persist_pending_provider(
+            wire::PendingProviderInput {
                 binding,
                 boot,
                 cid,
                 intent_sha256: &intent_sha256,
                 child,
                 cgroup,
-            })
+                logs: self.dispatch.authority.observe_provider_outputs(outputs)?,
+            },
+            outputs,
+        )
     }
     fn verify_effect_scope(&self, state: &Path, jail: &str) -> io::Result<()> {
         self.dispatch.verify().map_err(io::Error::other)?;

@@ -131,7 +131,7 @@ impl ExecPlan {
         executable: &File,
         log: &File,
         audit: &File,
-        args: Vec<String>,
+        arguments: Vec<String>,
     ) -> io::Result<Self> {
         use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
         verify_static_aarch64(executable)?;
@@ -148,7 +148,7 @@ impl ExecPlan {
         {
             return Err(hold("does not have the exact null device"));
         }
-        let argv = args
+        let argv = arguments
             .into_iter()
             .map(CString::new)
             .collect::<Result<Vec<_>, _>>()
@@ -311,13 +311,8 @@ fn clone_gated(
     };
     // SAFETY: clone3 has fork-like COW semantics, no CLONE_VM/FILES.
     // Its child only executes the syscall-only branch above.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_clone3,
-            &raw const args,
-            std::mem::size_of::<CloneArgs>(),
-        )
-    };
+    let result =
+        unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of::<CloneArgs>()) };
     if result < 0 {
         return Err(io::Error::last_os_error().into());
     }

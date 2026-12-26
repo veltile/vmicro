@@ -546,7 +546,8 @@ mod tests {
     #[test]
     fn worker_parent_rejects_same_process_socketpair() -> io::Result<()> {
         let (receiver, _sender) = UnixStream::pair()?;
-        assert!(WorkerParentProof::observe(&receiver).is_err());
+        use crate::firecracker::WorkerParentProof as ReexportedWorkerParentProof;
+        assert!(ReexportedWorkerParentProof::observe(&receiver).is_err());
         Ok(())
     }
 

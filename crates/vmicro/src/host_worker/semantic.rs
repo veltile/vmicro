@@ -9,7 +9,9 @@ mod schema;
 mod tests;
 
 use crate::Sha256State;
-pub(super) use core::{Binding, Budget, Digest, LeaseKey, Provider, ScopeSeal};
+#[cfg(test)]
+pub(super) use core::{Binding, LeaseKey, ScopeSeal};
+pub(super) use core::{Budget, Digest, Provider};
 use ledger::{Ledger, Outcome};
 use schema::Event;
 pub(super) use schema::{Policy, Target};
@@ -163,8 +165,7 @@ pub(super) fn independently_replay(
     let anchored = super::anchor::verify(journal, anchor, expected_policy.installation)?;
     let replayed = replay(journal, expected_policy)?;
     let expected_event = Event::ReserveAndDispatch(target.clone());
-    if replayed.index != anchored.index
-        || replayed.frame_tip != anchored.frame_sha256
+    if (replayed.index, replayed.frame_tip) != (anchored.index, anchored.frame_sha256)
         || replayed.last.as_ref() != Some(&expected_event)
         || hash(&canonical(&expected_event)?) != expected_event_sha256
     {

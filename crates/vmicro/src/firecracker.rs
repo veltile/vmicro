@@ -1283,6 +1283,7 @@ pub(super) trait DirectLaunchGuard {
         &self,
         child: PendingChildSeal,
         cgroup: CgroupSeal,
+        outputs: [&std::fs::File; 2],
     ) -> std::io::Result<()>;
     fn verify_effect_scope(&self, state: &Path, jail_id: &str) -> std::io::Result<()>;
     fn prepare_effect_jail(&self, state: &Path, jail_id: &str) -> std::io::Result<()>;
@@ -2807,7 +2808,7 @@ pub(super) fn spawn(
     // Keep custody outside the fallible provider closure. Every later
     // refusal transfers the exact child instead of dropping it on ?.
     let mut direct = None;
-    let mut stage = EarlyFailureStage::ApiReadiness;
+    let mut failure_stage = EarlyFailureStage::ApiReadiness;
     // From here, every failure leaves the created attempts in HOLD.
     let outcome = (|| -> Result<(SpawnedVmm, BoundChild), String> {
         // The attempt directory is created EXCLUSIVELY (`create_dir`) —
@@ -2874,7 +2875,7 @@ pub(super) fn spawn(
         launch
             .verify_effect_scope(state, &layout.short_id)
             .map_err(|error| error.to_string())?;
-        stage = EarlyFailureStage::ProviderClone;
+        failure_stage = EarlyFailureStage::ProviderClone;
         match supervisor::DirectChild::launch_jailer(
             launch,
             &SupervisedJailer {
@@ -2895,7 +2896,7 @@ pub(super) fn spawn(
                 return Err(error.to_string());
             }
         }
-        stage = EarlyFailureStage::ApiReadiness;
+        failure_stage = EarlyFailureStage::ApiReadiness;
         let jailer_child = direct.as_ref().ok_or("HOLD: direct child missing")?;
         // The supervisor remains the real parent. No daemonizing or
         // process sweep: the API peer must be this exact child.
@@ -2914,7 +2915,7 @@ pub(super) fn spawn(
         // Bind version checks and all configuration writes to the same
         // authenticated, held peer stream. Never reconnect by path after
         // proving the identity.
-        stage = EarlyFailureStage::ApiIdentity;
+        failure_stage = EarlyFailureStage::ApiIdentity;
         let mut held = held_peer::HeldProvider::open(&fc_socket, &layout.jail_root, uid, gid)?;
         jailer_child.authenticate(&held)?;
         held.verify_executable(
@@ -2935,7 +2936,7 @@ pub(super) fn spawn(
             prepared.jailer_version(),
             Some(prepared.provider_version()),
         )?;
-        stage = EarlyFailureStage::ApiConfiguration;
+        failure_stage = EarlyFailureStage::ApiConfiguration;
         configure_with(spec, boot_args, spec.cid, |path, request| {
             held.request(path, request)
         })?;
@@ -2961,7 +2962,7 @@ pub(super) fn spawn(
             bound,
         ))
     })();
-    outcome.map_err(|error| retain_spawn_attempt_failure(&error, direct, stage))
+    outcome.map_err(|error| retain_spawn_attempt_failure(&error, direct, failure_stage))
 }
 
 // firecracker vsock protocol (Firecracker v1.19.0, verified against its

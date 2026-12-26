@@ -376,7 +376,7 @@ impl Admin {
         self.verify_documents()
     }
     pub(in crate::host_worker) fn tool_seals(&self) -> [FileSeal; 3] {
-        self.tools.each_ref().map(|tool| tool.expected.wire())
+        self.tools.each_ref().map(NamedHold::wire_seal)
     }
 }
 

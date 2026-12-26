@@ -614,6 +614,7 @@ impl crate::firecracker::DirectLaunchGuard for PublishedIntent<'_> {
         &self,
         _: crate::firecracker::PendingChildSeal,
         _: crate::firecracker::CgroupSeal,
+        _: [&File; 2],
     ) -> io::Result<()> {
         Err(io::Error::other(
             "HOLD: launch intent alone cannot grant provider release",

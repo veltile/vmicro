@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(test)]
+use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 #[cfg(test)]
 use std::process::{Child, Command, Stdio};
@@ -105,7 +107,13 @@ impl DirectChild {
                 [&log, &audit],
             )?;
             launch.verify_provider_admission()?;
-            launch.persist_pending_provider(child, cgroup.seal())?;
+            launch.persist_pending_provider(child, cgroup.seal(), [&log, &audit])?;
+            launch.verify_supervised_jailer_outputs(
+                command.state,
+                command.name,
+                command.fc,
+                [&log, &audit],
+            )?;
             launch.verify_provider_admission()
         })
     }

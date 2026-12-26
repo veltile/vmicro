@@ -363,17 +363,31 @@ fn read_bounded(file: &File, max: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn publish_pending(
-    parent: &File,
-    leaf: &std::ffi::CStr,
-    bytes: &[u8],
-) -> io::Result<()> {
-    use crate::purge_history::open_at;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_RECORD {
+fn require_receipt_stamp(original: &Seal, observed: &Seal) -> io::Result<()> {
+    if original != observed {
         return Err(hold());
     }
+    Ok(())
+}
+
+pub(super) fn publish_pending(
+    parent: &NamedHold,
+    leaf: &std::ffi::CStr,
+    bytes: &[u8],
+) -> io::Result<NamedHold> {
+    use crate::purge_history::open_at;
+    let name = leaf.to_str().map_err(io::Error::other)?;
+    if bytes.is_empty()
+        || bytes.len() as u64 > MAX_RECORD
+        || name.is_empty()
+        || name.contains('/')
+        || matches!(name, "." | "..")
+    {
+        return Err(hold());
+    }
+    parent.verify()?;
     let mut output = open_at(
-        parent,
+        parent.file(),
         leaf,
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         0o600,
@@ -386,16 +400,20 @@ pub(super) fn publish_pending(
     }
     output.sync_all()?;
     let stamp = observe(&output, 0o400, false)?;
-    parent.sync_all()?;
-    let named = open_at(parent, leaf, libc::O_RDONLY, 0)?;
-    if observe(&named, 0o400, false)? != stamp || read_bounded(&named, MAX_RECORD)? != bytes {
+    parent.file().sync_all()?;
+    let named = open_at(parent.file(), leaf, libc::O_RDONLY, 0)?;
+    let held = NamedHold::from_received(&parent.path().join(name), named, 0o400, false)?;
+    require_receipt_stamp(&stamp, &held.expected)?;
+    require_receipt_stamp(&stamp, &observe(&output, 0o400, false)?)?;
+    if held.read(MAX_RECORD)? != bytes {
         return Err(hold());
     }
-    let again = open_at(parent, leaf, libc::O_RDONLY, 0)?;
-    if observe(&again, 0o400, false)? != stamp || observe(&output, 0o400, false)? != stamp {
-        return Err(hold());
-    }
-    Ok(())
+    parent.verify()?;
+    held.verify()?;
+    require_receipt_stamp(&stamp, &observe(&output, 0o400, false)?)?;
+    // Return this exact named read descriptor, never re-open by name at
+    // the caller. Original writer remains held through every check above.
+    Ok(held)
 }
 
 pub(super) fn boottime_ms() -> io::Result<u64> {
@@ -467,16 +485,24 @@ struct Received {
 }
 impl Received {
     fn bind(files: [OwnedFd; 7], scope: &Path) -> io::Result<Self> {
-        let [a, b, c, d, e, f, g] = files.map(File::from);
+        let [
+            scope_fd,
+            manifest_fd,
+            kernel_fd,
+            rootfs_fd,
+            store_fd,
+            journal_fd,
+            anchor_fd,
+        ] = files.map(File::from);
         let store = Path::new("/var/lib/veltile/host-v3");
         Ok(Self {
-            scope: NamedHold::from_received(scope, a, 0o700, true)?,
-            manifest: NamedHold::from_received(&scope.join("manifest"), b, 0o600, false)?,
-            kernel: NamedHold::from_received(&scope.join("vmlinux"), c, 0o600, false)?,
-            rootfs: NamedHold::from_received(&scope.join("rootfs.ext4"), d, 0o600, false)?,
-            store: NamedHold::from_received(store, e, 0o700, true)?,
-            journal: NamedHold::from_received(&store.join("journal"), f, 0o600, false)?,
-            anchor: NamedHold::from_received(&store.join("ledger-tip"), g, 0o600, false)?,
+            scope: NamedHold::from_received(scope, scope_fd, 0o700, true)?,
+            manifest: NamedHold::from_received(&scope.join("manifest"), manifest_fd, 0o600, false)?,
+            kernel: NamedHold::from_received(&scope.join("vmlinux"), kernel_fd, 0o600, false)?,
+            rootfs: NamedHold::from_received(&scope.join("rootfs.ext4"), rootfs_fd, 0o600, false)?,
+            store: NamedHold::from_received(store, store_fd, 0o700, true)?,
+            journal: NamedHold::from_received(&store.join("journal"), journal_fd, 0o600, false)?,
+            anchor: NamedHold::from_received(&store.join("ledger-tip"), anchor_fd, 0o600, false)?,
         })
     }
 }
@@ -496,25 +522,24 @@ impl Entrance {
     /// No caller-provided enrollment, path, policy or permit. Native root
     /// handshake precedes the one permitted descriptor envelope.
     pub(super) fn authorize(self) -> io::Result<super::VerifiedDispatch> {
-        self.verify()?;
+        let (stream, parent_proof, ready) = self.into_parts()?;
         let admin = admin::Admin::open()?;
         let start = boottime_ms()?;
-        let challenge =
-            transport::challenge(&self.stream, start.checked_add(20_000).ok_or_else(hold)?)?;
+        let challenge = transport::challenge(&stream, start.checked_add(20_000).ok_or_else(hold)?)?;
         let handshake = wire::Handshake::parse_challenge(&challenge, boottime_ms()?)?;
         let (worker, worker_pidfd) = WorkerParentProof::self_lifetime()?;
-        let parent = self.parent.original_lifetime();
+        let parent = parent_proof.original_lifetime();
         handshake.require_root(&admin, &boot_id()?, parent, worker)?;
         admin.verify_executables(parent.pid, handshake.deadline_ms)?;
-        self.parent.verify(&self.stream)?;
+        parent_proof.verify(&stream)?;
         WorkerParentProof::verify_self_lifetime(&worker_pidfd, worker)?;
-        transport::hello(&self.stream, &handshake.hello()?, handshake.deadline_ms)?;
-        let (envelope, files) = transport::envelope(&self.stream, handshake.deadline_ms)?;
+        transport::hello(&stream, &handshake.hello()?, handshake.deadline_ms)?;
+        let (envelope, files) = transport::envelope(&stream, handshake.deadline_ms)?;
         let peer = WorkerPeer {
-            parent: self.parent,
+            parent: parent_proof,
             worker,
             worker_pidfd,
-            stream: self.stream,
+            stream,
             handshake,
         };
         let held = HeldBase::from_received(peer, admin, envelope, files)?;
@@ -529,7 +554,7 @@ impl Entrance {
         cgroup.verify_prelaunch()?;
         let resource = held.open_resources(&record, &cgroup)?;
         held.sample_resources(&resource, &cgroup, snapshot.charged)?;
-        held.consume(self.ready, record, cgroup, resource)
+        held.consume(ready, record, cgroup, resource)
     }
 }
 
@@ -784,17 +809,18 @@ impl HeldBase {
         self.verify_native_peer()?;
         cgroup.verify_management(self.parent.original_lifetime().pid, self.worker.pid)?;
         self.verify_native_peer()?;
-        let floor = self.admin.document.floor;
-        resources.sample_and_check(
-            &self.engine.file,
-            charged,
-            resources::ResourceCapacity {
-                cpu_milli: floor.cpu_milli,
-                memory_bytes: floor.memory_bytes,
-                disk_bytes: floor.disk_bytes,
-            },
-        )?;
+        let enrolled = self.admin.document.floor;
+        let floor = resources::ResourceCapacity {
+            cpu_milli: enrolled.cpu_milli,
+            memory_bytes: enrolled.memory_bytes,
+            disk_bytes: enrolled.disk_bytes,
+        };
+        let sample = resources.sample_and_check(self.engine.file(), charged, floor)?;
         cgroup.verify_management(self.parent.original_lifetime().pid, self.worker.pid)?;
+        self.verify_native_peer()?;
+        // These samples surround only the immediate held peer/cgroup check.
+        // No stale observation crosses bundle staging, hashing or formatting.
+        resources.revalidate(&sample, self.engine.file(), charged, floor)?;
         self.verify_native_peer()
     }
 
@@ -818,16 +844,8 @@ impl HeldBase {
         let leaf = std::ffi::CString::new(format!("{}.consumed.json", wire::hex(dispatch_id)))
             .map_err(io::Error::other)?;
         self.dispatch_dir.verify()?;
-        publish_pending(&self.dispatch_dir.file, &leaf, &bytes)?;
+        let consumed = publish_pending(&self.dispatch_dir, &leaf, &bytes)?;
         self.dispatch_dir.verify()?;
-        let consumed = NamedHold::open_fixed(
-            &self
-                .dispatch_dir
-                .path
-                .join(leaf.to_str().map_err(io::Error::other)?),
-            0o400,
-            false,
-        )?;
         if consumed.read(MAX_RECORD)? != bytes {
             return Err(hold());
         }
@@ -951,21 +969,44 @@ impl HeldAuthority {
             .sample_resources(&self.resources, cgroup, snapshot.charged)
     }
 
+    pub(super) fn observe_provider_outputs(
+        &self,
+        outputs: [&File; 2],
+    ) -> io::Result<[wire::FileSeal; 2]> {
+        let pair = [
+            observe(outputs[0], 0o600, false)?,
+            observe(outputs[1], 0o600, false)?,
+        ];
+        if pair.iter().any(|stamp| stamp.size != 0) {
+            return Err(hold());
+        }
+        Ok(pair.map(|stamp| stamp.wire()))
+    }
+
     pub(super) fn persist_pending_provider(
         &self,
         input: wire::PendingProviderInput<'_>,
+        outputs: [&File; 2],
     ) -> io::Result<()> {
         let record = self.verify()?;
         let (dispatch_id, _, _) = record.ready_identity();
         let leaf =
             std::ffi::CString::new(format!("{}.provider-pending.json", wire::hex(dispatch_id)))
                 .map_err(io::Error::other)?;
+        let expected = input.logs;
+        if self.observe_provider_outputs(outputs)? != expected {
+            return Err(hold());
+        }
         let bytes =
             record.pending_provider(input, self.base.dispatch_sha256, self.consumed_sha256)?;
         self.base.dispatch_dir.verify()?;
-        publish_pending(&self.base.dispatch_dir.file, &leaf, &bytes)?;
+        let pending = publish_pending(&self.base.dispatch_dir, &leaf, &bytes)?;
         self.base.dispatch_dir.verify()?;
-        self.verify().map(drop)
+        if self.observe_provider_outputs(outputs)? != expected {
+            return Err(hold());
+        }
+        self.verify()?;
+        pending.verify()
     }
     pub(super) const fn consumed_digest(&self) -> [u8; 32] {
         self.consumed_sha256
@@ -996,6 +1037,33 @@ mod tests {
     use super::{File, OwnedFd, inherited, verify_ready_pipe};
     use std::os::fd::FromRawFd as _;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn immutable_receipt_reobservation_refuses_equal_bytes_in_replacement_inode() {
+        let original = super::Seal {
+            device: 1,
+            inode: 2,
+            mount: 3,
+            born_sec: 4,
+            born_nsec: 5,
+            size: 32,
+            mode: 0o100400,
+            changed: (6, 7),
+            modified: (8, 9),
+        };
+        // Same payload length, mode and timestamps do not prove original custody.
+        let replacement = super::Seal {
+            inode: 20,
+            ..original
+        };
+        assert!(super::require_receipt_stamp(&original, &original).is_ok());
+        assert!(super::require_receipt_stamp(&original, &replacement).is_err());
+        let replaced_birth = super::Seal {
+            born_nsec: 50,
+            ..original
+        };
+        assert!(super::require_receipt_stamp(&original, &replaced_birth).is_err());
+    }
 
     #[test]
     fn worker_ready_requires_actual_write_pipe_and_valid_descriptor() -> std::io::Result<()> {

@@ -286,7 +286,7 @@ fn meminfo(text: &str) -> Decision<(u64, u64)> {
     Ok((total, available))
 }
 
-pub(in crate::v3) fn cpu_set(text: &str) -> Decision<BTreeSet<u32>> {
+fn cpu_set(text: &str) -> Decision<BTreeSet<u32>> {
     let mut result = BTreeSet::new();
     let mut last = None;
     for range in one_line(text)?.split(',') {
