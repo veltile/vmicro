@@ -18,6 +18,7 @@ pub(crate) enum CacheField {
 pub(crate) enum JailPath {
     Attempt,
     JailerLog,
+    JailerLogAudit,
     Root,
     Kernel,
     Rootfs,
@@ -53,7 +54,7 @@ impl JailPath {
         };
         Some(match self {
             Attempt => return None,
-            Self::JailerLog | Root => Attempt,
+            Self::JailerLog | Self::JailerLogAudit | Root => Attempt,
             Self::Kernel
             | Self::Rootfs
             | Self::Workspace
@@ -80,12 +81,13 @@ impl JailPath {
     pub(super) fn child(self, child: &[u8]) -> Option<Self> {
         use JailPath::{
             ApiSocket, Attempt, Cache, Cpu, Cpu0, Dev, Devices, Executable, Identification, Index,
-            JailerLog, Kernel, Kvm, Midr, Net, Pid, Regs, Root, Rootfs, Run, Sys, System, Tun,
-            Urandom, VsockSocket, Workspace,
+            JailerLog, JailerLogAudit, Kernel, Kvm, Midr, Net, Pid, Regs, Root, Rootfs, Run, Sys,
+            System, Tun, Urandom, VsockSocket, Workspace,
         };
         Some(match (self, child) {
             (Attempt, b"root") => Root,
             (Attempt, b"jailer.log") => JailerLog,
+            (Attempt, b"jailer.log.audit.json") => JailerLogAudit,
             (Root, b"vmlinux") => Kernel,
             (Root, b"rootfs.ext4") => Rootfs,
             (Root, b"workspace.img") => Workspace,
@@ -122,6 +124,7 @@ impl JailPath {
         let leaf = match self {
             Self::Attempt => unreachable!("attempt has no parent"),
             Self::JailerLog => "jailer.log",
+            Self::JailerLogAudit => "jailer.log.audit.json",
             Self::Root => "root",
             Self::Kernel => "vmlinux",
             Self::Rootfs => "rootfs.ext4",
@@ -225,7 +228,9 @@ impl JailPath {
                     _ => false,
                 }
         };
-        mode_safe && shape
+        let audit_safe = !matches!(self, Self::JailerLogAudit)
+            || (prop.user == 0 && prop.mode & 0o7777 == 0o400);
+        mode_safe && shape && audit_safe
     }
 }
 

@@ -490,7 +490,7 @@ impl<'a> HostResources<'a> {
 }
 
 /// Independently opened fixed allocation parent, not a caller-selected
-/// cgroup. Owns the descriptors across all short-lived HostResources borrows.
+/// cgroup. Owns the descriptors across all short-lived `HostResources` borrows.
 struct OwnedAllocation {
     root: File,
     cgroup: File,

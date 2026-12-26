@@ -234,10 +234,7 @@ impl DirectChild {
     }
 
     fn finish_log(&mut self) -> io::Result<()> {
-        match &mut self.log {
-            Some(log) => log.finish(),
-            None => Ok(()),
-        }
+        self.log.as_mut().map_or(Ok(()), atomic::LogDrain::finish)
     }
 
     fn read_wait(&self, flags: libc::c_int) -> io::Result<Option<WaitOutcome>> {
@@ -299,7 +296,7 @@ pub(crate) struct PendingChildSeal {
 
 /// Exact directly created child PIDFD identity, for uncertainty only.
 /// No API authentication, process start time, or provider commitment is
-/// implied. It must never be converted into ProviderLifetime.
+/// implied. It must never be converted into `ProviderLifetime`.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 pub(crate) struct DirectChildIdentity {
     pid: u32,

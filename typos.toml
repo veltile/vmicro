@@ -5,5 +5,11 @@ extend-ignore-identifiers-re = [
     "(?i)microvm",
 ]
 
+# The libc msghdr ancillary-control field is an ABI identifier.
+[default.extend-identifiers]
+msg_controllen = "msg_controllen"
+# The e2fsprogs command name is a fixed external tool identifier.
+mke2fs = "mke2fs"
+
 [files]
 extend-exclude = ["Cargo.lock"]

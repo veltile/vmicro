@@ -21,7 +21,37 @@ pub(crate) use transaction::exercise_fixture;
     clippy::redundant_pub_crate,
     reason = "Private Linux retirement preflight consumed by the CLI"
 )]
-pub(super) use transaction::{purge_generation, read_completed, sibling_purge_binding_shape};
+pub(super) use transaction::{
+    purge_generation, purge_generation_bound, read_completed, sibling_purge_binding_shape,
+};
+
+/// Original pre-release file incarnation from the independently verified v2
+/// provider pending record. This value is not authority by itself.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Binary-only cross-module proof type; public visibility violates unreachable_pub"
+)]
+pub(crate) struct RetirementOutputSeal {
+    pub device: u64,
+    pub inode: u64,
+    pub mount: u64,
+    pub birth_seconds: i64,
+    pub birth_nanos: u32,
+}
+
+/// First-catalog private Purge must bind both exact original output leaves.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Binary-only cross-module proof type; public visibility violates unreachable_pub"
+)]
+pub(crate) struct RetirementLogWitness {
+    pub log: RetirementOutputSeal,
+    pub audit: RetirementOutputSeal,
+}
 
 /// The caller holds the lifecycle lock across admission and spawn. An
 /// owner-less create can never bind to a completed retirement, so a scoped

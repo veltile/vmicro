@@ -6,6 +6,14 @@
 )]
 
 mod anchor;
+#[cfg(target_arch = "aarch64")]
+mod operation;
+#[cfg(target_arch = "aarch64")]
+pub(super) const OP_INTERNAL: &str = operation::INTERNAL;
+
+pub(super) fn operation_entry() -> Result<u8, String> {
+    operation::entry()
+}
 mod authority;
 mod resources;
 mod semantic;
@@ -210,7 +218,7 @@ impl DirectLaunchGuard for WorkerLaunchGuard<'_, '_> {
                 intent_sha256: &intent_sha256,
                 child,
                 cgroup,
-                logs: self.dispatch.authority.observe_provider_outputs(outputs)?,
+                logs: HeldAuthority::observe_provider_outputs(outputs)?,
             },
             outputs,
         )

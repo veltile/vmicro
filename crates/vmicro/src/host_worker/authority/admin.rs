@@ -210,6 +210,9 @@ impl Catalog {
             return Err(hold());
         }
         self.require_scope_key(&doc.policy)?;
+        self.validate_quotas(doc)
+    }
+    fn validate_quotas(&self, doc: &Document) -> io::Result<()> {
         let charged_memory = memory_charge(self.memory_mib, self.provider_limits.memory_max_bytes)
             .ok_or_else(hold)?;
         let charged_disk = disk_charge(

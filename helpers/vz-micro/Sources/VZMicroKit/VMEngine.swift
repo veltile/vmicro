@@ -4,7 +4,7 @@ import Virtualization
 
 /// Builds the `VZVirtualMachineConfiguration` for a resolved spawn spec.
 ///
-/// Device model (docs/vz-helper.md):
+/// Device model (README.md#build-and-configure):
 /// - `VZLinuxBootLoader` with the guest kernel (+ optional initrd).
 /// - One virtio block device for the boot disk (writable APFS overlay clone
 ///   of the base rootfs, or the base rootfs read-only when no overlay was

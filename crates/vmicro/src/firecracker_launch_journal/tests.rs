@@ -911,6 +911,20 @@ fn uncommitted_early_failure_retains_exact_wait_without_provider_or_terminal() -
         launch.persist_wait(&scope, identity, observed)?;
         launch.persist_wait(&scope, identity, observed)
     })?;
+    assert_uncommitted_wait_records(&state, &binding)?;
+    assert!(
+        scope
+            .active(StopKey {
+                generation: &binding.generation,
+                attempt: &binding.attempt,
+                owner: &binding.owner
+            })
+            .is_err()
+    );
+    Ok(())
+}
+
+fn assert_uncommitted_wait_records(state: &Path, binding: &Binding) -> io::Result<()> {
     let prefix = format!("alpha.{}.firecracker-", binding.attempt);
     let marker = state
         .join("locks")
@@ -940,15 +954,6 @@ fn uncommitted_early_failure_retains_exact_wait_without_provider_or_terminal() -
             .join("locks")
             .join(format!("{prefix}child-wait.json"))
             .exists()
-    );
-    assert!(
-        scope
-            .active(StopKey {
-                generation: &binding.generation,
-                attempt: &binding.attempt,
-                owner: &binding.owner
-            })
-            .is_err()
     );
     Ok(())
 }

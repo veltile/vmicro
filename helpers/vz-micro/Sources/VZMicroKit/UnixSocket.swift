@@ -4,7 +4,7 @@ import CryptoKit
 
 /// AF_UNIX listener management for the vsock bridge endpoint.
 ///
-/// Layout contract (docs/contract.md + docs/vz-helper.md): the helper binds
+/// Layout contract (README.md#command-contract): the helper binds
 /// one AF_UNIX path per VM (by default `<state root>/<name>/relay.sock`),
 /// accepts one client at a time, and pumps raw bytes bidirectionally between
 /// the accepted connection and the guest vsock port. It speaks no framing of

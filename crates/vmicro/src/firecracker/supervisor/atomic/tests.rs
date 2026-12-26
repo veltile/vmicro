@@ -38,7 +38,7 @@ impl Drop for Scratch {
     }
 }
 
-/// AArch64: mov x0,#37; mov x8,#93; svc #0. The ELF has one RX PT_LOAD.
+/// `AArch64`: mov x0,#37; mov x8,#93; svc #0. The ELF has one RX `PT_LOAD`.
 fn inert_elf() -> Vec<u8> {
     let mut raw = vec![0_u8; 132];
     raw[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1]);
@@ -76,9 +76,7 @@ fn held_static_elf_rejects_wrong_arch_dynamic_and_non_executable_entry() -> io::
         (4, 64, 3),
         (5, 68, 4),
         (6, 27, 1),
-    ]
-    .into_iter()
-    {
+    ] {
         let mut raw = valid.clone();
         raw[offset] = value;
         assert!(verify_static_aarch64(&scratch.file(&format!("bad-{index}"), &raw)?).is_err());
@@ -110,7 +108,7 @@ fn native_clone_pidfd_gate_refusal_never_executes_inert_child() -> io::Result<()
         .write(true)
         .open(scratch.0.join("jailer.log.audit.json"))?;
     let plan = ExecPlan::new(&exe, &log, &audit, vec!["fixture".into()])?;
-    let pending = clone_gated(&plan, Placement::Fixture)
+    let pending = clone_gated(&plan, &Placement::Fixture)
         .map_err(|error| io::Error::other(format!("{error:?}")))?;
     let Err(LaunchError::After { child, .. }) =
         pending.activate(|_, _| Err(hold("fixture rejected before release")))
@@ -143,7 +141,7 @@ fn native_clone_pidfd_held_execveat_reports_exact_inert_exit() -> io::Result<()>
         child,
         release,
         errors,
-    } = clone_gated(&plan, Placement::Fixture)
+    } = clone_gated(&plan, &Placement::Fixture)
         .map_err(|error| io::Error::other(format!("{error:?}")))?;
     require_pidfs(&child.pidfd)?;
     let _ = child.pending_seal()?;

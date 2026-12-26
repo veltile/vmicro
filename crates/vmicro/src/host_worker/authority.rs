@@ -506,6 +506,17 @@ impl Received {
         })
     }
 }
+/// Identity-only stamp for the original live append-only output pair. File
+/// bytes and size may change; owner, mode, ACL, link and native birth/mount
+/// identity must remain fixed. Audit is empty until final writer publication.
+pub(super) fn live_output_seals(log: &File, audit: &File) -> io::Result<[wire::FileSeal; 2]> {
+    let audit = observe(audit, 0o600, false)?;
+    if audit.size != 0 {
+        return Err(hold());
+    }
+    Ok([observe(log, 0o600, false)?.wire(), audit.wire()])
+}
+
 pub(super) fn require_ext_store(held: &NamedHold) -> io::Result<()> {
     let mut raw = MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: exact held descriptor and writable fstatfs buffer.
@@ -554,7 +565,7 @@ impl Entrance {
         cgroup.verify_prelaunch()?;
         let resource = held.open_resources(&record, &cgroup)?;
         held.sample_resources(&resource, &cgroup, snapshot.charged)?;
-        held.consume(ready, record, cgroup, resource)
+        held.consume(ready, &record, cgroup, resource)
     }
 }
 
@@ -827,7 +838,7 @@ impl HeldBase {
     fn consume(
         self,
         ready: File,
-        record: wire::Record,
+        record: &wire::Record,
         cgroup: HeldProviderCgroup,
         resources: resources::WorkerResources,
     ) -> io::Result<super::VerifiedDispatch> {
@@ -861,7 +872,7 @@ impl HeldBase {
     fn build_dispatch(
         authority: HeldAuthority,
         ready: File,
-        record: wire::Record,
+        record: &wire::Record,
         cgroup: HeldProviderCgroup,
     ) -> io::Result<super::VerifiedDispatch> {
         let (dispatch_id, event_sha256, challenge) = record.ready_identity();
@@ -969,10 +980,7 @@ impl HeldAuthority {
             .sample_resources(&self.resources, cgroup, snapshot.charged)
     }
 
-    pub(super) fn observe_provider_outputs(
-        &self,
-        outputs: [&File; 2],
-    ) -> io::Result<[wire::FileSeal; 2]> {
+    pub(super) fn observe_provider_outputs(outputs: [&File; 2]) -> io::Result<[wire::FileSeal; 2]> {
         let pair = [
             observe(outputs[0], 0o600, false)?,
             observe(outputs[1], 0o600, false)?,
@@ -994,7 +1002,7 @@ impl HeldAuthority {
             std::ffi::CString::new(format!("{}.provider-pending.json", wire::hex(dispatch_id)))
                 .map_err(io::Error::other)?;
         let expected = input.logs;
-        if self.observe_provider_outputs(outputs)? != expected {
+        if Self::observe_provider_outputs(outputs)? != expected {
             return Err(hold());
         }
         let bytes =
@@ -1002,7 +1010,7 @@ impl HeldAuthority {
         self.base.dispatch_dir.verify()?;
         let pending = publish_pending(&self.base.dispatch_dir, &leaf, &bytes)?;
         self.base.dispatch_dir.verify()?;
-        if self.observe_provider_outputs(outputs)? != expected {
+        if Self::observe_provider_outputs(outputs)? != expected {
             return Err(hold());
         }
         self.verify()?;
@@ -1047,7 +1055,7 @@ mod tests {
             born_sec: 4,
             born_nsec: 5,
             size: 32,
-            mode: 0o100400,
+            mode: 0o100_400,
             changed: (6, 7),
             modified: (8, 9),
         };

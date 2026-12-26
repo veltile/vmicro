@@ -13,6 +13,7 @@ use super::COMMIT_SCHEMA;
 use super::INTENT_SCHEMA;
 use super::IntentRecord;
 use super::LaunchScope;
+use super::RetirementInput;
 use super::boot_id;
 use super::canonical_owner;
 use super::canonical_run_id;
@@ -39,10 +40,33 @@ use std::path::Path;
     clippy::redundant_pub_crate,
     reason = "Private binary proof binding is constructed by the command entry point"
 )]
+#[derive(Clone, Copy)]
 pub(crate) struct StopKey<'a> {
     pub generation: &'a str,
     pub attempt: &'a str,
     pub owner: &'a str,
+}
+
+/// Exact immutable existing-generation operation target, never a Create permit.
+#[derive(Debug, Eq, PartialEq)]
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Binary-only cross-module proof type; public visibility violates unreachable_pub"
+)]
+pub(crate) struct OperationBinding<'a> {
+    pub target: RetirementInput<'a>,
+    pub commit_sha256: &'a str,
+    pub spec_sha256: &'a str,
+}
+
+impl OperationBinding<'_> {
+    pub(crate) const fn key(&self) -> StopKey<'_> {
+        StopKey {
+            generation: self.target.generation,
+            attempt: self.target.attempt,
+            owner: self.target.owner,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,6 +105,17 @@ pub(crate) struct ActiveLaunch<'a> {
     key: StopKey<'a>,
     checkpoint: Checkpoint,
     instance: crate::Instance,
+}
+
+#[derive(Debug)]
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Binary-only cross-module proof type; public visibility violates unreachable_pub"
+)]
+pub(crate) struct ProviderOutputs {
+    jail: File,
+    pub(crate) log: File,
+    pub(crate) audit: File,
 }
 
 const STOP_INTENT: &str = "veltile.dev/firecracker-stop-intent/v2";
@@ -573,6 +608,89 @@ impl<'a> ActiveLaunch<'a> {
         Ok(())
     }
 
+    fn output_jail(&self, paths: &crate::ResolvedPaths) -> io::Result<File> {
+        self.verify()?;
+        if paths.state_dir != self.scope.state_path {
+            return Err(io::Error::other("HOLD: output state scope differs"));
+        }
+        let exec = crate::firecracker::exec_file_name(&crate::firecracker_configured_bin(paths))
+            .map_err(io::Error::other)?;
+        let id = crate::jail_short_id(self.key.attempt);
+        let attempt = self.scope.open_attempt(self.key.attempt)?;
+        let manifest = read_record(&open_at(&attempt, c"provider.json", libc::O_RDONLY, 0)?)?;
+        let parsed = crate::firecracker::ProviderArtifacts::parse(
+            &manifest,
+            self.scope.state_path,
+            self.scope.name,
+        )
+        .map_err(io::Error::other)?;
+        if parsed.jails != [format!("{exec}/{id}")] {
+            return Err(io::Error::other("HOLD: output jail manifest differs"));
+        }
+        let executable =
+            crate::purge_history::open_directory_at(&self.scope.root, &component(&exec)?)?;
+        let jail = crate::purge_history::open_directory_at(&executable, &component(&id)?)?;
+        self.verify()?;
+        Ok(jail)
+    }
+
+    /// Open only the two original fixed names under this exact committed jail.
+    /// File identity still has to match the independently verified v2 root
+    /// pending record and the same held live provider.
+    pub(crate) fn open_provider_outputs(
+        &self,
+        paths: &crate::ResolvedPaths,
+    ) -> io::Result<ProviderOutputs> {
+        let jail = self.output_jail(paths)?;
+        let log = open_at(&jail, c"jailer.log", libc::O_RDONLY, 0)?;
+        let audit = open_at(&jail, c"jailer.log.audit.json", libc::O_RDONLY, 0)?;
+        let held = ProviderOutputs { jail, log, audit };
+        self.verify_provider_outputs(paths, &held)?;
+        Ok(held)
+    }
+
+    pub(crate) fn verify_provider_outputs(
+        &self,
+        paths: &crate::ResolvedPaths,
+        held: &ProviderOutputs,
+    ) -> io::Result<()> {
+        let current = self.output_jail(paths)?;
+        if file_identity(&current)? != file_identity(&held.jail)? {
+            return Err(io::Error::other("HOLD: retained provider jail differs"));
+        }
+        for (leaf, file) in [
+            (c"jailer.log", &held.log),
+            (c"jailer.log.audit.json", &held.audit),
+        ] {
+            super::verify_supervised_output(&held.jail, leaf, file)?;
+            super::verify_supervised_output(&current, leaf, file)?;
+        }
+        self.verify()
+    }
+
+    /// This check stays inside the actual held lifecycle transaction lock.
+    /// Identifiers alone cannot authorize a different commit or backing.
+    pub(crate) fn require_operation(&self, expected: &OperationBinding<'_>) -> io::Result<()> {
+        self.verify()?;
+        let actual = OperationBinding {
+            target: RetirementInput {
+                name: self.scope.name,
+                generation: self.key.generation,
+                attempt: self.key.attempt,
+                owner: self.key.owner,
+                disk: &self.checkpoint.disk,
+            },
+            commit_sha256: &self.checkpoint.launch_commit_sha256,
+            spec_sha256: &self.checkpoint.spec_sha256,
+        };
+        if actual != *expected {
+            return Err(io::Error::other(
+                "HOLD: existing operation commit or generation differs",
+            ));
+        }
+        self.verify()
+    }
+
     fn stop_record(
         &self,
         schema: &'static str,
@@ -609,6 +727,33 @@ impl<'a> ActiveLaunch<'a> {
         let (_, bytes) = self.scope.verify_terminal_bytes(latest)?;
         self.verify()?;
         Ok(Some(bytes))
+    }
+
+    pub(crate) fn qualified_terminal_bytes(&self) -> io::Result<Option<Vec<u8>>> {
+        let Some(diagnostic) = self.terminal_replay()? else {
+            return Ok(None);
+        };
+        let records = self.scope.intents()?;
+        let latest = records
+            .last()
+            .filter(|record| record.binding.attempt == self.key.attempt)
+            .ok_or_else(|| io::Error::other("HOLD: terminal is not for the current attempt"))?;
+        let expected = self.scope.verify_qualified_history(latest, &diagnostic)?;
+        let leaf = component(&format!(
+            "{}.{}.firecracker-qualified-terminal.json",
+            self.scope.name, self.key.attempt
+        ))?;
+        let raw = read_record(&open_at(&self.scope.locks, &leaf, libc::O_RDONLY, 0)?)?;
+        if sha256_hex(&raw) != expected
+            || self.scope.verify_qualified_history(latest, &diagnostic)? != expected
+            || read_record(&open_at(&self.scope.locks, &leaf, libc::O_RDONLY, 0)?)? != raw
+        {
+            return Err(io::Error::other(
+                "HOLD: qualified terminal changed during read-only observation",
+            ));
+        }
+        self.verify()?;
+        Ok(Some(raw))
     }
 
     /// A diagnostic v2 ACK is not enough to observe a stopped guest.
@@ -737,5 +882,33 @@ impl PublishedStop<'_> {
             ));
         }
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod operation_binding_tests {
+    use super::{OperationBinding, RetirementInput};
+
+    fn binding<'a>(disk: &'a str, commit: &'a str, spec: &'a str) -> OperationBinding<'a> {
+        OperationBinding {
+            target: RetirementInput {
+                name: "alpha",
+                generation: "generation",
+                attempt: "attempt",
+                owner: "owner",
+                disk,
+            },
+            commit_sha256: commit,
+            spec_sha256: spec,
+        }
+    }
+
+    #[test]
+    fn private_existing_operation_binding_rejects_changed_disk_commit_or_spec() {
+        let exact = binding("disk", "commit", "spec");
+        assert_eq!(exact, binding("disk", "commit", "spec"));
+        assert_ne!(exact, binding("other", "commit", "spec"));
+        assert_ne!(exact, binding("disk", "other", "spec"));
+        assert_ne!(exact, binding("disk", "commit", "other"));
     }
 }

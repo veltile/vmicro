@@ -46,7 +46,7 @@ impl Lease {
         Ok(current)
     }
 
-    fn active(&self) -> bool {
+    const fn active(&self) -> bool {
         self.closed.is_none()
     }
 
@@ -232,6 +232,19 @@ impl Ledger {
             return Err(Refusal::Identity);
         }
         self.summary()
+    }
+
+    pub(super) fn operation_proof(
+        &self,
+        target: &Target,
+    ) -> Decision<(&CommitProof, Option<Digest>, Summary)> {
+        let run = self.current(target)?;
+        let (commit, terminal) = match &run.phase {
+            Phase::Committed(commit) => (commit, None),
+            Phase::Stopped(proof) => (&proof.commit, Some(proof.terminal_v3_sha256)),
+            Phase::MayHaveDispatched => return Err(Refusal::Uncertain),
+        };
+        Ok((commit, terminal, self.summary()?))
     }
 
     fn current(&self, target: &Target) -> Decision<&Run> {

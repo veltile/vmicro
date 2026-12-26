@@ -144,6 +144,52 @@ impl GenerationPlan {
         Ok(expected)
     }
 
+    pub(super) fn require_terminal_output_witness(
+        &self,
+        witness: crate::firecracker_retirement::RetirementLogWitness,
+    ) -> io::Result<()> {
+        if self.roots.len() != 3 || witness.log == witness.audit {
+            return Err(invalid(
+                "private retirement requires one exact catalog jail",
+            ));
+        }
+        let jail = &self.roots[0];
+        if jail.origin != Origin::Jail {
+            return Err(invalid("private retirement lacks jail"));
+        }
+        for (leaf, expected, mode) in [
+            ("jailer.log", witness.log, 0o600),
+            ("jailer.log.audit.json", witness.audit, 0o400),
+        ] {
+            let node = jail
+                .nodes
+                .iter()
+                .find(|node| node.relative == [leaf])
+                .ok_or_else(|| invalid("private retirement omits original output"))?;
+            let observed = node.properties.identity;
+            if (
+                observed.device,
+                observed.inode,
+                observed.mount,
+                observed.birth_seconds,
+                observed.birth_nanos,
+            ) != (
+                expected.device,
+                expected.inode,
+                expected.mount,
+                expected.birth_seconds,
+                expected.birth_nanos,
+            ) || node.properties.user != 0
+                || node.properties.mode & 0o7777 != mode
+                || node.links != Links::Single
+                || node.sha256.is_none()
+            {
+                return Err(invalid("private retirement output witness differs"));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn workspace_identity(&self) -> io::Result<Identity> {
         Ok(self
             .roots
@@ -276,4 +322,80 @@ fn verify_aliases<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod log_witness_tests {
+    use super::{GenerationPlan, Identity, Links, Node, Origin, Properties, Root};
+    use crate::firecracker_retirement::{RetirementLogWitness, RetirementOutputSeal};
+
+    fn seal(inode: u64) -> RetirementOutputSeal {
+        RetirementOutputSeal {
+            device: 1,
+            inode,
+            mount: 2,
+            birth_seconds: 3,
+            birth_nanos: 4,
+        }
+    }
+    fn node(leaf: &str, stamp: RetirementOutputSeal, mode: u32) -> Node {
+        Node {
+            relative: vec![leaf.into()],
+            properties: Properties {
+                identity: Identity {
+                    device: stamp.device,
+                    inode: stamp.inode,
+                    mount: stamp.mount,
+                    birth_seconds: stamp.birth_seconds,
+                    birth_nanos: stamp.birth_nanos,
+                },
+                user: 0,
+                group: 0,
+                mode: libc::S_IFREG | mode,
+            },
+            rdev: 0,
+            links: Links::Single,
+            sha256: Some("a".repeat(64)),
+        }
+    }
+    #[test]
+    fn private_retirement_requires_exact_original_terminal_output_pair() {
+        let witness = RetirementLogWitness {
+            log: seal(10),
+            audit: seal(11),
+        };
+        let mut plan = GenerationPlan {
+            authority_sha256: "b".repeat(64),
+            roots: vec![
+                Root {
+                    origin: Origin::Jail,
+                    leaf: "jail".into(),
+                    nodes: vec![
+                        node("jailer.log", witness.log, 0o600),
+                        node("jailer.log.audit.json", witness.audit, 0o400),
+                    ],
+                },
+                Root {
+                    origin: Origin::Slot,
+                    leaf: "slot".into(),
+                    nodes: vec![],
+                },
+                Root {
+                    origin: Origin::Workspace,
+                    leaf: "workspace".into(),
+                    nodes: vec![],
+                },
+            ],
+        };
+        assert!(plan.require_terminal_output_witness(witness).is_ok());
+        let stale = RetirementLogWitness {
+            audit: seal(12),
+            ..witness
+        };
+        assert!(plan.require_terminal_output_witness(stale).is_err());
+        plan.roots[0].nodes[1].properties.mode = libc::S_IFREG | 0o600;
+        assert!(plan.require_terminal_output_witness(witness).is_err());
+        plan.roots[0].nodes.pop();
+        assert!(plan.require_terminal_output_witness(witness).is_err());
+    }
 }

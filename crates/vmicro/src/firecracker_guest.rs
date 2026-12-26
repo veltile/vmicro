@@ -22,7 +22,7 @@ fn key(binding: &Binding) -> StopKey<'_> {
     }
 }
 
-fn attach(
+pub(super) fn attach(
     launch: &ActiveLaunch<'_>,
     attempt: &str,
     paths: &ResolvedPaths,
@@ -51,7 +51,7 @@ fn attach(
     ))
 }
 
-fn verify(launch: &ActiveLaunch<'_>, provider: &SpawnedVmm) -> Result<(), String> {
+pub(super) fn verify(launch: &ActiveLaunch<'_>, provider: &SpawnedVmm) -> Result<(), String> {
     launch.verify().map_err(|e| e.to_string())?;
     launch.require_new_stop().map_err(|e| e.to_string())?;
     if provider.provider_witness()? != launch.wire_provider() {

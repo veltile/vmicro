@@ -2,7 +2,7 @@
 """Guest-side serial console relay for the vmcrate serial control protocol v2.
 
 This process is the guest peer of `OpenVmmSerialRpc` in
-`src/guest_transport.rs` (task B2.3, docs/plan/two-track-backlog.md). Guest
+`src/guest_transport.rs`. Guest
 init launches it with the VM serial console as stdin/stdout; the host side
 dials `$STATE_DIR/openvmm/<vm>/rpc.sock` — one connection per request — and
 OpenVMM bridges that socket to this console.
@@ -50,7 +50,7 @@ The relay writes protocol frames to stdout and nothing else — not even
 diagnostics — so a console-attached stderr can never interleave into the
 stream. Evidence status: implemented and host-shim-tested (tests/broker.rs
 exercises the framing against this exact file); no live serial boot has run
-it yet — live verification pending, see docs/support-matrix.md labels.
+it yet — live verification pending, see README.md#platforms labels.
 
 This file is byte-identical across guest/agent-linux-arm64/ and
 guest/agent-linux-x86_64/ (arch-independent python3; the relay is exercised

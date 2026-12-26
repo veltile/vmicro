@@ -312,6 +312,22 @@ impl HeldProviderCgroup {
         Ok(value)
     }
 
+    pub(crate) fn open_existing(
+        generation: &str,
+        store: &File,
+        expected: CgroupEnrollment,
+    ) -> io::Result<Self> {
+        expected.validate(generation)?;
+        let held = native::Opened::open(store)?;
+        let value = Self {
+            generation: generation.into(),
+            expected,
+            held,
+        };
+        value.verify()?;
+        Ok(value)
+    }
+
     /// Reopen fixed names while retaining the original chain. This does
     /// not mint authority when descriptor custody was lost.
     pub(crate) fn verify(&self) -> io::Result<()> {
@@ -353,7 +369,7 @@ impl HeldProviderCgroup {
 
     /// Caller must check the same actually held direct-child PIDFD before
     /// and after this read-only membership observation. No PID is moved.
-    pub(super) fn verify_membership(&self, pid: u32) -> io::Result<()> {
+    pub(crate) fn verify_membership(&self, pid: u32) -> io::Result<()> {
         self.verify()?;
         self.held
             .verify_membership(pid, &self.expected.provider_cgroup_rel)?;

@@ -224,6 +224,12 @@ run_refusal busybox-digest-mismatch \
 
 # --- happy path from fake inputs (needs e2fsprogs) -------------------------------
 if (( have_e2fsprogs )); then
+  # Both discovery lanes must return an actual executable path. Exercise
+  # PATH discovery even when the caller supplied an E2FSPROGS_SBIN override,
+  # and the explicit override separately for the pre-existing-dir fixture.
+  mkdir "$tmp/e2fs-tools"
+  ln -s "$debugfs_bin" "$tmp/e2fs-tools/debugfs"
+  ln -s "$e2fsck_bin" "$tmp/e2fs-tools/e2fsck"
   mkdir -p "$tmp/happy/source"
   printf 'fake kernel payload for the happy path\n' > "$tmp/happy/source/vmlinux"
   dd if=/dev/zero of="$tmp/happy/source/rootfs.ext4" bs=1048576 count=8 2>/dev/null
@@ -231,8 +237,12 @@ if (( have_e2fsprogs )); then
   mk_fake_apk "$tmp/happy/busybox.apk" "$elf_static"
   hk=$(hash_file "$tmp/happy/source/vmlinux")
   hr=$(hash_file "$tmp/happy/source/rootfs.ext4")
+  E2FSPROGS_SBIN="$tmp/no-such-e2fs-tools" run_refusal missing-explicit-e2fsprog \
+    "E2FSPROGS_SBIN is set but not executable:" "$tmp/out-missing-e2fsprog" \
+    --from "$tmp/happy/source" --busybox-apk "$tmp/happy/busybox.apk" \
+    --kernel-sha256 "$hk" --rootfs-sha256 "$hr" --busybox-sha256 "$h_static"
   set +e
-  bash "$script" --from "$tmp/happy/source" --busybox-apk "$tmp/happy/busybox.apk" \
+  env -u E2FSPROGS_SBIN PATH="$tmp/e2fs-tools:$PATH" bash "$script" --from "$tmp/happy/source" --busybox-apk "$tmp/happy/busybox.apk" \
     --out "$tmp/happy/out" \
     --kernel-sha256 "$hk" --rootfs-sha256 "$hr" --busybox-sha256 "$h_static" \
     >"$tmp/happy.stdout" 2>"$tmp/happy.err"
@@ -242,7 +252,7 @@ if (( have_e2fsprogs )); then
     fail "happy-path: exited $status, expected 0"
     sed -n '1,10p' "$tmp/happy.err" | sed 's/^/    /' >&2
   else
-    pass "happy-path: script exited 0"
+    pass "happy-path: PATH discovery without E2FSPROGS_SBIN, script exited 0"
     entry_count=0
     shopt -s nullglob
     for entry in "$tmp/happy/out"/* "$tmp/happy/out"/.*; do
@@ -337,7 +347,7 @@ if (( have_e2fsprogs )); then
   hk2=$(hash_file "$tmp/withdirs/source/vmlinux")
   hr2=$(hash_file "$tmp/withdirs/source/rootfs.ext4")
   set +e
-  bash "$script" --from "$tmp/withdirs/source" --busybox-apk "$tmp/withdirs/busybox.apk" \
+  E2FSPROGS_SBIN="$tmp/e2fs-tools" bash "$script" --from "$tmp/withdirs/source" --busybox-apk "$tmp/withdirs/busybox.apk" \
     --out "$tmp/withdirs/out" \
     --kernel-sha256 "$hk2" --rootfs-sha256 "$hr2" --busybox-sha256 "$h_static" \
     >"$tmp/withdirs.stdout" 2>"$tmp/withdirs.err"
@@ -347,7 +357,7 @@ if (( have_e2fsprogs )); then
     fail "preexisting-dirs: exited $status, expected 0"
     sed -n '1,10p' "$tmp/withdirs.err" | sed 's/^/    /' >&2
   else
-    pass "preexisting-dirs: script exited 0"
+    pass "preexisting-dirs: explicit E2FSPROGS_SBIN, script exited 0"
     if "$debugfs_bin" -R "stat /tmp" "$tmp/withdirs/out/rootfs.ext4" 2>/dev/null |
       grep -Eq 'Mode:[[:space:]]+0?700([[:space:]]|$)'; then
       pass "preexisting-dirs: the existing /tmp kept its 0700 marker mode"

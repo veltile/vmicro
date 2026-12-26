@@ -2,13 +2,14 @@
 //! qualification gate remains closed pending full integrated lifecycle.
 
 use crate::ResolvedPaths;
-use crate::firecracker::SpawnedVmm;
 use crate::firecracker::VsockDialer;
 use crate::firecracker::exec_file_name;
 use crate::firecracker::firecracker_layout;
+use crate::firecracker::{HeldProviderCgroup, SpawnedVmm};
 use crate::firecracker_configured_bin;
 use crate::firecracker_launch_journal::ActiveLaunch;
 use crate::firecracker_launch_journal::LaunchScope;
+use crate::firecracker_launch_journal::OperationBinding;
 use crate::firecracker_launch_journal::StopKey;
 use crate::firecracker_launch_journal::lock_existing;
 use crate::jail_short_id;
@@ -43,25 +44,62 @@ pub(super) fn stop(
     let (Some(generation), Some(attempt), Some(owner)) = (generation, attempt, owner) else {
         return Err("HOLD: Linux Stop requires exact generation, attempt and owner".into());
     };
-    {
-        let lock = lock_existing(&paths.state_dir, name).map_err(|error| describe(&error))?;
-        let scope = LaunchScope::from_held_guard(&paths.state_dir, name, &lock)
-            .map_err(|error| describe(&error))?;
-        let launch = scope
-            .active(StopKey {
-                generation,
-                attempt,
-                owner,
-            })
-            .map_err(|error| describe(&error))?;
-        if launch
-            .terminal_replay()
-            .map_err(|error| describe(&error))?
-            .is_none()
-        {
-            stop_and_observe(&launch, attempt, paths)?;
-        }
-    }
+    stop_scoped(
+        name,
+        StopKey {
+            generation,
+            attempt,
+            owner,
+        },
+        None,
+        None,
+        paths,
+    )
+}
+
+/// One private operation against the exact committed launch. No legacy
+/// replay or replacement reaper is admitted by a fresh operation nonce.
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Binary-only checked lifecycle entry; public visibility violates unreachable_pub"
+)]
+pub(super) fn stop_bound(
+    expected: &OperationBinding<'_>,
+    cgroup: &HeldProviderCgroup,
+    paths: &ResolvedPaths,
+) -> Result<Vec<u8>, String> {
+    stop_scoped(
+        expected.target.name,
+        expected.key(),
+        Some(expected),
+        Some(cgroup),
+        paths,
+    )
+}
+
+fn stop_scoped(
+    name: &str,
+    key: StopKey<'_>,
+    expected: Option<&OperationBinding<'_>>,
+    cgroup: Option<&HeldProviderCgroup>,
+    paths: &ResolvedPaths,
+) -> Result<Vec<u8>, String> {
+    let StopKey {
+        generation,
+        attempt,
+        owner,
+    } = key;
+    begin_stop(
+        name,
+        StopKey {
+            generation,
+            attempt,
+            owner,
+        },
+        expected,
+        cgroup,
+        paths,
+    )?;
     // The supervisor must acquire its own lifecycle lock to persist the
     // real child status. Our scoped ACK is already durable; no resend.
     let deadline = Instant::now() + Duration::from_secs(35);
@@ -74,6 +112,7 @@ pub(super) fn stop(
                 attempt,
                 owner,
             },
+            expected,
         ) {
             Ok(terminal) => return Ok(terminal),
             Err(error)
@@ -89,15 +128,68 @@ pub(super) fn stop(
     }
 }
 
-fn join_wait(paths: &ResolvedPaths, name: &str, key: StopKey<'_>) -> std::io::Result<Vec<u8>> {
+fn begin_stop(
+    name: &str,
+    key: StopKey<'_>,
+    expected: Option<&OperationBinding<'_>>,
+    cgroup: Option<&HeldProviderCgroup>,
+    paths: &ResolvedPaths,
+) -> Result<(), String> {
+    let StopKey {
+        generation,
+        attempt,
+        owner,
+    } = key;
+    let lock = lock_existing(&paths.state_dir, name).map_err(|error| describe(&error))?;
+    let scope = LaunchScope::from_held_guard(&paths.state_dir, name, &lock)
+        .map_err(|error| describe(&error))?;
+    let launch = scope
+        .active(StopKey {
+            generation,
+            attempt,
+            owner,
+        })
+        .map_err(|error| describe(&error))?;
+    let fresh = if let Some(expected) = expected {
+        launch
+            .require_operation(expected)
+            .map_err(|error| describe(&error))?;
+        launch
+            .require_new_stop()
+            .map_err(|error| describe(&error))?;
+        true
+    } else {
+        launch
+            .terminal_replay()
+            .map_err(|error| describe(&error))?
+            .is_none()
+    };
+    if fresh {
+        stop_and_observe(&launch, attempt, cgroup, paths)?;
+    }
+
+    Ok(())
+}
+
+fn join_wait(
+    paths: &ResolvedPaths,
+    name: &str,
+    key: StopKey<'_>,
+    expected: Option<&OperationBinding<'_>>,
+) -> std::io::Result<Vec<u8>> {
     let lock = lock_existing(&paths.state_dir, name)?;
     let scope = LaunchScope::from_held_guard(&paths.state_dir, name, &lock)?;
-    scope.active(key)?.join_reaper()
+    let launch = scope.active(key)?;
+    if let Some(expected) = expected {
+        launch.require_operation(expected)?;
+    }
+    launch.join_reaper()
 }
 
 fn stop_and_observe(
     launch: &ActiveLaunch<'_>,
     attempt: &str,
+    cgroup: Option<&HeldProviderCgroup>,
     paths: &ResolvedPaths,
 ) -> Result<Vec<u8>, String> {
     launch
@@ -115,6 +207,17 @@ fn stop_and_observe(
         paths.config.fc_gid.unwrap_or(1000),
         expected,
     )?;
+    if let Some(cgroup) = cgroup {
+        if provider.provider_witness()? != expected {
+            return Err("HOLD: Stop provider changed".into());
+        }
+        cgroup
+            .verify_membership(expected.pid)
+            .map_err(|error| describe(&error))?;
+        if provider.provider_witness()? != expected {
+            return Err("HOLD: Stop provider changed".into());
+        }
+    }
     let mut stream = VsockDialer::owned(layout.vsock_socket, 1024, expected)
         .dial(Instant::now() + Duration::from_secs(3))
         .map_err(|error| describe(&error))?;

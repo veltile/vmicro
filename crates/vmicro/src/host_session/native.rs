@@ -625,6 +625,10 @@ fn asset_pins(files: [&File; 3]) -> io::Result<[Pin; 3]> {
     }
     Ok(pins)
 }
+fn ancillary_length<T: TryFrom<u32>>(length: u32) -> io::Result<T> {
+    T::try_from(length).map_err(|_| hold())
+}
+
 fn send_rights_header(
     stream: &UnixStream,
     header: &[u8; 4],
@@ -648,7 +652,7 @@ fn send_rights_header(
         return Err(hold());
     }
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = control_len.try_into().map_err(io::Error::other)?;
+    msg.msg_controllen = ancillary_length(control_len)?;
     // SAFETY: aligned control memory sized for 3 rights.
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
@@ -657,9 +661,7 @@ fn send_rights_header(
         }
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(length)
-            .try_into()
-            .map_err(io::Error::other)?;
+        (*cmsg).cmsg_len = ancillary_length(libc::CMSG_LEN(length))?;
         // Copy the exact native descriptor bytes without imposing typed
         // alignment on the ancillary payload returned by CMSG_DATA.
         std::ptr::copy_nonoverlapping(

@@ -195,7 +195,7 @@ impl UncertainLaunch {
 
 /// A direct child exists, but no authenticated configured provider was
 /// returned. Retain its exact kernel identity without manufacturing a
-/// ProviderLifetime, Ready, flush, normal child-wait or terminal record.
+/// `ProviderLifetime`, Ready, flush, normal child-wait or terminal record.
 #[derive(Debug, Serialize)]
 pub(crate) struct UncommittedLaunch {
     binding: Binding,

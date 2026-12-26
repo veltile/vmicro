@@ -264,7 +264,8 @@ find_e2fsprog() { # <name>
     printf '%s\n' "$cand"
     return 0
   fi
-  command -v "$name" >/dev/null 2>&1 || refuse "required command not found: $name (install e2fsprogs or set E2FSPROGS_SBIN)"
+  # Return the executable path, not merely the presence status: callers capture stdout.
+  command -v "$name" || refuse "required command not found: $name (install e2fsprogs or set E2FSPROGS_SBIN)"
 }
 DEBUGFS_BIN=$(find_e2fsprog debugfs)
 E2FSCK_BIN=$(find_e2fsprog e2fsck)

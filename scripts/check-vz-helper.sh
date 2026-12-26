@@ -19,7 +19,7 @@ fi
 
 if ! /usr/bin/codesign --verify --strict -- "$helper"; then
     printf 'VZ helper signature verification failed: %s\n' "$helper" >&2
-    printf 'See docs/vz-helper.md#signing-and-entitlements for the signing command.\n' >&2
+    printf 'See https://github.com/veltile/vmicro#build-and-configure for the signing command.\n' >&2
     exit 1
 fi
 
@@ -38,7 +38,7 @@ except (ValueError, plistlib.InvalidFileException):
 sys.exit(0 if isinstance(plist, dict) and plist.get("com.apple.security.virtualization") is True else 1)
 '; then
     printf 'VZ helper lacks a readable boolean com.apple.security.virtualization=true entitlement: %s\n' "$helper" >&2
-    printf 'See docs/vz-helper.md#signing-and-entitlements for the signing command.\n' >&2
+    printf 'See https://github.com/veltile/vmicro#build-and-configure for the signing command.\n' >&2
     exit 1
 fi
 

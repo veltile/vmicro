@@ -5,6 +5,10 @@
 /// Incremental SHA-256: images are hashed while they stream through
 /// bounded chunks, so peak memory never scales with the bundle size.
 #[derive(Clone)]
+#[allow(
+    clippy::redundant_pub_crate,
+    reason = "Shared private binary and native fixture visibility; unreachable_pub forbids public export"
+)]
 pub(super) struct Sha256State {
     h: [u32; 8],
     len_bytes: u64,

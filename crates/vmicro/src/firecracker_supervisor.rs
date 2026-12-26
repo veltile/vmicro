@@ -278,10 +278,10 @@ fn publish_uncommitted(
 ) -> io::Result<()> {
     let held = wait_for_lifecycle(paths, launch.name())?;
     let scope = LaunchScope::from_held_guard(&paths.state_dir, launch.name(), &held)?;
-    match observed {
-        Some(exit) => launch.persist_wait(&scope, identity, exit),
-        None => launch.persist(&scope, identity),
-    }
+    observed.map_or_else(
+        || launch.persist(&scope, identity),
+        |exit| launch.persist_wait(&scope, identity, exit),
+    )
 }
 
 /// No Ready nor authenticated provider was returned. Retain direct wait

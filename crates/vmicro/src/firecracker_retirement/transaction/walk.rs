@@ -47,7 +47,12 @@ fn check_bytes(file: &File, node: &Node, deadline: Instant) -> io::Result<()> {
     };
     let mut input = readable(file, false)?;
     let before = input.metadata()?;
-    if !before.is_file() || before.len() > 64 * 1024 * 1024 * 1024 {
+    let cap = match node.relative.as_slice() {
+        [leaf] if leaf == "jailer.log" => 32 * 1024 * 1024,
+        [leaf] if leaf == "jailer.log.audit.json" => 1024,
+        _ => 64 * 1024 * 1024 * 1024,
+    };
+    if !before.is_file() || before.len() > cap {
         return Err(invalid("cleanup byte bound or type"));
     }
     let mut hash = crate::Sha256State::new();

@@ -51,7 +51,7 @@ pub(super) use runtime::lock_existing;
     clippy::redundant_pub_crate,
     reason = "Private binary journal API consumed by the Linux Stop entry point"
 )]
-pub(super) use runtime::{ActiveLaunch, StopKey};
+pub(super) use runtime::{ActiveLaunch, OperationBinding, StopKey};
 use spawn_lock::CidGuard;
 #[allow(
     clippy::redundant_pub_crate,

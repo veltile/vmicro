@@ -52,3 +52,4 @@ hidepid
 purgeable
 canonicalized
 XCBuild
+Veltile

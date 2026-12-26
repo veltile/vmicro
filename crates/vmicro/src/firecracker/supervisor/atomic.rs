@@ -1,4 +1,4 @@
-//! Atomic direct provider child creation. No pidfd_open, numeric placement,
+//! Atomic direct provider child creation. No `pidfd_open`, numeric placement,
 //! daemonization or pathname exec fallback in the native launch route.
 
 use super::{DirectChild, PendingChildSeal};
@@ -281,7 +281,7 @@ impl Placement<'_> {
 
 fn clone_gated(
     plan: &ExecPlan,
-    placement: Placement<'_>,
+    placement: &Placement<'_>,
 ) -> Result<PendingDirectChild, LaunchError> {
     let [gate_read, gate_write] = pair(true)?;
     let [error_read, error_write] = pair(false)?;
@@ -333,11 +333,21 @@ fn clone_gated(
     }
     // SAFETY: successful clone3 CLONE_PIDFD supplied an owned descriptor.
     let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
-    let mut child = DirectChild {
+    let child = DirectChild {
         pid,
         pidfd,
         log: None,
     };
+    finish_gated_child(child, [stderr_read, gate_write, error_read], log, audit)
+}
+
+fn finish_gated_child(
+    mut child: DirectChild,
+    fds: [OwnedFd; 3],
+    log: File,
+    audit: File,
+) -> Result<PendingDirectChild, LaunchError> {
+    let [stderr_read, gate_write, error_read] = fds;
     match LogDrain::start(stderr_read, log, audit) {
         Ok(drain) => child.log = Some(drain),
         Err(error) => {
@@ -468,7 +478,7 @@ pub(super) fn launch(
     admit: impl FnOnce(PendingChildSeal) -> io::Result<()>,
 ) -> Result<DirectChild, LaunchError> {
     preflight()?;
-    clone_gated(plan, Placement::Enrolled(cgroup))?.activate(|child, seal| {
+    clone_gated(plan, &Placement::Enrolled(cgroup))?.activate(|child, seal| {
         child.ensure_running()?;
         cgroup.verify_membership(child.pid)?;
         child.ensure_running()?;

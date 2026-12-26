@@ -224,7 +224,7 @@ pub(super) struct StorageIdentity {
 }
 
 impl StorageIdentity {
-    fn valid(self) -> bool {
+    const fn valid(self) -> bool {
         self.device > 0 && self.inode > 0 && self.mount > 0
     }
 }
@@ -296,7 +296,7 @@ impl TerminalProof {
                 self.child_wait_sha256,
             ])
     }
-    pub(super) fn raw_hashes(&self) -> [Digest; 5] {
+    pub(super) const fn raw_hashes(&self) -> [Digest; 5] {
         [
             self.terminal_v3_sha256,
             self.terminal_v2_sha256,
@@ -342,7 +342,7 @@ pub(super) struct PurgeProof {
 }
 
 impl PurgeProof {
-    pub(super) fn raw_hashes(&self) -> [Digest; 5] {
+    pub(super) const fn raw_hashes(&self) -> [Digest; 5] {
         [
             self.plan_sha256,
             self.ledger_tip_sha256,

@@ -35,7 +35,7 @@ jobs:
       - run: ./scripts/check.sh --lint
 
   clippy-strict:
-    # Promoted strict lane (ARCHITECTURE_RULES.md): the rules live in
+    # Strict lane: the rules live in
     # [workspace.lints] and the audit is clean on macOS, so it is required here.
     name: strict lint (macos-15, required)
     runs-on: macos-15

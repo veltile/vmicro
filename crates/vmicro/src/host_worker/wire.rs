@@ -89,18 +89,18 @@ impl From<crate::firecracker::ProviderLifetime> for ProcessSeal {
 pub(super) struct Handshake {
     schema: String,
     stage: String,
-    installation: [u8; 16],
-    boot_id: String,
-    broker_incarnation: Digest,
-    session_nonce: Digest,
+    pub(super) installation: [u8; 16],
+    pub(super) boot_id: String,
+    pub(super) broker_incarnation: Digest,
+    pub(super) session_nonce: Digest,
     pub(super) dispatch_id: Digest,
-    challenge: Digest,
+    pub(super) challenge: Digest,
     pub(super) deadline_ms: u64,
     broker: ProcessSeal,
     worker: ProcessSeal,
-    broker_sha256: Digest,
-    worker_sha256: Digest,
-    enrollment_sha256: Digest,
+    pub(super) broker_sha256: Digest,
+    pub(super) worker_sha256: Digest,
+    pub(super) enrollment_sha256: Digest,
 }
 impl Handshake {
     pub(super) fn parse_challenge(raw: &[u8], now: u64) -> io::Result<Self> {
@@ -256,6 +256,7 @@ struct ProviderPending<'a> {
     jailer_log_audit_seal: FileSeal,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct PendingProviderInput<'a> {
     pub binding: &'a crate::firecracker_launch_journal::Binding,
     pub boot: &'a str,
@@ -580,7 +581,7 @@ impl Record {
         self.provider_limits.validate_budget(self.provider_budget())
     }
 
-    fn provider_budget(&self) -> ProviderBudget {
+    const fn provider_budget(&self) -> ProviderBudget {
         ProviderBudget {
             guest_vcpu: self.target.binding.compute.vcpu,
             charged_vcpu: self.target.binding.compute.vcpu,
@@ -937,6 +938,33 @@ mod tests {
         }
     }
 
+    const fn fixture_cgroup(inode: u64) -> super::CgroupSeal {
+        super::CgroupSeal {
+            device: 50,
+            inode,
+            mount: 60,
+        }
+    }
+    fn fixture_limits() -> super::ProviderLimits {
+        super::ProviderLimits {
+            cpu_quota_micros: 200_000,
+            cpu_period_micros: 100_000,
+            memory_max_bytes: 512 << 20,
+            memory_high_bytes: 512 << 20,
+            memory_swap_max_bytes: 0,
+            pids_max: 256,
+            cpuset_cpus_effective: "0-1".into(),
+        }
+    }
+    const fn fixture_process(pid: u32, birth: u64, pidfd_inode: u64) -> ProcessSeal {
+        ProcessSeal {
+            pid,
+            birth,
+            pidfd_device: 1,
+            pidfd_inode,
+        }
+    }
+
     pub(super) fn fixture() -> (Record, Vec<u8>, Vec<u8>) {
         let target = fixture_target();
         let (journal, anchor, event_sha256, tip) = fixture_history(&target);
@@ -966,32 +994,12 @@ mod tests {
             enrollment_sha256: [15; 32],
             catalog_sha256: [19; 32],
             allocation_cgroup_rel: "veltile/provider".into(),
-            allocation_cgroup_seal: super::CgroupSeal {
-                device: 50,
-                inode: 51,
-                mount: 60,
-            },
+            allocation_cgroup_seal: fixture_cgroup(51),
             management_cgroup_rel: "veltile/management".into(),
-            management_cgroup_seal: super::CgroupSeal {
-                device: 50,
-                inode: 52,
-                mount: 60,
-            },
+            management_cgroup_seal: fixture_cgroup(52),
             provider_cgroup_rel: "veltile/provider/catalog".into(),
-            provider_cgroup_seal: super::CgroupSeal {
-                device: 50,
-                inode: 53,
-                mount: 60,
-            },
-            provider_limits: super::ProviderLimits {
-                cpu_quota_micros: 200_000,
-                cpu_period_micros: 100_000,
-                memory_max_bytes: 512 << 20,
-                memory_high_bytes: 512 << 20,
-                memory_swap_max_bytes: 0,
-                pids_max: 256,
-                cpuset_cpus_effective: "0-1".into(),
-            },
+            provider_cgroup_seal: fixture_cgroup(53),
+            provider_limits: fixture_limits(),
             resource_scope_sha256: [20; 32],
             kernel_sha256: [16; 32],
             rootfs_sha256: [17; 32],
@@ -1001,18 +1009,8 @@ mod tests {
             seals: std::array::from_fn(|i| seal(i as u64 + 2)),
             engine_seal: seal(30),
             dispatch_dir_seal: seal(31),
-            broker: ProcessSeal {
-                pid: 100,
-                birth: 1,
-                pidfd_device: 1,
-                pidfd_inode: 40,
-            },
-            worker: ProcessSeal {
-                pid: 101,
-                birth: 2,
-                pidfd_device: 1,
-                pidfd_inode: 41,
-            },
+            broker: fixture_process(100, 1, 40),
+            worker: fixture_process(101, 2, 41),
             challenge: [18; 32],
             deadline_ms: 1000,
             target,

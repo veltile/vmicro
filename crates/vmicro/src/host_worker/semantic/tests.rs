@@ -268,25 +268,24 @@ fn catalog_semantic_history_refuses_reanchored_flush_failure_and_wrong_retiremen
     if let Event::Stop { proof, .. } = &mut wrong[2] {
         proof.guest_flush_confirmed = false;
     }
-    let (journal, anchor) = anchored_history(&policy, &wrong);
-    assert!(super::super::anchor::verify(&journal, &anchor, policy.installation).is_ok());
-    assert!(replay(&journal, &policy).is_err());
+    assert_reanchored_refused(&policy, &wrong);
     let mut wrong = history.clone();
     assert!(matches!(wrong.last(), Some(Event::Purge { .. })));
     if let Some(Event::Purge { proof, .. }) = wrong.last_mut() {
         proof.cache_retirement_sha256 = [0; 32];
     }
-    let (journal, anchor) = anchored_history(&policy, &wrong);
-    assert!(super::super::anchor::verify(&journal, &anchor, policy.installation).is_ok());
-    assert!(replay(&journal, &policy).is_err());
+    assert_reanchored_refused(&policy, &wrong);
     let mut wrong = history;
     assert!(matches!(wrong.last(), Some(Event::Purge { .. })));
     if let Some(Event::Purge { proof, .. }) = wrong.last_mut() {
         proof.released_cids.reverse();
     }
-    let (journal, anchor) = anchored_history(&policy, &wrong);
+    assert_reanchored_refused(&policy, &wrong);
+}
+fn assert_reanchored_refused(policy: &Policy, events: &[Event]) {
+    let (journal, anchor) = anchored_history(policy, events);
     assert!(super::super::anchor::verify(&journal, &anchor, policy.installation).is_ok());
-    assert!(replay(&journal, &policy).is_err());
+    assert!(replay(&journal, policy).is_err());
 }
 
 #[test]
@@ -318,4 +317,117 @@ fn catalog_semantic_history_rejects_reanchored_idempotent_commit_frame() {
     let (journal, anchor) = anchored_history(&policy, &events);
     assert!(super::super::anchor::verify(&journal, &anchor, policy.installation).is_ok());
     assert!(replay(&journal, &policy).is_err());
+}
+
+#[test]
+fn catalog_operation_replay_requires_current_commit_and_exact_original_create() {
+    use super::{OperationExpectation, OperationPhase, independently_replay_operation};
+    let (policy, target) = fixture();
+    let history = lifecycle(&target);
+    let proof = terminal(&target, 32).commit;
+    let expected = OperationExpectation {
+        policy: &policy,
+        target: TARGET,
+        original_event_sha256: hash(EVENT),
+        phase: OperationPhase::Committed,
+        commit_sha256: proof.launch_commit_sha256,
+        terminal_v3_sha256: None,
+    };
+    let (journal, anchor) = anchored_history(&policy, &history[..2]);
+    let actual = independently_replay_operation(&journal, &anchor, &expected).unwrap();
+    assert_eq!(actual.index, 2);
+    assert_eq!(actual.target, target);
+    assert_eq!(actual.phase, expected.phase);
+    assert_eq!(actual.commit_sha256, expected.commit_sha256);
+    assert_eq!(actual.terminal_v3_sha256, None);
+    assert_eq!(actual.charged, target.binding.compute);
+    let (pending, pending_anchor) = anchored_history(&policy, &history[..1]);
+    assert!(independently_replay_operation(&pending, &pending_anchor, &expected).is_err());
+    let wrong = OperationExpectation {
+        original_event_sha256: [99; 32],
+        ..expected
+    };
+    assert!(independently_replay_operation(&journal, &anchor, &wrong).is_err());
+}
+
+#[test]
+fn catalog_operation_replay_requires_exact_terminal_and_refuses_old_or_closed_attempt() {
+    use super::{OperationExpectation, OperationPhase, independently_replay_operation};
+    let (policy, target) = fixture();
+    let history = lifecycle(&target);
+    let proof = terminal(&target, 32);
+    let expected = OperationExpectation {
+        policy: &policy,
+        target: TARGET,
+        original_event_sha256: hash(EVENT),
+        phase: OperationPhase::Stopped,
+        commit_sha256: proof.commit.launch_commit_sha256,
+        terminal_v3_sha256: Some(proof.terminal_v3_sha256),
+    };
+    let (journal, anchor) = anchored_history(&policy, &history[..3]);
+    let actual = independently_replay_operation(&journal, &anchor, &expected).unwrap();
+    assert_eq!(actual.index, 3);
+    assert_eq!(actual.phase, expected.phase);
+    assert_eq!(actual.terminal_v3_sha256, expected.terminal_v3_sha256);
+    for count in 4..=history.len() {
+        let (journal, anchor) = anchored_history(&policy, &history[..count]);
+        assert!(independently_replay_operation(&journal, &anchor, &expected).is_err());
+    }
+    let wrong = OperationExpectation {
+        terminal_v3_sha256: Some([99; 32]),
+        ..expected
+    };
+    assert!(independently_replay_operation(&journal, &anchor, &wrong).is_err());
+}
+
+#[test]
+fn catalog_operation_replay_refuses_extra_valid_closed_sibling_history() {
+    use super::{OperationExpectation, OperationPhase, independently_replay_operation};
+    let (mut policy, target) = fixture();
+    policy.limit = target.binding.compute.add(target.binding.compute).unwrap();
+    let mut history = lifecycle(&target)[..2].to_vec();
+    let mut sibling = target.clone();
+    sibling.binding.key.machine = "beta".into();
+    sibling.binding.key.generation = "a".repeat(32);
+    sibling.attempt = "9".repeat(32);
+    sibling.binding.disk_id = sibling.attempt.clone();
+    sibling.spec_sha256 = [92; 32];
+    let mut stopped = terminal(&sibling, 80);
+    stopped.commit.backing.inode = 99;
+    let purge = PurgeProof {
+        retired: vec![retirement(&sibling, &stopped)],
+        released_cids: vec![cid_release(&sibling, &stopped)],
+        last_terminal_v3_sha256: stopped.terminal_v3_sha256,
+        plan_sha256: [101; 32],
+        ledger_tip_sha256: [102; 32],
+        completion_sha256: [103; 32],
+        cid_release_sha256: [104; 32],
+        cache_retirement_sha256: [105; 32],
+    };
+    history.extend([
+        Event::ReserveAndDispatch(sibling.clone()),
+        Event::Commit {
+            target: sibling.clone(),
+            proof: stopped.commit.clone(),
+        },
+        Event::Stop {
+            target: sibling.clone(),
+            proof: stopped,
+        },
+        Event::Purge {
+            target: sibling,
+            proof: purge,
+        },
+    ]);
+    let (journal, anchor) = anchored_history(&policy, &history);
+    assert!(replay(&journal, &policy).is_ok());
+    let expected = OperationExpectation {
+        policy: &policy,
+        target: TARGET,
+        original_event_sha256: hash(EVENT),
+        phase: OperationPhase::Committed,
+        commit_sha256: terminal(&target, 32).commit.launch_commit_sha256,
+        terminal_v3_sha256: None,
+    };
+    assert!(independently_replay_operation(&journal, &anchor, &expected).is_err());
 }

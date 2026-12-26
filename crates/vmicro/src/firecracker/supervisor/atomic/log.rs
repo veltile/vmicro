@@ -273,15 +273,12 @@ impl LogDrain {
             .worker
             .take()
             .ok_or_else(|| io::Error::other("HOLD: stderr drain missing"))?;
-        match worker.join() {
-            Ok(Ok(())) => {
-                self.completed = true;
-                Ok(())
-            }
-            _ => {
-                self.failed = true;
-                Err(io::Error::other("HOLD: stderr audit publication failed"))
-            }
+        if matches!(worker.join(), Ok(Ok(()))) {
+            self.completed = true;
+            Ok(())
+        } else {
+            self.failed = true;
+            Err(io::Error::other("HOLD: stderr audit publication failed"))
         }
     }
 }

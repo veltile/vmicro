@@ -23,7 +23,7 @@ impl From<io::Error> for Refusal {
 }
 impl From<Refusal> for io::Error {
     fn from(value: Refusal) -> Self {
-        io::Error::other(format!(
+        Self::other(format!(
             "HOLD: independently sampled worker resources {value:?}"
         ))
     }
@@ -71,7 +71,7 @@ impl ResourceCapacity {
         })
     }
 
-    fn fits(self, ceiling: Self) -> bool {
+    const fn fits(self, ceiling: Self) -> bool {
         self.cpu_milli <= ceiling.cpu_milli
             && self.memory_bytes <= ceiling.memory_bytes
             && self.disk_bytes <= ceiling.disk_bytes

@@ -280,11 +280,16 @@ fn final_api_binding_refusal_returns_direct_child_without_reaping() -> io::Resul
     release.write_all(b"go\n")?;
     release_other.write_all(b"go\n")?;
     let deadline = Instant::now() + Duration::from_secs(3);
+    let mut observed_foreign = false;
     assert!(
         child
-            .observe_and_reap(foreign, deadline, |_| panic!("foreign child observation"))
+            .observe_and_reap(foreign, deadline, |_| {
+                observed_foreign = true;
+                Err(io::Error::other("foreign child observation"))
+            })
             .is_err()
     );
+    assert!(!observed_foreign);
     child.observe_and_reap(own, deadline, |exit| {
         assert_eq!(exit.outcome(), WaitOutcome::Exited { status: 11 });
         Ok(())

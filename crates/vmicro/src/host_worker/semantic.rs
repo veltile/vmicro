@@ -4,6 +4,7 @@
 
 mod core;
 mod ledger;
+mod operation;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -13,6 +14,9 @@ use crate::Sha256State;
 pub(super) use core::{Binding, LeaseKey, ScopeSeal};
 pub(super) use core::{Budget, Digest, Provider};
 use ledger::{Ledger, Outcome};
+pub(super) use operation::{
+    OperationExpectation, OperationPhase, OperationSnapshot, independently_replay_operation,
+};
 use schema::Event;
 pub(super) use schema::{Policy, Target};
 use serde::{Deserialize, Serialize};
@@ -31,7 +35,7 @@ enum Refusal {
 }
 impl From<Refusal> for io::Error {
     fn from(value: Refusal) -> Self {
-        io::Error::other(format!("HOLD: root semantic replay {value:?}"))
+        Self::other(format!("HOLD: root semantic replay {value:?}"))
     }
 }
 

@@ -4,6 +4,7 @@ use super::{generation::GenerationPlan, paths, prepare, stages::HeldStages};
 use crate::firecracker_launch_journal::{
     LaunchScope, ProofSeal, RetirementAnchor, RetirementInput, RetirementSource,
 };
+use crate::firecracker_retirement::RetirementLogWitness;
 use crate::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
@@ -193,10 +194,14 @@ fn initialize(
     e: &RetirementInput<'_>,
     namespace: (&File, &File),
     leaf: &CStr,
-    owner: (u32, u32),
+    admission: ((u32, u32), Option<RetirementLogWitness>),
 ) -> io::Result<File> {
+    let (owner, witness) = admission;
     let source = scope.retirement(e)?;
     let plan = prepare::plan_generation(e.name, &source, owner.0, owner.1)?;
+    if let Some(exact) = witness {
+        plan.require_terminal_output_witness(exact)?;
+    }
     initialize_plan(scope, e, namespace, leaf, (source, &plan))
 }
 fn initialize_plan(
@@ -275,13 +280,14 @@ impl<'a> Pending<'a> {
         uid: u32,
         gid: u32,
     ) -> io::Result<Self> {
-        Self::open_mode(scope, expected, Some((uid, gid)))
+        Self::open_mode(scope, expected, Some((uid, gid)), None)
     }
 
     fn open_mode(
         scope: &'a LaunchScope<'a>,
         expected: &'a RetirementInput<'a>,
         owner: Option<(u32, u32)>,
+        witness: Option<RetirementLogWitness>,
     ) -> io::Result<Self> {
         let (root, locks) = scope.retirement_namespaces()?;
         let leaf = pending_leaf(expected)?;
@@ -292,9 +298,12 @@ impl<'a> Pending<'a> {
                 expected,
                 (&root, &locks),
                 &leaf,
-                owner.ok_or_else(|| {
-                    paths::invalid("HOLD: read-only retirement has no existing namespace")
-                })?,
+                (
+                    owner.ok_or_else(|| {
+                        paths::invalid("HOLD: read-only retirement has no existing namespace")
+                    })?,
+                    witness,
+                ),
             )?,
         };
         let plan: GenerationPlan = decode(&single(&directory, c"plan.json", PLAN_LIMIT)?.1)?;
@@ -306,6 +315,9 @@ impl<'a> Pending<'a> {
             return Err(paths::invalid("retirement binding or plan differs"));
         }
         verify_anchors(&plan, expected, &scope.retirement_anchors(expected)?)?;
+        if let Some(exact) = witness {
+            plan.require_terminal_output_witness(exact)?;
+        }
         if !binding
             .proof
             .last()
@@ -459,7 +471,7 @@ pub(crate) fn completed(
     if paths::optional(&directory.file, c"completion.json", false)?.is_none() {
         return Err(paths::invalid("HOLD: retirement pending"));
     }
-    let pending = Pending::open_mode(scope, expected, None)?;
+    let pending = Pending::open_mode(scope, expected, None, None)?;
     let expected_count = pending.plan.expectations()?;
     let records = super::ledger::read_prefix(
         &pending.ledger,
@@ -504,6 +516,17 @@ pub(super) fn purge(
     gid: u32,
 ) -> io::Result<Vec<u8>> {
     Pending::open(scope, expected, uid, gid)?.execute(|_| Ok(()))
+}
+
+/// Used only by the independently verified private v3 operation worker.
+pub(super) fn purge_with_output_witness(
+    scope: &LaunchScope<'_>,
+    expected: &RetirementInput<'_>,
+    uid: u32,
+    gid: u32,
+    witness: RetirementLogWitness,
+) -> io::Result<Vec<u8>> {
+    Pending::open_mode(scope, expected, Some((uid, gid)), Some(witness))?.execute(|_| Ok(()))
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ use std::io;
     clippy::redundant_pub_crate,
     reason = "Private CLI target for the verified retirement planner"
 )]
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct RetirementInput<'a> {
     pub name: &'a str,
     pub generation: &'a str,
