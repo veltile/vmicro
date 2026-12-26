@@ -828,7 +828,7 @@ mod tests {
 
     fn finish_fixture_child(
         child: &mut std::process::Child,
-        exchange: io::Result<()>,
+        exchange: &io::Result<()>,
     ) -> io::Result<()> {
         let stdout = child
             .stdout
@@ -917,7 +917,7 @@ mod tests {
             Ok(())
         })();
         drop(parent);
-        finish_fixture_child(&mut child, exchange)?;
+        finish_fixture_child(&mut child, &exchange)?;
         drop(records);
         fs::remove_dir_all(path)?;
         Ok(())
