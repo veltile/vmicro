@@ -67,12 +67,14 @@ struct Record {
 
 /// Only legacy path retains the old lock setup. For an existing macOS
 /// scoped receipt, creating or substituting a lock is never allowed.
+#[cfg(not(target_os = "linux"))]
 pub(super) enum PurgeLifecycleLock {
     #[cfg(target_os = "macos")]
     Modern(crate::purge_history::ExistingExclusiveLifecycleGuard),
     Legacy(File),
 }
 
+#[cfg(not(target_os = "linux"))]
 impl PurgeLifecycleLock {
     pub(crate) fn acquire(
         state_dir: &Path,

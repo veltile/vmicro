@@ -11,12 +11,17 @@
 
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::fs::OpenOptions;
 use std::io;
 #[cfg(any(target_os = "macos", test))]
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
+#[cfg(any(not(target_os = "linux"), test))]
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(any(not(target_os = "linux"), test))]
 use std::path::Path;
 
 #[cfg(any(target_os = "macos", test))]
@@ -429,6 +434,7 @@ pub(super) fn has_retained_retirement(
 /// Read-only preflight before spawn or purge effects. Callers must
 /// recheck the final marker under the lifecycle lock before committing.
 /// This snapshot is not authority to launch or clean up.
+#[cfg(any(not(target_os = "linux"), test))]
 pub(super) fn require_no_pending_purge(
     state_root: &Path,
     name: &str,
