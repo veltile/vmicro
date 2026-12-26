@@ -42,6 +42,7 @@
 
 pub mod dial;
 pub mod framing;
+pub mod shutdown;
 pub mod stats;
 
 #[cfg(unix)]
@@ -54,6 +55,9 @@ pub use framing::{
     OP_FEATURE_V2, OP_PING, OP_STREAM, PROTOCOL_VERSION, TransferEntry,
 };
 pub use framing::{OP_FEATURE_FLUSH_ROOT, OP_FEATURE_FLUSH_WORKSPACE, OP_FLUSH_ROOT};
+pub use shutdown::{
+    GuestShutdownAck, ShutdownError, ShutdownRequest, shutdown_guest, shutdown_guest_checked,
+};
 #[cfg(unix)]
 pub use unix::UnixSocketDialer;
 
