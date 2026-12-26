@@ -13,8 +13,13 @@
 # Firecracker retirement unit tests and the __hyperv-bridge protected-state
 # refusal joined the Windows CLI fixtures; re-measured 2026-12-26 after
 # the probe warm-up/retry allowance: the four injected-timing helper-probe
-# tests joined the bin:vmicro main tests, rc tip dea0b47), 20 targets,
-# 450 passed, exit 0.
+# tests joined the bin:vmicro main tests, rc tip dea0b47; re-measured
+# 2026-12-26 after the scope-flock EAGAIN-tolerance allowance: the three
+# named tests scope_flock_retry_budget_stays_bounded,
+# a_contended_scope_open_retries_within_the_budget_then_acquires and
+# a_non_eagain_refusal_still_fails_immediately joined the bin:vmicro main
+# tests, rc base 1fffa08), 20 targets,
+# 453 passed, exit 0.
 # No crate has doc-tests (cargo printed no `Doc-tests` block).
 #
 # Minimums are per-host floors: an untagged entry must hold on EVERY host
