@@ -53,6 +53,8 @@ mod firecracker_retirement;
 mod firecracker_stop;
 #[cfg(target_os = "linux")]
 mod firecracker_supervisor;
+#[cfg(target_os = "linux")]
+mod host_session;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod hyperv;

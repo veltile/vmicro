@@ -1,8 +1,8 @@
-name: Engine Linux ARM64 independent sibling-name qualification
+name: Engine Linux ARM64 host session transport qualification
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-sibling-names-r2]
+    branches: [ci/qualification-linux-arm64-host-session-r1]
 
 permissions:
   contents: read
@@ -12,14 +12,14 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-sibling-names-r2' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-host-session-r1' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 55
     env:
-      BASE_SHA: 96bcba9152cb58c3f73c706a089a989449138ee1
-      PRODUCT_TREE: 631e003cda623d5806353ac4c0b70f5464f0559e
+      BASE_SHA: aa4a4ab4ef0240794afd0e742170ca218a82a696
+      PRODUCT_TREE: 3cc57137afa446d1ab9aecc578603b8540e5be8d
       TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
       RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
       LC_ALL: C
@@ -34,16 +34,20 @@ jobs:
         shell: bash
         run: |
           test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = \
-            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-sibling-names-r2:1"
+            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-host-session-r1:1"
           python3 -I -c 'import json, os; event=json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")); assert event["created"] is True and event["deleted"] is False and event["forced"] is False; assert event["before"] == "0"*40 and event["after"] == os.environ["GITHUB_SHA"] and event["ref"] == os.environ["GITHUB_REF"] and event["repository"]["id"] == 1494298072 and event["repository"]["full_name"] == "veltile/vmicro"'
           test "$(uname -s):$(uname -m)" = Linux:aarch64
           test "$(id -u)" -ne 0
+          test ! -e /run/veltile/host-effect-v2.sock
+          test ! -L /run/veltile/host-effect-v2.sock
+          test ! -e /etc/veltile-compute
+          test ! -L /etc/veltile-compute
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git show -s --format=%P HEAD)" = "$BASE_SHA"
           status=$(git status --porcelain --untracked-files=all)
           test -z "$status"
           file=.github/workflows/qualification-linux-arm64-sibling-names.yml
-          test "$(git diff --name-status HEAD^ HEAD -- "$file")" = "$(printf 'A\t%s' "$file")"
+          test "$(git diff --name-status HEAD^ HEAD -- "$file")" = "$(printf 'M\t%s' "$file")"
           git diff --exit-code "$BASE_SHA" HEAD -- .github/workflows/image.yml .github/workflows/kernel.yml .github/workflows/ci.yml .github/workflows/codeql.yml
           idx=$(mktemp -d "$RUNNER_TEMP/engine-product-index.XXXXXXXX")
           trap 'rm -f "$idx/index"; rmdir "$idx"' EXIT
@@ -122,6 +126,23 @@ jobs:
           capture target-counts 2m python3 -I -c 'import json, pathlib, runpy, sys; p=runpy.run_path("scripts/check-test-inventory.py"); blocks, errors=p["parse_log"](pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")); print(json.dumps({"counts": blocks, "parse_errors":errors}, sort_keys=True, indent=2)); sys.exit(bool(errors))' "$logs/test.txt"
           # Require all seven new tests by exact qualified name as successful
           # Rust harness lines; separate from unmodified inventory floors.
+          printf '%s\n' 'test host_session::native::exact_reply_eof_accepts_half_close_without_closing_the_held_stream ... ok' 'test host_session::native::exact_reply_eof_rejects_trailing_byte_and_unsolicited_rights ... ok' 'test host_session::native::exact_reply_eof_requires_bounded_terminal_frame ... ok' 'test host_session::native::unsolicited_rights_are_not_adopted_by_reply_reader ... ok' 'test host_session::tests::p2_preparation_binds_canonical_exact_spawn_map_without_provider ... ok' 'test host_session::tests::p2_preparation_held_initial_scope_refuses_existing_slot_without_effect ... ok' 'test host_session::wire::identical_p2_wire_golden_and_strict_hold_only ... ok' 'test host_session::wire::tests::strict_hex_and_canonical_requests ... ok' > "$logs/transport-test-names.txt"
+          capture transport-regressions 2m bash -ec '
+            while IFS= read -r expected; do
+              test "$(grep -Fxc "$expected" "$1")" -eq 1
+              grep -Fx "$expected" "$1"
+            done < "$2"
+          ' _ "$logs/test.txt" "$logs/transport-test-names.txt"
+          capture transport-inventory 2m bash -ec '
+            grep -E "^test .* \.\.\. ok$" "$1" | LC_ALL=C sort > "$2/transport-all-passing.txt"
+            test "$(wc -l < "$2/transport-all-passing.txt")" -eq 548
+            test "$(LC_ALL=C sort -u "$2/transport-all-passing.txt" | wc -l)" -eq 448
+            printf "%s  %s\n" "bbc9f045b6438a6112647116db2c90e5b18a83e4e5b45704a79864849f8206fa" "$2/transport-all-passing.txt" | sha256sum -c -
+            grep -Fvx -f "$2/transport-test-names.txt" "$2/transport-all-passing.txt" > "$2/pre-transport-engine-tests.txt"
+            test "$(wc -l < "$2/pre-transport-engine-tests.txt")" -eq 540
+            printf "%s  %s\n" "2e62398f3f0cd94abe344fdd135280cc5f38954ffb89b49eb55e2496aa0843e2" "$2/pre-transport-engine-tests.txt" | sha256sum -c -
+            python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); c=d[\"counts\"]; expected=json.loads(sys.argv[2]); assert not d[\"parse_errors\"]; assert {k:v[\"passed\"] for k,v in c.items()}==expected; assert not any(v[\"failed\"] or v[\"results\"]!=1 for v in c.values()); print(\"Exact native suites, names and counts preserved: bin:vmicro\")" "$2/target-counts.txt" "$3"
+          ' _ "$logs/test.txt" "$logs" '{"bin:vmagent":0,"bin:vmicro":231,"lib:guest_agent":36,"lib:micro_rpc":17,"test:firecracker_fixtures":118,"test:flush_root":5,"test:handler":17,"test:image_manifest":9,"test:instance_cli":0,"test:interop":1,"test:linux_instance_cli":58,"test:linux_lifecycle_containment":7,"test:project_features":4,"test:relay_v2":1,"test:sec3_deadline_budget":7,"test:sec3_decode_properties":2,"test:serial_rpc":9,"test:spawn":9,"test:stats_protocol":4,"test:stdio_native":12,"test:stop_cli_arguments":1,"test:windows_cli_frontend":0}'
           capture sibling-regressions 2m python3 -I -c '
           import pathlib, sys
           lines=pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()
@@ -161,7 +182,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-sibling-names-r2
+          name: linux-arm64-host-session-r1
           path: ${{ runner.temp }}/native-proof
           if-no-files-found: warn
           retention-days: 7
