@@ -39,8 +39,14 @@ const SCOPE_FLOCK_RETRY_BACKOFF: Duration = Duration::from_millis(200);
 /// on the lock, so no attempt widens what may be locked and the
 /// intention/ownership discipline is unchanged; the final attempt's error —
 /// contention included — propagates exactly as a single attempt did. The
-/// open calls are plain (no `O_NONBLOCK`), so `WouldBlock` can only come from
-/// the `LOCK_NB` flock; any other error is a real refusal and is never retried.
+/// retry is keyed on `io::ErrorKind::WouldBlock` alone, and the open calls
+/// are not plain (`open_at` adds `O_NONBLOCK` to every open), so an
+/// open-side `WouldBlock` would be retried too. Only the `LOCK_NB` flock
+/// produces one in practice: an `O_NONBLOCK` open of the regular files and
+/// directories opened here cannot fail with `EAGAIN`, and anything else an
+/// open can surface (a planted FIFO, for instance) is rejected by the
+/// identity checks as a real refusal. Any other error is a real refusal and
+/// is never retried.
 fn open_scope_within_flock_budget(
     state_root: &Path,
     name: &str,
