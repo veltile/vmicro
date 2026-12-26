@@ -2,7 +2,7 @@ name: Engine Linux ARM64 journal and P2 static diagnostic build
 
 on:
   push:
-    branches: [ci/qualification-linux-arm64-journal-p2-static-r1]
+    branches: [ci/qualification-linux-arm64-journal-p2-static-r2]
 
 permissions:
   contents: read
@@ -12,7 +12,7 @@ jobs:
     if: >-
       github.repository == 'veltile/vmicro' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/ci/qualification-linux-arm64-journal-p2-static-r1' &&
+      github.ref == 'refs/heads/ci/qualification-linux-arm64-journal-p2-static-r2' &&
       github.event.created == true &&
       github.run_attempt == 1
     runs-on: ubuntu-24.04-arm
@@ -21,8 +21,8 @@ jobs:
       run:
         shell: bash
     env:
-      BASE_SHA: 96bcba9152cb58c3f73c706a089a989449138ee1
-      PRODUCT_TREE: d1e298095117b3591fe8c9ddb635838b0b020c96
+      BASE_SHA: a53b635f200d3c798488a719fecbae5a943ee2ca
+      PRODUCT_TREE: c74813bd7d95374b4d03f9e221cd85b4bb99dc3d
       TOOLCHAIN: 1.100.1-aarch64-unknown-linux-gnu
       RUST_COMMIT: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
       # Independently verified exact successful image artifact identity.
@@ -38,11 +38,11 @@ jobs:
       JOURNAL_NATIVE_RUN: "51990248866"
       JOURNAL_NATIVE_TEST_SHA256: 5360929be36d1a9a53b0bf39c2c40588fc11931a83b293030ae1bcb537989b4d
       # Independently verified exact successful combined native receipt.
-      COMBINED_NATIVE_COMMIT: 8702afbf1f05c966b2d2a175d91f910e1019a4be
-      COMBINED_NATIVE_RUN: "51993710321"
-      COMBINED_NATIVE_TEST_SHA256: 24bc0aec43638865d6e9470f501b0c07f47e830eaeb3afbfc41c8667e8620d27
-      COMBINED_NATIVE_RECEIPT_ARTIFACT: 17929478077
-      COMBINED_NATIVE_RECEIPT_ZIP_SHA256: 0c4fc369462a9a8f172f09bf2718d773cdbd7a07d5f15c2240eab1b82a41fd7f
+      COMBINED_NATIVE_COMMIT: a90104d897e0f16ff545f0d97e901924a4b9b1e1
+      COMBINED_NATIVE_RUN: "51995084554"
+      COMBINED_NATIVE_TEST_SHA256: 5ca448c182456374c1c2eb1c37bb5432bf79d2f66b02fe2b8102ef588cfbfd57
+      COMBINED_NATIVE_RECEIPT_ARTIFACT: 17929678020
+      COMBINED_NATIVE_RECEIPT_ZIP_SHA256: 1770801f79f070452655b242a0cf392efbe1cc1a5ae5b67be3b62c89b488d4c7
       EXPECTED_CARGO_LOCK: 90272bc9643aa8aa07c5b9fe21464d2c6c9fafa68a9049e222c5c88275978c2a
       EXPECTED_VERIFIER: 3616c26051bcef35bbe2edcc2b3da9f039cf8f4bdf39bbfe4cbd7be08cef1dfd
       LC_ALL: C
@@ -67,7 +67,7 @@ jobs:
       - name: Require exact first-create proof source and image agent inputs
         run: |
           test "$GITHUB_REPOSITORY:$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" = \
-            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-journal-p2-static-r1:1"
+            "veltile/vmicro:push:refs/heads/ci/qualification-linux-arm64-journal-p2-static-r2:1"
           python3 -I -B - <<'PY'
           import json, os, re
           with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
@@ -83,7 +83,7 @@ jobs:
           status=$(git status --porcelain --untracked-files=all)
           test -z "$status"
           file=.github/workflows/qualification-linux-arm64-journal-p2-static.yml
-          test "$(git diff --name-status HEAD^ HEAD -- "$file")" = "$(printf 'A\t%s' "$file")"
+          test "$(git diff --name-status HEAD^ HEAD -- "$file")" = "$(printf 'M\t%s' "$file")"
           git diff --exit-code "$BASE_SHA" HEAD -- .github/workflows/image.yml .github/workflows/kernel.yml .github/workflows/ci.yml .github/workflows/codeql.yml
           test "$(git diff --name-only "$BASE_SHA" HEAD -- .github/workflows)" = "$file"
           idx=$(mktemp -d "$RUNNER_TEMP/static-product-index.XXXXXXXX")
@@ -110,6 +110,7 @@ jobs:
             [[ "$COMBINED_NATIVE_RECEIPT_ZIP_SHA256" =~ ^[0-9a-f]{64}$ && "$COMBINED_NATIVE_RECEIPT_ZIP_SHA256" != "$(printf '%064d' 0)" ]]
             printf 'combined native commit %s\ncombined native run %s\ncombined native test sha256 %s\ncombined native receipt artifact %s zip sha256 %s\n' \
               "$COMBINED_NATIVE_COMMIT" "$COMBINED_NATIVE_RUN" "$COMBINED_NATIVE_TEST_SHA256" "$COMBINED_NATIVE_RECEIPT_ARTIFACT" "$COMBINED_NATIVE_RECEIPT_ZIP_SHA256"
+            printf '%s\n' 'Static R1 run 51994439330 commit a53b635f200d3c798488a719fecbae5a943ee2ca built exact image agent aad2840df8be53518858140721fcae4cf438b01d19a9d5458a035f16c101fd8e; engine MUSL compilation failed E0308 msg_controllen ABI, artifact 17930640187 SHA256 7c70d2f0988b062b6965c6cab3eb47f76184b774b2f0345c518125952a668f68. Portable conversion requalified on GNU R4: all 561 native tests, 22 exact targets, all10 strict and inventory gates green.'
             test "$(git rev-parse HEAD:crates/guest-agent)" = 35979e170c85100cab87dc9b3af077dc96fd5e7b
             test "$(git rev-parse HEAD:crates/micro-rpc)" = 0bd2046884d05eae0cbefb0f91aeabbefcfe1f9b
             test "$(git rev-parse HEAD:Cargo.lock)" = 261877f422ff36ee4731f15864cafa329a5f98cb
@@ -368,7 +369,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-journal-p2-static-r1
+          name: linux-arm64-journal-p2-static-r2
           path: ${{ runner.temp }}/static-engine-success
           if-no-files-found: error
           retention-days: 7
@@ -376,7 +377,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-journal-p2-static-success-receipts-r1
+          name: linux-arm64-journal-p2-static-success-receipts-r2
           path: ${{ runner.temp }}/static-engine-receipts
           if-no-files-found: error
           retention-days: 7
@@ -384,7 +385,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
-          name: linux-arm64-journal-p2-static-failure-receipts-r1
+          name: linux-arm64-journal-p2-static-failure-receipts-r2
           path: ${{ runner.temp }}/static-engine-receipts
           if-no-files-found: warn
           retention-days: 7
