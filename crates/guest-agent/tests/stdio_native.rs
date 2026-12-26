@@ -17,9 +17,9 @@ use std::io::{Read, Write};
 use std::os::unix::io::{FromRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -387,6 +387,67 @@ fn native_agent_exits_zero_at_a_clean_frame_boundary() {
     assert_eq!(agent.exit_code(), 0, "EOF at a frame boundary is clean");
 }
 
+/// Poll an owned test child so an accidental serving mode cannot hang CI.
+fn poll_usage_exit(child: &mut Child, budget: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + budget;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A timeout remains a test failure, even if the fixture can terminate and
+/// reap its own direct child. Both the exit and reap waits are bounded.
+fn wait_for_usage_exit(child: &mut Child, budget: Duration) -> Result<ExitStatus, String> {
+    let failure = match poll_usage_exit(child, budget) {
+        Ok(Some(status)) => return Ok(status),
+        Ok(None) => format!("usage child timed out after {budget:?}"),
+        Err(error) => format!("usage child wait failed: {error}"),
+    };
+    let kill = child.kill();
+    let reap = poll_usage_exit(child, Duration::from_secs(2));
+    Err(format!(
+        "{failure}; owned child termination: {kill:?}; reap: {reap:?}"
+    ))
+}
+
+#[allow(clippy::expect_used)]
+fn usage_status(args: &[&str]) -> ExitStatus {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vmagent"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn vmagent usage fixture");
+    wait_for_usage_exit(&mut child, Duration::from_secs(5))
+        .expect("vmagent usage must exit before the deadline")
+}
+
+#[test]
+#[allow(clippy::expect_used)]
+fn unresponsive_usage_child_is_a_bounded_failure_and_is_reaped() {
+    // An inert direct child avoids invoking any actual transport or provider.
+    let mut child = Command::new(bin("sleep"))
+        .arg("30")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn inert usage fixture");
+    let start = Instant::now();
+    let error = wait_for_usage_exit(&mut child, Duration::from_millis(50))
+        .expect_err("an unresponsive usage child must not pass");
+    assert!(error.contains("timed out"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(5), "{error}");
+    assert!(child.try_wait().expect("inspect reaped child").is_some());
+}
+
 #[test]
 fn native_agent_parses_usage_and_flags_fail_closed() {
     // Unrecognized arguments are usage errors (exit 2), never silent runs.
@@ -396,13 +457,7 @@ fn native_agent_parses_usage_and_flags_fail_closed() {
         vec!["--workspace"],
         vec!["--stdio", "--listen", "/tmp/vmagent-usage-test.sock"],
     ] {
-        let status = Command::new(env!("CARGO_BIN_EXE_vmagent"))
-            .args(&bad)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
+        let status = usage_status(&bad);
         assert_eq!(status.code(), Some(2), "{bad:?}");
     }
     // --help exits zero.
@@ -428,29 +483,26 @@ fn native_agent_vsock_listen_usage_conflicts_fail_closed() {
         vec!["--vsock-listen", "abc"],
         vec!["--vsock-listen", "0"],
         vec!["--vsock-listen", "--stdio"],
+        vec!["--vsock-listen", "--nonsense"],
+        vec!["--vsock", "--stdio"],
+        vec!["--vsock", "--nonsense"],
+        vec!["--stdio", "--vsock"],
         vec!["--stdio", "--vsock-listen", "2048"],
+        vec!["--stdio", "--vsock", "2048"],
     ] {
-        let status = Command::new(env!("CARGO_BIN_EXE_vmagent"))
-            .args(&bad)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
+        let status = usage_status(&bad);
         assert_eq!(status.code(), Some(2), "{bad:?}");
+    }
+    let help_code = if cfg!(target_os = "linux") { 0 } else { 2 };
+    for flag in ["--vsock-listen", "--vsock"] {
+        assert_eq!(usage_status(&[flag, "--help"]).code(), Some(help_code));
     }
     // The bare flag parses to the default port, so on linux it would bind
     // and serve; off linux it is the unsupported-host refusal. Gate it to
     // the hosts where it exits instead of serving.
     #[cfg(not(target_os = "linux"))]
     {
-        let status = Command::new(env!("CARGO_BIN_EXE_vmagent"))
-            .arg("--vsock-listen")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(2));
+        assert_eq!(usage_status(&["--vsock-listen"]).code(), Some(2));
+        assert_eq!(usage_status(&["--vsock"]).code(), Some(2));
     }
 }
