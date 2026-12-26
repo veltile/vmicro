@@ -509,3 +509,80 @@ fn malformed_legacy_or_linked_records_are_not_promoted() {
     fs::rename(old_lock, lock).unwrap();
     assert!(has_retained_retirement(&fixture.root, NAME, "a1").unwrap());
 }
+
+/// The production scope-flock retry budget stays bounded and small, the same
+/// shape as the probe warm-up allowance: three attempts with two 200 ms
+/// backoffs — 400 ms of added worst-case wall time, never an unbounded
+/// retry loop.
+#[test]
+fn scope_flock_retry_budget_stays_bounded() {
+    assert_eq!(SCOPE_FLOCK_ATTEMPTS, 3);
+    assert_eq!(SCOPE_FLOCK_RETRY_BACKOFF, Duration::from_millis(200));
+    let worst_case = SCOPE_FLOCK_RETRY_BACKOFF * (SCOPE_FLOCK_ATTEMPTS - 1);
+    assert_eq!(worst_case, Duration::from_millis(400));
+    assert!(
+        worst_case < Duration::from_secs(1),
+        "the flock retry budget must stay sub-second"
+    );
+}
+
+/// The recorded r28-b and r28-i2b gate flakes, injected deterministically: a
+/// second holder keeps the exclusive lifecycle flock while the journal scope
+/// opens. The handshake lets the release wait for the acquisition thread to
+/// enter, and the holder is kept past one backoff but released before the
+/// last attempt, so a single-attempt acquisition could not have succeeded —
+/// only the bounded retry reaches the lock.
+#[test]
+fn a_contended_scope_open_retries_within_the_budget_then_acquires() {
+    let fixture = Fixture::new();
+    let holder = crate::lock_instance_lifecycle(&fixture.root, NAME).unwrap();
+    let hold = SCOPE_FLOCK_RETRY_BACKOFF + Duration::from_millis(100);
+    let root = fixture.root.clone();
+    let (entered, entered_ack) = std::sync::mpsc::channel::<()>();
+    let acquisition = std::thread::spawn(move || {
+        entered.send(()).unwrap();
+        let started = Instant::now();
+        LockedPurgeJournal::lock(&root, NAME).map(|journal| (journal, started.elapsed()))
+    });
+    entered_ack
+        .recv()
+        .expect("the contended acquisition thread must enter");
+    std::thread::sleep(hold);
+    drop(holder);
+    let (journal, elapsed) = acquisition.join().expect("join").expect("acquire");
+    drop(journal);
+    // Success is only reachable on a retried attempt: every attempt before
+    // the release failed, and the holder outlived at least one backoff.
+    assert!(
+        elapsed >= hold,
+        "acquired after {elapsed:?}; the holder was kept for {hold:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "the bounded budget must stay sub-second-paced, took {elapsed:?}"
+    );
+}
+
+/// A definitive refusal through the same acquisition — here the permanent
+/// lock file is missing entirely — still fails immediately with its own
+/// error: the bounded budget retries only the transient contention
+/// indication, never a real refusal.
+#[test]
+fn a_non_eagain_refusal_still_fails_immediately() {
+    let fixture = Fixture::new();
+    let lock = fixture.root.join("locks").join(format!("{NAME}.lifecycle"));
+    fs::remove_file(&lock).unwrap();
+    let started = Instant::now();
+    assert!(
+        matches!(
+            LockedPurgeJournal::lock(&fixture.root, NAME),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ),
+        "a missing permanent lock file must refuse with its own error"
+    );
+    assert!(
+        started.elapsed() < SCOPE_FLOCK_RETRY_BACKOFF,
+        "a definitive refusal must not consume the retry budget (took {:?})",
+        started.elapsed()
+    );
+}
