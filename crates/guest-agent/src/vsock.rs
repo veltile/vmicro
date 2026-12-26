@@ -493,6 +493,25 @@ impl Listener {
     }
 }
 
+/// Check the kernel-supplied peer address of this exact accepted fd.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_host_peer(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let mut address = sockaddr_vm(0, 0);
+    let Ok(mut len) = libc::socklen_t::try_from(size_of::<SockAddrVm>()) else {
+        return false;
+    };
+    // SAFETY: both outputs are initialized writable buffers, and the
+    // kernel is given the precise sockaddr_vm buffer size.
+    let status =
+        unsafe { libc::getpeername(stream.as_raw_fd(), (&raw mut address).cast(), &raw mut len) };
+    status == 0
+        && usize::try_from(len).ok() == Some(size_of::<SockAddrVm>())
+        && address.svm_family == AF_VSOCK
+        && address.svm_cid == VMADDR_CID_HOST
+        && address.svm_port != 0
+}
+
 /// Bind the guest vsock control port for host-initiated connections.
 ///
 /// This is the guest half of the Firecracker transport, whose HOST side

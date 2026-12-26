@@ -1,6 +1,7 @@
+use micro_rpc::TransferEntry;
+#[cfg(not(target_os = "linux"))]
 use micro_rpc::{
     ByteStreamDialer, DialerKind, MAX_FRAME_BYTES, MAX_TRANSFER_BLOB_BYTES, SerialRpcClient,
-    TransferEntry,
 };
 
 // Publish through a same-directory temp file and an atomic rename.
@@ -9,23 +10,29 @@ static EXPORT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// The guest client over THIS host's transport (review §6: shared
 /// transfer stays parametric over the platform dialer — unix sockets on
 /// unix hosts, the Hyper-V named pipe on windows).
+#[cfg(not(target_os = "linux"))]
 type HostClient = SerialRpcClient<DialerKind>;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path};
+#[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 
 /// The copy-in batch budget (review §14): the whole batch must fit one RPC
 /// frame, and the caps apply BEFORE anything is read into memory — count,
 /// nesting depth, and the running byte total are checked with
 /// `checked_add` as entries are collected.
+#[cfg(not(target_os = "linux"))]
 const MAX_TRANSFER_ENTRIES: usize = 1024;
+#[cfg(not(target_os = "linux"))]
 const MAX_TRANSFER_DEPTH: usize = 32;
 /// One frame, minus a margin for the batch envelope and per-entry headers.
+#[cfg(not(target_os = "linux"))]
 const MAX_TRANSFER_TOTAL_BYTES: usize = MAX_FRAME_BYTES - 64 * 1024;
 
 /// The running collection budget shared across one `visit` tree.
 #[derive(Default)]
+#[cfg(not(target_os = "linux"))]
 struct CollectBudget {
     total_bytes: usize,
 }
@@ -59,6 +66,7 @@ fn validate_path(path: &Path) -> Result<(), String> {
 // Consumed across the crate-root boundary from a non-exportable bin-crate
 // module tree; `clippy::redundant_pub_crate` cannot model that use.
 #[allow(clippy::redundant_pub_crate)]
+#[cfg(not(target_os = "linux"))]
 pub(super) fn collect(src: &Path) -> Result<Vec<TransferEntry>, String> {
     let root = fs::canonicalize(src).map_err(|e| format!("source directory: {e}"))?;
     if !root.is_dir() {
@@ -72,6 +80,7 @@ pub(super) fn collect(src: &Path) -> Result<Vec<TransferEntry>, String> {
 }
 // Structural debt (r11-s3 inventory): long CLI/provider orchestration function; a behavior-preserving split needs its own reviewed brief.
 #[allow(clippy::too_many_lines)]
+#[cfg(not(target_os = "linux"))]
 fn visit(
     root: &Path,
     dir: &Path,
@@ -163,7 +172,7 @@ fn visit(
     }
     Ok(())
 }
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn is_executable(meta: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
     meta.permissions().mode() & 0o111 != 0
@@ -176,6 +185,7 @@ fn is_executable(_: &fs::Metadata) -> bool {
 // Consumed across the crate-root boundary from a non-exportable bin-crate
 // module tree; `clippy::redundant_pub_crate` cannot model that use.
 #[allow(clippy::redundant_pub_crate)]
+#[cfg(not(target_os = "linux"))]
 pub(super) fn copy_in(client: &HostClient, src: &Path) -> Result<(), String> {
     let entries = collect(src)?;
     client
@@ -185,6 +195,7 @@ pub(super) fn copy_in(client: &HostClient, src: &Path) -> Result<(), String> {
 // Consumed across the crate-root boundary from a non-exportable bin-crate
 // module tree; `clippy::redundant_pub_crate` cannot model that use.
 #[allow(clippy::redundant_pub_crate)]
+#[cfg(not(target_os = "linux"))]
 pub(super) fn export<D: ByteStreamDialer>(
     client: &SerialRpcClient<D>,
     out: &Path,
