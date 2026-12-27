@@ -91,23 +91,34 @@ pub fn parse_port(value: &str) -> Result<u32, String> {
 }
 
 /// Parse the optional `[port]` value of `--vsock [port]` /
-/// `--vsock-listen [port]`.
+/// `--vsock-listen [port]` from the token that follows the flag.
 ///
-/// A following non-flag argument is the port ([`parse_port`]); a flag (or
-/// the end of argv) selects [`DEFAULT_PORT`]. This is the exact rule the
-/// binary applies to both options, factored out so it is unit-testable on
-/// every host.
+/// A following non-flag argument is the port ([`parse_port`]) and comes
+/// back as `Ok(Some(port))`: the caller consumes the token. A
+/// dash-prefixed argument is another flag, and the end of argv has
+/// nothing to follow: both keep [`DEFAULT_PORT`] in force and come back
+/// as `Ok(None)` — the caller consumes nothing, so a flag stays in argv
+/// for the main loop. This is the exact rule the binary applies to both
+/// options, factored out so it is unit-testable on every host.
+///
+/// The flag branch is the fail-closed load-bearing half: the caller must
+/// classify the next token BEFORE consuming it, so `--vsock-listen
+/// --stdio` reaches the `--stdio` conflict refusal on every platform
+/// instead of silently serving (r31 Astra lane finding: the caller used
+/// to consume the token first and answered the conflict refusal never —
+/// the agent bound the port and served forever on linux, where macOS's
+/// earlier `SUPPORTED` refusal does not mask it).
 ///
 /// # Errors
 ///
-/// Returns the [`parse_port`] usage text when a following argument is
-/// present but is not a valid port.
-pub fn parse_optional_port(value: Option<&std::ffi::OsStr>) -> Result<u32, String> {
+/// Returns the [`parse_port`] usage text when the following argument is
+/// consumed as the port but is not a valid one.
+pub fn parse_optional_port(value: Option<&std::ffi::OsStr>) -> Result<Option<u32>, String> {
     match value {
         Some(value) if !value.to_string_lossy().starts_with('-') => {
-            parse_port(&value.to_string_lossy())
+            parse_port(&value.to_string_lossy()).map(Some)
         }
-        _ => Ok(DEFAULT_PORT),
+        _ => Ok(None),
     }
 }
 
@@ -692,17 +703,24 @@ mod tests {
 
     #[test]
     fn optional_port_follows_the_flag_rule_of_both_vsock_options() {
-        // No following argument (or a dash-prefixed one, i.e. another
-        // flag): the default port. A following non-flag argument: the
-        // port, validated by parse_port exactly like a bare --vsock.
-        assert_eq!(parse_optional_port(None), Ok(DEFAULT_PORT));
+        // Deliberately changed (r31 Astra lane finding): this pin used to
+        // answer `Ok(DEFAULT_PORT)` for `--stdio` while the caller
+        // consumed the token first, so `vmagent --vsock-listen --stdio`
+        // served forever on linux instead of the `--stdio` conflict
+        // refusal. The rule now says WHICH tokens are consumed: a
+        // non-flag argument is the port and comes back as `Ok(Some)`
+        // (consumed); a dash-prefixed argument is another flag and the
+        // end of argv has nothing to follow — both come back as
+        // `Ok(None)`, the caller consumes nothing, and the flag stays in
+        // argv to reach its own refusal.
+        assert_eq!(parse_optional_port(None), Ok(None));
         assert_eq!(
             parse_optional_port(Some(std::ffi::OsStr::new("--stdio"))),
-            Ok(DEFAULT_PORT)
+            Ok(None)
         );
         assert_eq!(
             parse_optional_port(Some(std::ffi::OsStr::new("2048"))),
-            Ok(2048)
+            Ok(Some(2048))
         );
         assert!(parse_optional_port(Some(std::ffi::OsStr::new("abc"))).is_err());
         assert!(parse_optional_port(Some(std::ffi::OsStr::new("0"))).is_err());

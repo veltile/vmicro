@@ -125,6 +125,10 @@ fn main() -> ExitCode {
     }
 }
 
+/// The parser's argv iterator: everything past the program name, with the
+/// one-token lookahead the optional vsock port classification needs.
+type ParserArgs = std::iter::Peekable<std::iter::Skip<std::env::ArgsOs>>;
+
 /// Parse argv into the agent configuration — the exact grammar of the
 /// module documentation and `USAGE`: the last transport flag wins, and any
 /// unrecognized argument, missing value, or conflicting combination is a
@@ -139,7 +143,7 @@ fn parse_args() -> Result<Options, UsageEnd> {
     let mut hyper_vmid: Option<[u8; 16]> = None;
     let mut hyper_service: Option<[u8; 16]> = None;
     let mut hyper_mode = false;
-    let mut args = std::env::args_os().skip(1);
+    let mut args: ParserArgs = std::env::args_os().skip(1).peekable();
     while let Some(arg) = args.next() {
         let name = arg.to_string_lossy().into_owned();
         match name.as_str() {
@@ -245,7 +249,7 @@ fn take_hyper_id(
 /// `transport`: the optional port follows the shared flag rule, and off
 /// linux the mode itself is refused up front.
 fn take_vsock_transport(
-    args: &mut impl Iterator<Item = std::ffi::OsString>,
+    args: &mut ParserArgs,
     flag: &str,
     transport: &mut Option<Transport>,
 ) -> Result<(), UsageEnd> {
@@ -255,9 +259,26 @@ fn take_vsock_transport(
         )));
     }
     // Optional port: a following non-flag argument is the port; a flag
-    // (or end of argv) selects the default bridge port.
-    let port = vsock::parse_optional_port(args.next().as_deref())
-        .map_err(|message| UsageEnd::Error(format!("vmagent: {flag} {message}\n{USAGE}")))?;
+    // (or end of argv) selects the default bridge port. The next token is
+    // classified through the peek BEFORE it is consumed: a dash-prefixed
+    // token is never eaten here — it stays in argv for the main loop, so
+    // `--vsock-listen --stdio` reaches the `--stdio` conflict refusal in
+    // [`finish_options`] instead of silently serving (the r31 Astra lane
+    // finding), and an unknown flag still hits the unrecognized-argument
+    // refusal. `Ok(None)` from [`vsock::parse_optional_port`] marks both
+    // consume-nothing cases; `Err` consumes nothing either.
+    let port = match vsock::parse_optional_port(args.peek().map(std::ffi::OsString::as_os_str)) {
+        Ok(Some(port)) => {
+            args.next();
+            port
+        }
+        Ok(None) => vsock::DEFAULT_PORT,
+        Err(message) => {
+            return Err(UsageEnd::Error(format!(
+                "vmagent: {flag} {message}\n{USAGE}"
+            )));
+        }
+    };
     *transport = Some(if flag == "--vsock-listen" {
         Transport::VsockListen(port)
     } else {
