@@ -20,8 +20,11 @@
 # a_non_eagain_refusal_still_fails_immediately joined the bin:vmicro main
 # tests, rc base 1fffa08; re-measured 2026-12-26 after the scope-flock
 # exhaustion pin: a_holder_that_never_releases_exhausts_the_budget joined
-# the bin:vmicro main tests, wip base 65e4c79), 20 targets,
-# 454 passed, exit 0.
+# the bin:vmicro main tests, wip base 65e4c79; re-measured 2026-12-27
+# after the r31 vsock parse fix: the cross-platform vsock+stdio
+# parse-regression test joined the lib:guest_agent unit tests,
+# wip/vmicro-vsockfix at the rc tip 6922914), 20 targets,
+# 455 passed, exit 0.
 # No crate has doc-tests (cargo printed no `Doc-tests` block).
 #
 # Minimums are per-host floors: an untagged entry must hold on EVERY host
@@ -35,8 +38,23 @@
 # larger than the macos-aarch64 set, the Linux floor is a separate
 # linux-x86_64-tagged entry (lib:guest_agent); the untagged minimum stays
 # the all-host floor.
-lib:guest_agent 23                         # real 23 on macos-aarch64 — the all-host floor (vsock 11 of 14 + pid1 6 + hypervsock 3 + stats 1 + forward 1 + the lib.rs flush-ordering test 1)
-lib:guest_agent 25 linux-x86_64            # derived linux-x86_64 floor: 25 (23 minus the 1 #[cfg(not(target_os = "linux"))] test in src/vsock.rs, plus its 3 #[cfg(target_os = "linux")] tests; all other unit-test fns are ungated under #[cfg(test)] mods)
+#
+# The runtime-less-linux tier is a runtime-gating annotation, not a host
+# tag this gate can match today: scripts/check-test-inventory.py derives
+# the host tag from `uname -s -m` alone, so a `linux-x86_64-runtime-less`
+# entry is registered but never required by this gate (on a plain
+# linux-x86_64 host the untagged all-host floor applies, which assumes the
+# platform runtime is present). The tier records what the r31 Astra lane
+# PROVED for a linux-x86_64 host WITHOUT the platform runtime (Astra
+# Linux CE 2.12.46 guest, /dev/kvm absent, no firecracker): the
+# runtime-driving instance_cli tests fail closed there with exit 2
+# ("no platform runtime for this host yet" — correct refusal behavior,
+# not a suite bug; the r31 lane records: 9 failed, 0 passed, 44 filtered
+# out of the 53-test linux set), so that host's honest floor is the linux
+# set minus those 9 = 44. Enforce the tier only when the gate learns a
+# runtime-aware host tag.
+lib:guest_agent 24                         # real 24 on macos-aarch64 — the all-host floor (vsock 12 of 15 + pid1 6 + hypervsock 3 + stats 1 + forward 1 + the lib.rs flush-ordering test 1; the 15th vsock test is the r31 stdio-after-a-vsock-flag parse regression, added 2026-12-27)
+lib:guest_agent 26 linux-x86_64            # derived linux-x86_64 floor: 26 (24 minus the 1 #[cfg(not(target_os = "linux"))] test in src/vsock.rs, plus its 3 #[cfg(target_os = "linux")] tests; all other unit-test fns are ungated under #[cfg(test)] mods)
 bin:vmagent 0 none                         # binary harness has no #[cfg(test)] code: 0 unit tests by design; tagged `none` so it is registered but never required
 test:handler 16                            # real 16 on macos-aarch64; derived: 17 on linux-x86_64 (one #[cfg(target_os = "linux")] test)
 test:interop 1                             # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates; drives the native vmagent build)
@@ -52,7 +70,8 @@ test:stats_protocol 4                      # real 4 on macos-aarch64; derived: s
 bin:vmicro 149                             # derived linux-x86_64 floor = minimum: 149, pinned as the 181-real macos-aarch64 baseline minus the 32 macos-only tests — 5 unit tests in src/main.rs (3 gated #[cfg(target_os = "macos")] — the R4 managed-stop refusal pair and the VZ post-signal death wait — and 2 gated #[cfg(all(test, unix, not(target_os = "linux")))] — the vz_finish evidence refusals), 3 gated #[cfg(target_os = "macos")] in src/purge_guard/tests.rs, 3 gated #[cfg(target_os = "macos")] in src/receipt_storage.rs (the R3-F7 journal-retirement fixtures plus the R3-F9 unlocked-descriptor refusal), and 21 more in the macos-gated modules purge_journal/transaction (14) and vz_peer_identity (7); no linux-only or windows-only unit tests (the 2 hyperv_powershell tests and the Firecracker chain's unit tests are ungated, the three R3-F6 directory-identity tests included — one of them #[cfg(unix)] — the R3-F8 vsock text-protocol tests, the five R3-F10 vsock dial-retry tests, the R4 managed-stop TERM and deadline pair and the R4 rv2-fixups owner-less create admission fixture included); the real macos-aarch64 count is 185 at rc tip 1fffa08 (confirmed 185/0 in the archived r28 gate logs: 446 + the 4 probe tests = 450), 188 re-measured 2026-12-26 on the flock-retry round (the 3 scope-flock budget tests of src/purge_journal/tests.rs joined) and 189 re-measured 2026-12-26 on the exhaustion-pin round — the holder-never-releases budget test a_holder_that_never_releases_exhausts_the_budget joined on top (all four ungated in a module that compiles on every unix test host, so the linux set is 157, above the floor)
 test:firecracker_fixtures 69               # real 94 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only; runs the firecracker.rs module unit tests it includes)
 test:image_manifest 9                      # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
-test:instance_cli 53                       # real 57 on macos-aarch64 (4 tests #[cfg(target_os = "macos")]); derived: 53 on linux-x86_64 (the R3-F7 lifecycle test added in the R3-F7 round is #[cfg(target_os = "macos")] since R3-F9 — it drives the purge journal and the VZ runtime — and the R4 historical-managed-stop refusal joins them, macOS only — leaving 57 minus the 4 macos-gated tests)
+test:instance_cli 53                       # real 57 on macos-aarch64 (4 tests #[cfg(target_os = "macos")]); derived: 53 on linux-x86_64 (the R3-F7 lifecycle test added in the R3-F7 round is #[cfg(target_os = "macos")] since R3-F9 — it drives the purge journal and the VZ runtime — and the R4 historical-managed-stop refusal joins them, macOS only — leaving 57 minus the 4 macos-gated tests); the untagged floor assumes a host WITH the platform runtime — the runtime-less case is the separate linux-x86_64-runtime-less entry below
+test:instance_cli 44 linux-x86_64-runtime-less # derived runtime-less-linux floor: 44 = the 53-test linux-x86_64 set minus the 9 runtime-driving tests the r31 Astra lane proved fail closed with exit 2 on a guest with no /dev/kvm and no firecracker (create_repeat_on_existing_slot_refuses_before_helper_mutation, confirmed_finished_stop_omits_disk_id_for_legacy_instance, exec_dead_agent_fails_during_negotiation, exec_status_stop_and_deadline_contract, resume_after_stop_with_wrong_disk_id_still_refuses, resume_after_stop_without_receipt_refuses_and_preserves_disk, resume_requires_absence_exact_owner_and_a_new_attempt_before_dispatch, stats_projects_a_negotiated_sample, status_and_exec_refuse_regular_file_at_recorded_socket_path — the "no platform runtime for this host yet" refusals, the two exec 126-vs-127 contract cases and the stats EAGAIN acceptance among them); registered but never required by the gate (runtime presence is not part of the host tag)
 test:spawn 9                               # real 9 on macos-aarch64; derived: same on linux-x86_64 (#![cfg(unix)] only)
 test:stop_cli_arguments 1                  # real 1 on macos-aarch64; derived: same on linux-x86_64 (no cfg gates)
 test:windows_cli_frontend 4 windows-x86_64 # whole file is #![cfg(windows)]: 0 tests on macos/linux; Windows host CLI only; the R4 rv2-fixups __hyperv-bridge protected-state refusal case is Windows-only like the rest of the file
