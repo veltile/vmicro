@@ -728,6 +728,47 @@ mod tests {
     }
 
     #[test]
+    fn stdio_after_a_vsock_flag_is_never_consumed_as_the_port() {
+        // Cross-platform regression for the r31 Astra lane finding:
+        // `vmagent --vsock-listen --stdio` served forever on linux
+        // because the caller consumed the next token before classifying
+        // it, and the old flag rule answered "default port" for it — the
+        // `--stdio` conflict refusal was never reached. The fail-closed
+        // contract holds at the parse level on EVERY host: `--stdio` and
+        // every other flag of the vmagent grammar (and any unrecognized
+        // dash-prefixed token — the rule is the dash class, not an
+        // allowlist) stays in argv, so the combination ends in the
+        // `--stdio` conflict refusal on linux and the unsupported-host
+        // refusal elsewhere instead of a serve. The binary-level end is
+        // pinned by native_agent_vsock_listen_usage_conflicts_fail_closed
+        // in tests/stdio_native.rs; this test spawns no process, so a
+        // regression fails here in microseconds rather than hanging the
+        // lane's harness on a forever-serving agent.
+        for flag in [
+            "--stdio",
+            "--listen",
+            "--vsock",
+            "--vsock-listen",
+            "--forward",
+            "--workspace",
+            "--hypervsock",
+            "--hypervsock-vmid",
+            "--hypervsock-service",
+            "--help",
+            "-h",
+            "--not-a-known-flag",
+        ] {
+            assert_eq!(
+                parse_optional_port(Some(std::ffi::OsStr::new(flag))),
+                Ok(None),
+                "{flag} must stay in argv, never be consumed as the port"
+            );
+        }
+        // End of argv is the second consume-nothing case.
+        assert_eq!(parse_optional_port(None), Ok(None));
+    }
+
+    #[test]
     fn listen_address_is_cid_any_on_the_requested_port() {
         assert_eq!(VMADDR_CID_ANY, 0xffff_ffff);
         let addr = sockaddr_vm(VMADDR_CID_ANY, DEFAULT_PORT);
